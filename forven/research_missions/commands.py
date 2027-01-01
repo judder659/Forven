@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 
 from forven.db import get_db_immediate, kv_read_scope
-from forven.research_missions import budgets, experiments, lifecycle, policy, queries, receipts, repository as repo
+from forven.research_missions import budgets, experiments, lifecycle, policy, portfolio, queries, receipts, repository as repo
 from forven.research_missions.models import Blocked, Command, CreateMission, MissionError, OPERATOR, TERMINAL
 
 
@@ -137,6 +137,8 @@ def _apply(conn: sqlite3.Connection, mission: sqlite3.Row, command: Command, now
     if command.expected_version != mission["version"]:
         raise MissionError("The mission changed. Review its current state before deciding.", current=current)
     action = command.action
+    if mission["initiator"] != OPERATOR and action not in {"cancel", "pause", "close", "reconcile"}:
+        raise MissionError("Delegated work is limited to its original mandate. Start a new directed question.")
     if action in {"edit", "start", "amend", "resume"}:
         policy.require_enabled()
         if mission["schema_version"] == 2 and not policy.phase2_enabled():
@@ -146,7 +148,9 @@ def _apply(conn: sqlite3.Connection, mission: sqlite3.Row, command: Command, now
                            current=current)
     if action not in current["allowed_actions"]:
         raise MissionError("That action is unavailable in the current mission state.", current=current)
-    if action in {"start", "resume"}:
+    if portfolio.is_paper_mission(mission) and action != "cancel":
+        portfolio.apply_mission(conn, mission, action, now, command.command_id, command.reason)
+    elif action in {"start", "resume"}:
         _begin(conn, mission, command, now)
     elif action in {"edit", "amend"}:
         _revise(conn, mission, command, now)
@@ -178,10 +182,13 @@ def execute(mission_id: str, command: Command) -> dict:
         now = policy.now()
         if mission["state"] not in TERMINAL and mission["deadline"] <= now:
             lifecycle.expire(conn, mission, now)
+            _settle_delegation(conn, mission)
             expired = queries.project(conn, repo.get(conn, mission_id))
         else:
             try:
                 _apply(conn, mission, command, now)
+                if action in ("pause", "cancel", "close"):
+                    _settle_delegation(conn, mission)
             except MissionError as exc:
                 if exc.status == 409 and exc.current is None:
                     exc.current = queries.project(conn, mission)
@@ -189,3 +196,10 @@ def execute(mission_id: str, command: Command) -> dict:
             return receipts.record(conn, action, mission_id, key, digest, mission_id, command.expected_version, now)
     # Commit the expiry even when rejecting a racing command.
     raise MissionError("The deadline elapsed before this decision.", current=expired)
+
+
+def _settle_delegation(conn: sqlite3.Connection, mission: sqlite3.Row) -> None:
+    if mission["initiator"] != OPERATOR:
+        from forven.research_missions import mandates
+
+        mandates.settle(conn, mission_id=mission["id"])

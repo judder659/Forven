@@ -17,16 +17,27 @@
 
 	let status: NettingStatus | null = null;
 	let failed = false;
+	let request = 0;
+	let reading = false;
 	let timer: ReturnType<typeof setInterval> | null = null;
 
 	const label = 'font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3';
 
 	async function load() {
+		if (reading) return;
+		reading = true;
+		const id = ++request;
 		try {
-			status = await getLiveNetting();
+			const next = await getLiveNetting();
+			if (id !== request) return;
+			status = next;
 			failed = false;
 		} catch {
+			if (id !== request) return;
+			status = null;
 			failed = true;
+		} finally {
+			reading = false;
 		}
 	}
 
@@ -35,6 +46,7 @@
 		timer = setInterval(() => void load(), 20000);
 	});
 	onDestroy(() => {
+		request++;
 		if (timer) clearInterval(timer);
 	});
 

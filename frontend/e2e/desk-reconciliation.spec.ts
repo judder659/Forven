@@ -1,6 +1,6 @@
 import { expect, test, type Page } from 'playwright/test';
 
-async function positionFixture(page: Page, state: 'open' | 'pending' | 'missing') {
+async function positionFixture(page: Page, state: 'open' | 'pending' | 'missing' | 'stale') {
 	const account = { network: 'testnet', account_scope: 'a'.repeat(64) };
 	const requests: string[] = [];
 	let closing = false;
@@ -17,8 +17,8 @@ async function positionFixture(page: Page, state: 'open' | 'pending' | 'missing'
 			capital: 1000, account_scope: account.account_scope, account_network: 'testnet', ...flags,
 			position: {
 				id: 'entry', side: 'long', symbol: 'BTC/USDT', entry_price: 100, size: 1, current_price: mark,
-				entry_time: '2026-01-01T00:00:00Z', unrealized_pnl: state === 'open' ? 50 : null,
-				unrealized_pnl_pct: state === 'open' ? 50 : null, entry_fill_unconfirmed: state === 'pending',
+				entry_time: '2026-01-01T00:00:00Z', unrealized_pnl: mark !== null && state !== 'pending' ? 50 : null,
+				unrealized_pnl_pct: mark !== null && state !== 'pending' ? 50 : null, entry_fill_unconfirmed: state === 'pending',
 				position_review: (closing ? 'd' : 'c').repeat(64), stop_loss_price: 99, ...flags,
 			},
 		};
@@ -34,7 +34,11 @@ async function positionFixture(page: Page, state: 'open' | 'pending' | 'missing'
 			return r.fulfill({ json: snapshot() });
 		}
 		if (path === '/api/settings') return r.fulfill({ json: { setup_wizard_completed_at: '2026-01-01' } });
-		if (path === '/api/dashboard') return r.fulfill({ json: { account } });
+		if (path === '/api/dashboard') {
+			const prices = mark === null ? {} : { BTC: mark };
+			const prices_as_of = (Date.now() - (state === 'stale' ? 180_000 : 0)) / 1000;
+			return r.fulfill({ json: { account, prices, prices_as_of } });
+		}
 		if (path === '/api/risk') return r.fulfill({ json: {} });
 		if (path === '/api/paper/sessions') return r.fulfill({ json: [snapshot()] });
 		return r.fallback();
@@ -59,7 +63,7 @@ test('a pending close cannot claim a successful fill or submit a second order', 
 	expect(requests).toEqual(['/api/paper/sessions/session-a/close-position']);
 });
 
-for (const state of ['pending', 'missing'] as const) {
+for (const state of ['pending', 'missing', 'stale'] as const) {
 	test('a ' + state + ' position quote cannot invent P&L or prevent a protective exit review', async ({ page }) => {
 		await page.setViewportSize({ width: 390, height: 844 });
 		const errors: string[] = [];

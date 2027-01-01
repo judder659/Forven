@@ -130,8 +130,8 @@
 
 <svelte:head><title>Data · Import file | Forven</title></svelte:head>
 
-<div class="mx-auto max-w-5xl space-y-3 p-4 pb-24">
-	<div class="flex items-center justify-between gap-3">
+<div class="data-flow space-y-4" data-testid="data-import">
+	<div class="flex flex-wrap items-center justify-between gap-3">
 		<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Import a file</h1>
 		<a href="{DM}/get" class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3 hover:text-sc-ink">Download from a venue instead →</a>
 	</div>
@@ -152,13 +152,16 @@
 		<!-- 1 File -->
 		<section aria-label="File">
 			<label on:dragover|preventDefault={() => (dragging = true)} on:dragleave={() => (dragging = false)} on:drop={onDrop}
-				class="rounded-md flex cursor-pointer flex-col items-center justify-center gap-1 border border-dashed px-6 py-8 text-center transition-colors {dragging ? 'border-sc-ink bg-sc-ink/[0.04]' : 'border-sc-line2 bg-sc-panel hover:border-sc-line2'}">
+				class="file-target flex cursor-pointer flex-col items-center justify-center gap-1 border border-dashed px-6 py-8 text-center transition-colors {dragging ? 'border-sc-ink bg-sc-ink/[0.04]' : 'border-sc-line2 bg-sc-panel hover:border-sc-line2'}">
 				<input bind:this={fileInput} disabled={importing} type="file" accept=".csv,.txt,text/csv" class="sr-only" on:change={(e) => choose(e.currentTarget.files?.[0])} />
 				{#if file}
 					<span class="text-[13px] text-sc-ink">{file.name}</span>
 					<span class="text-[11px] text-sc-ink3">{formatBytes(file.size)} · drop another file or click to replace it</span>
 				{:else}
-					<span class="text-[13px] text-sc-ink">Drop a CSV here, or click to choose one</span>
+					<svg aria-hidden="true" class="mb-2 text-sc-accent" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+						<path d="M12 16V3m-5 5 5-5 5 5M3 15v4q0 2 2 2h14q2 0 2-2v-4" />
+					</svg>
+					<span class="text-base font-semibold text-sc-ink">Drop a CSV here, or click to choose one</span>
 					<span class="text-[11px] text-sc-ink3">One row per bar: a time column plus open, high, low, close (volume optional). Nothing is written until you import.</span>
 				{/if}
 			</label>

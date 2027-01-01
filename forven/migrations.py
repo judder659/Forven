@@ -1025,6 +1025,211 @@ def _install_research_findings(conn: sqlite3.Connection) -> None:
     install_schema(conn)
 
 
+def _install_finding_corrections(conn: sqlite3.Connection) -> None:
+    from forven.research_missions.finding_schema import install_corrections
+
+    install_corrections(conn)
+
+
+def _install_research_history(conn: sqlite3.Connection) -> None:
+    from forven.research_missions import guidance_schema, historical_schema, portfolio_schema
+
+    guidance_schema.install(conn)
+    historical_schema.install_schema(conn)
+    portfolio_schema.install_schema(conn)
+
+
+def _install_mainnet_research(conn: sqlite3.Connection) -> None:
+    """Only locally granted observation work. No authority inherited from paper missions."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS research_mainnet_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            version INTEGER NOT NULL CHECK(version>0),
+            action TEXT NOT NULL CHECK(action IN ('start','stop','check','claimed','completed','failed')),
+            at TEXT NOT NULL, profile TEXT NOT NULL, system_revision TEXT NOT NULL,
+            expires_at TEXT, next_check TEXT, window_end TEXT, report_json TEXT,
+            CHECK((action='stop')=(expires_at IS NULL)),
+            CHECK((action='stop')=(next_check IS NULL)),
+            CHECK((action='completed')=(report_json IS NOT NULL)),
+            CHECK((action='completed')=(window_end IS NOT NULL))
+        )
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_mainnet_reports ON research_mainnet_events(profile,id DESC)
+        WHERE action='completed'
+    """)
+    for op in ("UPDATE", "DELETE"):
+        conn.execute(f"""
+            CREATE TRIGGER IF NOT EXISTS research_mainnet_keep_{op} BEFORE {op} ON research_mainnet_events
+            BEGIN SELECT RAISE(ABORT,'Keep mainnet observation history'); END
+        """)
+
+
+def _install_mainnet_investigations(conn: sqlite3.Connection) -> None:
+    """Existing observation grants cannot opt into investigations by upgrading."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS research_mainnet_investigations (
+            start_id INTEGER PRIMARY KEY REFERENCES research_mainnet_events(id),
+            scope TEXT NOT NULL CHECK(scope='forward_and_brief_v1')
+        )
+    """)
+    for op in ("UPDATE", "DELETE"):
+        conn.execute(f"""
+            CREATE TRIGGER IF NOT EXISTS research_mainnet_scope_keep_{op}
+            BEFORE {op} ON research_mainnet_investigations
+            BEGIN SELECT RAISE(ABORT,'Keep mainnet investigation grants'); END
+        """)
+
+
+def _install_mainnet_discovery(conn: sqlite3.Connection) -> None:
+    """New consent and accounting. No existing observation can enqueue work."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS research_mainnet_grants (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, start_id INTEGER NOT NULL REFERENCES research_mainnet_investigations(start_id),
+            event_id INTEGER NOT NULL UNIQUE REFERENCES research_mainnet_events(id), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+            identity_digest TEXT NOT NULL, created_at TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS research_mainnet_discovery (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, grant_id INTEGER NOT NULL REFERENCES research_mainnet_grants(id),
+            run TEXT NOT NULL, stage TEXT NOT NULL, at TEXT NOT NULL, due TEXT, payload TEXT NOT NULL,
+            sample TEXT UNIQUE, call_digest TEXT UNIQUE, UNIQUE(run, stage)
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_mainnet_discovery ON research_mainnet_discovery(grant_id,id DESC)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS research_mainnet_commissions (
+            grant_id INTEGER NOT NULL REFERENCES research_mainnet_grants(id), command_id TEXT PRIMARY KEY,
+            study_digest TEXT NOT NULL UNIQUE, task_id INTEGER NOT NULL UNIQUE, task_created TEXT NOT NULL,
+            receipt_json TEXT NOT NULL, receipt_digest TEXT NOT NULL, created_at TEXT NOT NULL
+        )
+    """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS research_mainnet_registrations (
+            command_id TEXT PRIMARY KEY REFERENCES research_mainnet_commissions(command_id), strategy_id TEXT NOT NULL,
+            receipt_json TEXT NOT NULL, receipt_digest TEXT NOT NULL
+        )
+    """)
+    for suffix in ("grants", "discovery", "commissions", "registrations"):
+        for op in ("UPDATE", "DELETE"):
+            conn.execute(f"""
+                CREATE TRIGGER IF NOT EXISTS research_mainnet_{suffix}_keep_{op}
+                BEFORE {op} ON research_mainnet_{suffix}
+                BEGIN SELECT RAISE(ABORT,'Keep mainnet discovery history'); END
+            """)
+
+
+def _install_brain_research_missions(conn: sqlite3.Connection) -> None:
+    from forven.research_missions.brain_missions import install_schema
+
+    install_schema(conn)
+
+
+def _install_brain_mission_memory(conn: sqlite3.Connection) -> None:
+    from forven.research_missions.brain_missions import install_memory_schema
+
+    install_memory_schema(conn)
+
+
+def _install_research_shadow(conn: sqlite3.Connection) -> None:
+    from forven.research_missions.events import install_schema
+
+    install_schema(conn)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_research_evidence_mission_kind ON research_evidence(mission_id,kind)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_research_reservations_mission_state ON research_reservations(mission_id,state)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_research_outbox_page ON research_outbox(consumer,state,id)")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS research_shadow_cursors (
+            source TEXT PRIMARY KEY NOT NULL, sequence INTEGER NOT NULL CHECK(sequence>=0)
+        )
+    """)
+
+
+def _install_shadow_observations(conn: sqlite3.Connection) -> None:
+    from forven.research_missions import events, shadow_schema
+
+    events.upgrade_sources(conn)
+    shadow_schema.install_signals(conn)
+    shadow_schema.install_clock(conn)
+
+
+def _install_research_authority(conn: sqlite3.Connection) -> None:
+    from forven.research_missions import authority_schema, coordination_schema
+
+    coordination_schema.install_schema(conn)
+    authority_schema.install_ownership(conn)
+    authority_schema.install_assignments(conn)
+    authority_schema.install_grants(conn)
+    authority_schema.install_planning(conn)
+
+
+def _install_research_recovery(conn: sqlite3.Connection) -> None:
+    # Older pilot snapshots may predate the scheduler receipt, grant fences
+    # and dispute journal. Preserve existing assignments and decision IDs.
+    _install_research_authority(conn)
+    if "reason" not in {r[1] for r in conn.execute("PRAGMA table_info(research_runner_slots)")}:
+        conn.execute("ALTER TABLE research_runner_slots ADD COLUMN reason TEXT")
+
+
+def _install_overlap_studies(conn: sqlite3.Connection) -> None:
+    from forven.research_missions.coordination_schema import extend_scopes
+
+    extend_scopes(conn)
+
+
+def _install_brain_console_indexes(conn: sqlite3.Connection) -> None:
+    """Keep console polls off historical task payloads and unrelated log rows."""
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_agent_tasks_recent_costs
+        ON agent_tasks(completed_at, cost_usd, total_tokens) WHERE completed_at IS NOT NULL
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_brain_work_recent
+        ON agent_tasks(created_at DESC, id DESC)
+        WHERE COALESCE(assigned_by, '') = 'brain' OR agent_id = 'brain'
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_brain_work_status
+        ON agent_tasks(lower(COALESCE(status, '')), created_at DESC, id DESC, type)
+        WHERE COALESCE(assigned_by, '') = 'brain' OR agent_id = 'brain'
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_brain_recall_tasks
+        ON agent_tasks(id) WHERE lower(COALESCE(type, '')) = 'recall'
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_brain_activity
+        ON activity_log(id DESC) WHERE lower(COALESCE(source, '')) IN ('brain', 'agent:brain')
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_brain_decisions_recent
+        ON brain_decisions(created_at DESC, id DESC)
+    """)
+
+
+def _supports_json_indexes(conn: sqlite3.Connection) -> bool:
+    # Archive and recovery readers turn trusted_schema off. Some older
+    # SQLite builds provide JSON functions without marking them safe for
+    # use in schema expressions. Their readers can still use the same SQL
+    # without the two optional lookup indexes.
+    innocuous = 0x200000  # SQLITE_INNOCUOUS
+    safe = {row[0] for row in conn.execute("PRAGMA function_list") if row[1] and row[5] & innocuous}
+    return {"json_valid", "json_extract"} <= safe
+
+
+def _install_job_history_indexes(conn: sqlite3.Connection) -> None:
+    """Order large queues by completion and resolve duplicate attempts by ID."""
+    from forven.job_history import BACKTEST_JOB_ID, TASK_BUCKET, TASK_JOB_ID
+
+    conn.execute(f"CREATE INDEX IF NOT EXISTS idx_tasks_job_update ON tasks(({TASK_BUCKET}) DESC, id DESC, status)")
+    if _supports_json_indexes(conn):
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_tasks_job_identity ON tasks(({TASK_JOB_ID}), id DESC)")
+        conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_backtest_results_job_identity ON backtest_results(({BACKTEST_JOB_ID}))"
+        )
+
+
 def _install_idea_submissions(conn: sqlite3.Connection) -> None:
     # Receipts outlive task history. Pruning a task must never make a retry a new request.
     conn.execute(
@@ -1122,6 +1327,21 @@ MIGRATIONS: list[Migration] = [
     Migration(name="2026_12_directed_research_missions", up=_install_research_missions),
     Migration(name="2026_12_research_reviews", up=_install_research_reviews),
     Migration(name="2026_12_research_findings", up=_install_research_findings),
+    Migration(name="2026_12_finding_corrections", up=_install_finding_corrections),
+    Migration(name="2026_12_research_history_portfolio", up=_install_research_history),
+    Migration(name="2026_12_research_shadow", up=_install_research_shadow),
+    Migration(name="2026_12_shadow_observations", up=_install_shadow_observations),
+    Migration(name="2026_12_research_authority", up=_install_research_authority),
+    Migration(name="2026_12_research_recovery", up=_install_research_recovery),
+    Migration(name="2026_12_research_overlap_studies", up=_install_overlap_studies),
+    Migration(name="2026_12_research_range_gap", up=_install_overlap_studies),
+    Migration(name="2026_12_research_mainnet_observations", up=_install_mainnet_research),
+    Migration(name="2026_12_research_mainnet_studies", up=_install_mainnet_investigations),
+    Migration(name="2026_12_research_mainnet_discovery", up=_install_mainnet_discovery),
+    Migration(name="2026_12_brain_research_missions", up=_install_brain_research_missions),
+    Migration(name="2026_12_brain_mission_memory", up=_install_brain_mission_memory),
+    Migration(name="2027_01_brain_console_indexes", up=_install_brain_console_indexes),
+    Migration(name="2027_01_job_history_indexes", up=_install_job_history_indexes),
 ]
 
 

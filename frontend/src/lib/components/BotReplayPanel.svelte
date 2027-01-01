@@ -75,8 +75,9 @@
 			const rows = await listBotReplays(bot.id, 10);
 			if (disposed || request !== historyRequest) return;
 			history = rows;
-			const latest = rows.find(row => row.status === 'running') ?? rows[0];
-			if (latest && selectLatest) open(latest.id);
+			const pending = rows.find(row => row.status === 'running');
+			const next = pending ?? (selectLatest ? rows[0] : undefined);
+			if (next && (selectLatest || next.id !== selected)) open(next.id);
 		} catch (e) {
 			if (request === historyRequest) historyError = e instanceof Error ? e.message : 'Could not load replays.';
 		} finally {

@@ -10,6 +10,7 @@
 		getPrebuiltStrategies,
 		getResult,
 		getStrategies,
+		getSystemStrategyDetail,
 		getSymbols,
 		previewSignals,
 		submitBacktest,
@@ -18,9 +19,11 @@
 		type SignalPreview,
 		type Strategy,
 	} from '$lib/api';
+	import { normalizeStrategyPayload } from '$lib/api/strategies';
 	import { estimateBarCount, formatBarEstimate, resolveDateRangePreset } from '$lib/utils/dateRange';
 	import { addToast } from '$lib/stores/processTracker';
 	import { buildStrategyHref } from '$lib/utils/strategyLinks';
+	import AgentIcon from '$lib/components/agents/AgentIcon.svelte';
 	import SymbolInput from '$lib/components/ui/SymbolInput.svelte';
 	import TimeframeSelect from '$lib/components/ui/TimeframeSelect.svelte';
 	import DateRangeFieldset from '$lib/components/ui/DateRangeFieldset.svelte';
@@ -57,7 +60,7 @@
 	} from '$lib/utils/manualBacktest';
 	import {
 		DRAFT_KEY, EXAMPLE_KEY, LAST_DRAFT_KEY, MAX_RUNS, RUNS_KEY, VIEWED_KEY,
-		sessionRuns, validDraft, type RunRecord,
+		pendingManualRun, sessionRuns, trackManualSubmission, validDraft, type RunRecord,
 	} from '$lib/utils/manualSession';
 
 	// --- Strategies ---------------------------------------------------------------
@@ -65,6 +68,7 @@
 	type Source = 'builtin' | 'mine';
 	const MINE_GROUPS = [
 		{ status: 'live_graduated', label: 'Live' },
+		{ status: 'probation', label: 'Probation' },
 		{ status: 'paper', label: 'Paper' },
 		{ status: 'gauntlet', label: 'Gauntlet' },
 		{ status: 'quick_screen', label: 'Quick screen' },
@@ -93,6 +97,19 @@
 	let paramEditorKey = 0;
 
 	$: mineCount = mineGroups.reduce((n, g) => n + g.strategies.length, 0);
+	// Filtering narrows the picker only. Keep the current selection visible
+	// even while browsing a different list so the submit target is explicit.
+	let strategyFilter = '';
+	$: filter = strategyFilter.trim().toLowerCase();
+	function matches(strategy: Strategy, query: string) {
+		return !query || [strategyOptionLabel(strategy), strategy.name, strategy.symbol, strategy.asset, strategy.timeframe]
+			.join(' ').toLowerCase().includes(query);
+	}
+	$: choices = source === 'builtin'
+		? [{ label: '', strategies: builtins.filter(s => matches(s, filter)) }]
+		: mineGroups.map(group => ({ ...group, strategies: group.strategies.filter(s => matches(s, filter)) }));
+	$: matchesCount = choices.reduce((sum, group) => sum + group.strategies.length, 0);
+	$: selectedInList = choices.some(group => group.strategies.some(s => strategyKey(s) === selectedKey));
 	$: builtinSelected = isBuiltin(selected);
 	$: hiddenParamCount = selected
 		? Object.keys(selected.raw_params ?? {}).length - Object.keys(baseParams).length
@@ -218,14 +235,27 @@
 	let previewFor = '';
 	let previewLoading = false;
 	let previewError = '';
+	let previewController: AbortController | null = null;
+	let lastPreviewKey = '';
 
 	$: previewKey = settings
 		? JSON.stringify([strategyKey(settings.strategy), symbol, timeframe, startDate, endDate, tradeMode, paramsDraft])
 		: '';
 	$: previewStale = Boolean(preview && previewFor !== previewKey);
+	$: if (previewKey !== lastPreviewKey) {
+		lastPreviewKey = previewKey;
+		clearPendingPreview();
+	}
+
+	function clearPendingPreview() {
+		previewController?.abort();
+		previewController = null;
+		previewLoading = false;
+		previewError = '';
+	}
 
 	async function handlePreview() {
-		if (!settings) return;
+		if (!settings || previewLoading) return;
 		// Signals depend on the strategy, market, window and params only; a
 		// half-typed execution override must not block a preview.
 		const signalSettings: RunSettings = {
@@ -240,10 +270,12 @@
 		}
 		const request = buildBacktestRequest(signalSettings);
 		const key = previewKey;
+		const controller = new AbortController();
+		previewController = controller;
 		previewLoading = true;
 		previewError = '';
 		try {
-			preview = await previewSignals({
+			const result = await previewSignals({
 				...(offlineExample ? { offline_example: true } : {}),
 				strategy_name: request.strategy_name,
 				symbol: request.symbol,
@@ -252,13 +284,19 @@
 				end: request.end,
 				trade_mode: tradeMode || defaultTradeMode,
 				params: request.params,
-			});
+			}, controller.signal);
+			if (controller.signal.aborted) return;
+			preview = result;
 			previewFor = key;
 		} catch (err) {
+			if (controller.signal.aborted) return;
 			preview = null;
 			previewError = err instanceof Error ? err.message : 'Signal preview failed';
 		} finally {
-			previewLoading = false;
+			if (previewController === controller) {
+				previewController = null;
+				previewLoading = false;
+			}
 		}
 	}
 
@@ -466,6 +504,7 @@
 		}
 		viewedId = record.resultId;
 		viewedResult = null;
+		scrollToId('bt-result-detail');
 		viewedError = record.status === 'failed' ? record.error || 'The backtest failed.' : '';
 		saveRuns();
 	}
@@ -481,18 +520,17 @@
 			return;
 		}
 		submitError = '';
-		submitting = true;
 		const request = {
 			...buildBacktestRequest(settings),
 			...(offlineExample ? { offline_example: true } : {}),
 		};
 		const submittedLabel = strategyOptionLabel(selected);
 		const submittedOverrides = runOverrides;
-		try {
+		const submittedAt = Date.now();
+		await acceptSubmission(trackManualSubmission(async () => {
 			const job = await submitBacktest(request, { background: true });
-			if (destroyed) return;
 			if (!job.result_id || !job.job_id) throw new Error('The backend did not return a job to follow.');
-			const record: RunRecord = {
+			return {
 				resultId: job.result_id,
 				jobId: job.job_id,
 				strategyKey: request.strategy_id,
@@ -501,10 +539,18 @@
 				requestedStart: request.start,
 				requestedEnd: request.end,
 				overrides: submittedOverrides,
-				submittedAt: Date.now(),
+				submittedAt,
 				status: 'queued',
 			};
-			runs = [record, ...runs.filter((r) => r.resultId !== record.resultId)].slice(0, MAX_RUNS);
+		}));
+	}
+
+	async function acceptSubmission(work: Promise<RunRecord>) {
+		submitting = true;
+		try {
+			const record = await work;
+			if (destroyed || runs.some(r => r.resultId === record.resultId)) return;
+			runs = [record, ...runs].slice(0, MAX_RUNS);
 			viewedId = record.resultId;
 			viewedResult = null;
 			viewedError = '';
@@ -512,6 +558,7 @@
 			scrollToId('bt-result-detail');
 			void followJob(record);
 		} catch (err) {
+			if (destroyed) return;
 			submitError = err instanceof ApiError && err.status === 429
 				? 'The backtest queue is full. Wait for a running backtest to finish, then try again.'
 				: err instanceof Error ? err.message : 'Backtest submission failed.';
@@ -522,7 +569,12 @@
 
 	/** After the next render, bring a section into view (a no-op where the DOM can't scroll). */
 	function scrollToId(id: string) {
-		queueMicrotask(() => { if (!destroyed) document.getElementById(id)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }); });
+		queueMicrotask(() => {
+			if (destroyed) return;
+			const target = document.getElementById(id);
+			target?.focus({ preventScroll: true });
+			target?.scrollIntoView?.({ behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'start' });
+		});
 	}
 
 	/**
@@ -557,6 +609,7 @@
 	// --- Selecting a strategy -------------------------------------------------------
 
 	function applyStrategy(strategy: Strategy | null) {
+		strategyFilter = '';
 		selected = strategy;
 		selectedKey = strategy ? strategyKey(strategy) : '';
 		baseParams = editableParams(strategy?.raw_params);
@@ -601,6 +654,7 @@
 	}
 
 	async function setSource(next: Source) {
+		strategyFilter = '';
 		source = next;
 		if (next === 'mine' && !mineLoaded) await loadMine();
 	}
@@ -653,12 +707,25 @@
 		if (!found) {
 			await setSource('mine');
 			found = match(mineGroups.flatMap((g) => g.strategies));
+			if (!found) found = await readLinkedStrategy(wanted);
 		}
+		if (destroyed) return;
 		if (found) {
 			source = isBuiltin(found) ? 'builtin' : 'mine';
 			applyStrategy(found);
 		} else {
-			submitError = `Strategy “${wanted}” is not in the built-in, live, paper or Forge lists.`;
+			submitError = `Could not open “${wanted}” from the backtest strategy catalog.`;
+		}
+	}
+
+	async function readLinkedStrategy(id: string): Promise<Strategy | null> {
+		if (destroyed || id === '.' || id === '..') return null;
+		try {
+			const detail = await getSystemStrategyDetail(id);
+			if (detail.id !== id) return null;
+			return normalizeStrategyPayload([{ ...detail, display_id: detail.id }]).strategies[0] ?? null;
+		} catch {
+			return null;
 		}
 	}
 
@@ -692,10 +759,12 @@
 		if (raw) {
 			try {
 				const d = JSON.parse(raw);
-				const sameDraft = requestedStrategy ? d.query === openedQuery : query.has('resume') || !offlineExample || d.query === openedQuery;
+				const sameDraft = query.has('resume') || d.query === openedQuery || (!requestedStrategy && !offlineExample);
 				if (sameDraft && validDraft(d)) {
 					if (d.source === 'mine') await setSource('mine');
-					const strategy = allStrategies().find(s => strategyKey(s) === d.selectedKey);
+					const strategy = allStrategies().find(s => strategyKey(s) === d.selectedKey)
+						?? (d.source === 'mine' ? await readLinkedStrategy(d.selectedKey) : null);
+					if (destroyed) return;
 					if (strategy && (!requestedStrategy || strategyKey(strategy) === requestedStrategy || strategy.display_id === requestedStrategy) && d.paramsDraft && d.profileDraft) {
 						applyStrategy(strategy);
 						({ symbol, timeframe, startDate, endDate, paramsDraft, initialCapital, feeBps,
@@ -737,6 +806,8 @@
 
 	onMount(async () => {
 		restoreRuns();
+		const pending = pendingManualRun();
+		if (pending) void acceptSubmission(pending);
 		for (const record of runs) {
 			if (record.status === 'queued' || record.status === 'running') void followJob(record);
 		}
@@ -766,6 +837,7 @@
 	onDestroy(() => {
 		rememberDraft();
 		destroyed = true;
+		previewController?.abort();
 		for (const controller of following.values()) controller.abort();
 		following.clear();
 		resultCache.clear();
@@ -775,6 +847,9 @@
 
 	// --- Formatting -----------------------------------------------------------------
 
+	function displayNumber(value: number | null | undefined, suffix = '') {
+		return value == null || !Number.isFinite(value) ? '–' : value.toLocaleString(undefined, { maximumFractionDigits: 6 }) + suffix;
+	}
 	function fmtPct(v: number | null | undefined, dp = 2): string {
 		return v === null || v === undefined || !Number.isFinite(v) ? '–' : `${v >= 0 ? '+' : ''}${v.toFixed(dp)}%`;
 	}
@@ -803,7 +878,19 @@
 	<title>Manual Backtest | Forven</title>
 </svelte:head>
 
-<div class="mx-auto max-w-[1120px] px-4 py-6 sm:px-6 sm:py-9">
+<div class="manual" data-testid="manual-backtest">
+	<header class="page-header">
+		<h1>Manual Backtest</h1>
+		<nav aria-label="Backtest shortcuts">
+			{#if runs.length}
+				<button type="button" class="terminal-button" on:click={() => scrollToId('bt-results')}>
+					Session runs ({runs.length})
+				</button>
+			{/if}
+			<a class="terminal-button" href="/strategy-creator"><AgentIcon name="plus" />Create a strategy</a>
+			<a class="terminal-button" href="/lab/backtests"><AgentIcon name="schedules" />Backtest history</a>
+		</nav>
+	</header>
 	{#if previousDraft}
 		<p class="mb-3 break-words text-xs text-sc-ink2">
 			Your separate draft for {previousDraft} is still saved.
@@ -811,24 +898,13 @@
 		</p>
 	{/if}
 	{#if restored}
-		<div class="mb-3 flex items-center justify-between gap-2 text-sm" role="status">
+		<div class="resume" role="status">
 			Resumed your last test. Check market readiness before running.
 			<button class="terminal-button" on:click={() => { applyStrategy(null); rememberDraft(); location.assign('/backtest/new'); }}>Start over</button>
 		</div>
 	{/if}
-	<header class="mb-5 flex flex-wrap items-center justify-between gap-3">
-		<div>
-			<h1 class="text-2xl font-semibold tracking-tight">Manual Backtest</h1>
-			<p class="mt-1 text-sm text-sc-ink2">Test a strategy on historical data.</p>
-		</div>
-		<div class="flex flex-wrap gap-2">
-			<a class="px-2 py-1 text-sm text-sc-ink2 hover:underline" href="/strategy-creator">Create a strategy</a>
-			<a class="terminal-button" href="/lab/backtests">Backtest history</a>
-		</div>
-	</header>
-
 	{#if exampleMarket && example && draftReady}
-		<section class="terminal-card mb-4 flex flex-wrap items-center justify-between gap-3 p-4" aria-label="Historical example">
+		<section class="terminal-card example mb-4 flex flex-wrap items-center justify-between gap-3 p-4" aria-label="Historical example">
 			<div class="min-w-0 flex-1 basis-64">
 				<h2 class="text-sm font-semibold">Historical example · BTC/USDT · 1h</h2>
 				<p class="mt-1 text-xs leading-relaxed text-sc-ink2">
@@ -864,17 +940,14 @@
 		</p>
 	{/if}
 
-	<form id="bt-config" on:submit|preventDefault={handleSubmit} novalidate
-		class="grid items-start gap-6 xl:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)]">
-		<div class="terminal-card min-w-0 divide-y divide-sc-line">
-			<!-- Strategy -->
-			<section class="p-5" aria-labelledby="bt-strategy-label">
-				<div class="flex flex-wrap items-center justify-between gap-3">
-					<label id="bt-strategy-label" for="bt-strategy" class="flex items-center gap-2 text-base font-semibold"><span class="inline-grid h-6 w-6 place-items-center rounded-full bg-sc-accent/15 text-xs font-semibold text-sc-accent">1</span> Choose a strategy</label>
-					<div class="inline-flex overflow-hidden rounded-md border border-sc-line2" role="group" aria-label="Strategy source">
+	<form id="bt-config" tabindex="-1" on:submit|preventDefault={handleSubmit} novalidate>
+		<div class="setup">
+			<section class="terminal-card step" aria-labelledby="bt-strategy-label">
+				<div class="step-header">
+					<label id="bt-strategy-label" for="bt-strategy"><span class="number" aria-hidden="true">1</span>Choose a strategy</label>
+					<div class="sources" role="group" aria-label="Strategy source">
 						<button
 							type="button"
-							class="px-3 py-1 text-[12px] {source === 'builtin' ? 'bg-sc-ink text-black' : 'text-sc-ink2 hover:text-sc-ink'}"
 							aria-pressed={source === 'builtin'}
 							on:click={() => setSource('builtin')}
 						>
@@ -882,7 +955,6 @@
 						</button>
 						<button
 							type="button"
-							class="border-l border-sc-line2 px-3 py-1 text-[12px] {source === 'mine' ? 'bg-sc-ink text-black' : 'text-sc-ink2 hover:text-sc-ink'}"
 							aria-pressed={source === 'mine'}
 							on:click={() => setSource('mine')}
 						>
@@ -902,22 +974,37 @@
 					{:else if source === 'mine' && mineLoading}
 						<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3" role="status" aria-live="polite">Loading your live, paper and Forge strategies…</div>
 					{:else}
-						<select id="bt-strategy" class="terminal-select" on:change={onStrategySelect} value={selectedKey}>
-							<option value="" disabled>Select a strategy…</option>
-							{#if source === 'builtin'}
-								{#each builtins as strategy (strategyKey(strategy))}
-									<option value={strategyKey(strategy)}>{strategyOptionLabel(strategy)}</option>
-								{/each}
-							{:else}
-								{#each mineGroups as group (group.label)}
-									<optgroup label={group.label}>
+						<div class="picker" class:searchable={(source === 'builtin' ? builtins.length : mineCount) > 8}>
+							{#if (source === 'builtin' ? builtins.length : mineCount) > 8}
+								<input type="search" class="terminal-input" aria-label="Filter strategy choices" placeholder="Filter by name, ID or market"
+									bind:value={strategyFilter} on:keydown={event => { if (event.key === 'Enter') event.preventDefault(); }} />
+							{/if}
+							<select id="bt-strategy" class="terminal-select" on:change={onStrategySelect} value={selectedKey}>
+								<option value="" disabled>Select a strategy…</option>
+								{#if selected && !selectedInList}
+									<option value={selectedKey} disabled>Current · {strategyOptionLabel(selected)}</option>
+								{/if}
+								{#each choices as group (group.label)}
+									{#if group.label && group.strategies.length}
+										<optgroup label={group.label}>
+											{#each group.strategies as strategy (strategyKey(strategy))}
+												<option value={strategyKey(strategy)}>{strategyOptionLabel(strategy)}</option>
+											{/each}
+										</optgroup>
+									{:else if !group.label}
 										{#each group.strategies as strategy (strategyKey(strategy))}
 											<option value={strategyKey(strategy)}>{strategyOptionLabel(strategy)}</option>
 										{/each}
-									</optgroup>
+									{/if}
 								{/each}
-							{/if}
-						</select>
+							</select>
+						</div>
+						{#if filter}
+							<p role="status" class="mt-2 text-xs text-sc-ink2">
+								{matchesCount === 0 ? 'No matching strategies.' : matchesCount === 1 ? '1 match' : matchesCount + ' matches'}
+								{#if selected && !selectedInList}Your current strategy is still selected.{/if}
+							</p>
+						{/if}
 						{#if source === 'mine' && mineError}
 							<div class="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-amber-400" role="alert">
 								{mineError}
@@ -949,15 +1036,15 @@
 			</section>
 
 			<!-- Market -->
-			<section class="p-5">
-				<div class="flex flex-wrap items-center justify-between gap-2">
-					<h2 class="flex items-center gap-2 text-base font-semibold"><span class="inline-grid h-6 w-6 place-items-center rounded-full bg-sc-accent/15 text-xs font-semibold text-sc-accent">2</span> Market and dates</h2>
+			<section class="terminal-card step" aria-labelledby="market-label">
+				<div class="step-header">
+					<h2 id="market-label"><span class="number" aria-hidden="true">2</span>Market and dates</h2>
 					{#key exampleRevision}
 						<ReadinessChip query={readinessQuery} align="right" />
 					{/key}
 				</div>
-				<div class="mt-3 grid gap-4 md:grid-cols-2">
-					<SymbolInput id="bt-symbol" bind:value={symbol} suggestions={symbolSuggestions} helpText="The engine backtests the base asset (ETH/USDT runs ETH)." />
+				<div class="market-fields">
+					<SymbolInput id="bt-symbol" bind:value={symbol} suggestions={symbolSuggestions} helpText="The test uses the base asset, e.g. ETH for ETH/USDT." />
 					<TimeframeSelect id="bt-timeframe" bind:value={timeframe} />
 				</div>
 				{#if selected && native && offMarket}
@@ -974,8 +1061,8 @@
 						</button>
 					</div>
 				{/if}
-				<div class="mt-4">
-					<DateRangeFieldset
+				<div class="dates">
+					<DateRangeFieldset description=""
 						idPrefix="bt-date" bind:startDate bind:endDate {timeframe} maxDate={holdoutDay}
 						presetEnd={exampleMarket ? example?.end_date ?? '' : ''}
 					/>
@@ -987,81 +1074,17 @@
 				{/if}
 			</section>
 
-		</div>
-		<div class="min-w-0 space-y-4">
-			<!-- Run -->
-			<section class="terminal-card p-5">
-				<h2 class="mb-3 flex items-center gap-2 text-base font-semibold"><span class="inline-grid h-6 w-6 place-items-center rounded-full bg-sc-accent/15 text-xs font-semibold text-sc-accent">3</span> Review and run</h2>
-				{#if selected}<p class="mb-2 break-words text-base font-medium">{strategyOptionLabel(selected)}</p>{/if}
-				{#if submitError}
-					<div class="mb-3 border border-red-900 bg-red-500/5 px-4 py-3 text-sm text-red-400" role="alert">{submitError}</div>
-				{/if}
-				<div class="flex flex-wrap items-center justify-between gap-3">
-					<div class="min-w-0 break-words text-[13px] leading-relaxed text-sc-ink2">
-						{#if selected}
-							<span class="font-mono text-sc-ink2">{marketLabel(symbol, timeframe)}</span>
-							· {fmtDay(startDate)} → {fmtDay(endDate)} · {formatBarEstimate(estimatedBars)}
-							{#if runOverrides.length}<p class="mt-1">{runOverrides.join(' · ')}</p>{/if}
-							<p class="mt-3 text-xs text-sc-ink2">{sizingSummary}</p>
-							{#if validationError}
-								<div class="mt-1 text-amber-400">{validationError}</div>
-							{/if}
-						{:else}
-							Choose a strategy to backtest.
-						{/if}
-					</div>
-					<button type="submit" disabled={submitting || Boolean(activeRun) || Boolean(validationError)} aria-busy={submitting || Boolean(activeRun)}
-						class="terminal-button-primary w-full py-2.5 text-sm disabled:cursor-not-allowed disabled:opacity-40">
-						{#if submitting}
-							Submitting…
-						{:else if activeRun}
-							Running… {fmtElapsed(now - activeRun.submittedAt)}
-						{:else}
-							Run backtest
-						{/if}
-					</button>
-				</div>
-				<!-- Preview -->
-				<section class="mt-3">
-					<div class="text-center">
-						<button type="button" on:click={handlePreview} disabled={previewLoading || !selected || needsExample} class="py-1 text-sm text-sc-accent hover:underline disabled:text-sc-ink3" title="Count entry and exit signals before sizing and stops. Nothing is saved.">
-							{previewLoading ? 'Previewing…' : preview && !previewStale ? 'Refresh preview' : 'Preview signals'}
-						</button>
-					</div>
-					{#if previewError}
-						<div class="mt-3 border border-red-900 bg-red-500/5 px-3 py-2 text-[11px] text-red-400" role="alert">{previewError}</div>
-					{:else if preview}
-						{#if previewStale}
-							<p class="mt-3 text-[11px] text-amber-400">The settings changed since this preview. Refresh it to match.</p>
-						{/if}
-						<div class="mt-3 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-2 {previewStale ? 'opacity-50' : ''}">
-							<div><span class="text-sc-ink3">Bars:</span> <span class="font-mono text-sc-ink2">{preview.total_bars.toLocaleString()}</span></div>
-							<div><span class="text-sc-ink3">Entries:</span> <span class="font-mono text-sc-ink">{preview.entry_count}</span></div>
-							<div><span class="text-sc-ink3">Exits:</span> <span class="font-mono text-sc-ink2">{preview.exit_count}</span></div>
-							<div><span class="text-sc-ink3">Bars between entries:</span> <span class="font-mono text-sc-ink2">{preview.avg_bars_between_entries == null ? '–' : Math.round(preview.avg_bars_between_entries).toLocaleString()}</span></div>
-							<div><span class="text-sc-ink3">Density:</span>
-								<span class="font-mono {preview.signal_density === 'dense' ? 'text-emerald-400' : preview.signal_density === 'moderate' ? 'text-amber-400' : 'text-sc-ink2'}">{preview.signal_density}</span></div>
-						</div>
-						{#if preview.sample_entries?.length}
-							<div class="mt-2 text-[11px] text-sc-ink3">
-								First entries:
-								<span class="font-mono text-sc-ink2">{preview.sample_entries.slice(0, 5).map((e) => String(e.timestamp).slice(0, 16).replace('T', ' ')).join(' · ')}</span>
-							</div>
-						{/if}
-						{#if preview.warnings?.length}
-							<div class="mt-2 space-y-1">
-								{#each preview.warnings as w}<div class="border border-amber-900 bg-amber-500/5 px-3 py-1.5 text-[11px] text-amber-400">{w}</div>{/each}
-							</div>
-						{/if}
-					{/if}
-				</section>
-			</section>
-			<details class="text-sm" open={paramsHaveErrors || editedParamCount > 0 || runOverrides.length > 0 || showExecution}>
-				<summary class="cursor-pointer py-2 font-medium text-sc-ink2">Advanced settings</summary>
-				<div class="mt-1 space-y-3">
+			<details class="terminal-card advanced" open={paramsHaveErrors || editedParamCount > 0 || runOverrides.length > 0 || showExecution}>
+				<summary>
+					<AgentIcon name="setup" size={18} />
+					<strong>Advanced settings</strong>
+					<span>{paramsHaveErrors ? 'Check parameters' : runOverrides.length ? 'Custom settings' : 'Parameters and execution'}</span>
+					<AgentIcon name="chevron" />
+				</summary>
+				<div class="options">
 					<!-- Keep the editor mounted so a collapsed section still validates the draft. -->
 					{#if selected}
-						<details class="terminal-card p-4" open={paramsHaveErrors || editedParamCount > 0}>
+						<details class="parameter-panel" open={paramsHaveErrors || editedParamCount > 0}>
 							<summary class="cursor-pointer text-sm font-medium">
 								Strategy parameters
 								<span class="ml-2 text-xs text-sc-ink3">
@@ -1088,7 +1111,7 @@
 					{/if}
 
 					<!-- Execution -->
-					<section class="terminal-card mt-4 p-4">
+					<section class="execution">
 						<button type="button" class="flex w-full items-start justify-between gap-3 text-left" on:click={() => (showExecution = !showExecution)} aria-expanded={showExecution}>
 							<div>
 								<div class="text-sm font-medium">Execution</div>
@@ -1098,7 +1121,7 @@
 						</button>
 						{#if showExecution}
 							<div class="mt-4 border-t border-sc-line pt-4">
-								<p class="text-[11px] text-sc-ink3">Leave a field blank to use the strategy's own setting or the engine default shown in it.</p>
+								<p class="text-[11px] text-sc-ink3">Blank fields use the strategy or engine defaults. One basis point (bps) is 0.01%.</p>
 								<div class="mt-3 grid gap-4 sm:grid-cols-2">
 									<label class="block"><div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Initial capital</div>
 										<input type="number" value={initialCapital ?? ''} on:input={(e) => (initialCapital = numberOrNull(e.currentTarget.value))} step="1000" min="1"
@@ -1135,7 +1158,7 @@
 								</div>
 								{#if overrideProfile}
 									<p class="mt-2 text-[11px] text-sc-ink3">
-										An override replaces the strategy's own profile for this run; it is not merged with it.
+										This override replaces the entire profile for this run.
 									</p>
 									<div class="mt-3 grid gap-4 sm:grid-cols-2">
 										<label class="block"><div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Sizing</div>
@@ -1176,68 +1199,141 @@
 				</div>
 			</details>
 		</div>
+		<aside class="review terminal-card step" aria-labelledby="review-label">
+			<div class="step-header">
+				<h2 id="review-label"><span class="number" aria-hidden="true">3</span>Review and run</h2>
+				<span class="kind">{offlineExample ? 'Offline example' : 'Simulation'}</span>
+			</div>
+			<div class="selection">
+				{#if selected}
+					<span>{builtinSelected ? 'Built-in' : 'My strategies'}</span>
+					<strong>{strategyOptionLabel(selected)}</strong>
+				{:else}
+					<strong>Choose a strategy to backtest.</strong>
+					<span>Pick a template or one of your saved strategies.</span>
+				{/if}
+			</div>
+			<dl class="summary">
+				<div><dt>Market</dt><dd>{marketLabel(symbol, timeframe) || '–'}</dd></div>
+				<div><dt>Requested dates</dt><dd>{fmtDay(startDate)} → {fmtDay(endDate)}</dd></div>
+				<div><dt>Estimated bars</dt><dd>{formatBarEstimate(estimatedBars)}</dd></div>
+				{#if selected}
+					<div><dt>Direction</dt><dd>{TRADE_MODE_LABELS[tradeMode || defaultTradeMode]}</dd></div>
+					<div><dt>Initial capital</dt><dd>{displayNumber(initialCapital ?? defaults?.initial_capital)}</dd></div>
+					<div><dt>Fees / slippage</dt><dd>{displayNumber(feeBps ?? defaults?.fee_bps, ' bps')} / {displayNumber(slippageBps ?? defaults?.slippage_bps, ' bps')}</dd></div>
+					<div><dt>Leverage</dt><dd>{displayNumber(leverage ?? strategyLeverage ?? defaults?.leverage, '×')}</dd></div>
+				{/if}
+			</dl>
+			{#if selected}
+				<p class="sizing">{sizingSummary}</p>
+				{#if editedParamCount}<p class="changes">{editedParamCount} {editedParamCount === 1 ? 'parameter' : 'parameters'} changed</p>{/if}
+			{/if}
+			<div class="sample">
+				<div class="split-legend"><span>70% in-sample</span><span>30% out-of-sample</span></div>
+				<div class="split-track" aria-hidden="true"></div>
+				<p>The report scores the final 30% of the test window.</p>
+			</div>
+			{#if submitError}
+				<div class="problem" role="alert">{submitError}</div>
+			{:else if selected && validationError}
+				<div class="problem" role="status">{validationError}</div>
+			{/if}
+			<div class="run-actions">
+				<button type="submit" disabled={submitting || Boolean(activeRun) || Boolean(validationError)} aria-busy={submitting || Boolean(activeRun)}
+					class="terminal-button-primary">
+					{#if submitting}
+						Submitting…
+					{:else if activeRun}
+						Running… {fmtElapsed(now - activeRun.submittedAt)}
+					{:else}
+						Run backtest
+					{/if}
+				</button>
+				<button type="button" on:click={handlePreview} disabled={previewLoading || !selected || needsExample} class="terminal-button" title="Count entry and exit signals before sizing and stops. Nothing is saved.">
+					{previewLoading ? 'Previewing…' : preview && !previewStale ? 'Refresh preview' : 'Preview signals'}
+				</button>
+			</div>
+			{#if activeRun}
+				<button type="button" class="view-run" on:click={() => activeRun && showRun(activeRun)}>View running test →</button>
+			{/if}
+			<section aria-label="Signal preview" aria-live="polite">
+				{#if previewError}
+					<div class="mt-3 border border-red-900 bg-red-500/5 px-3 py-2 text-[11px] text-red-400" role="alert">{previewError}</div>
+				{:else if preview}
+					{#if previewStale}
+						<p class="mt-3 text-[11px] text-amber-400">The settings changed since this preview. Refresh it to match.</p>
+					{/if}
+					<div class="mt-3 grid grid-cols-2 gap-2 text-[11px] sm:grid-cols-2 {previewStale ? 'opacity-50' : ''}">
+						<div><span class="text-sc-ink3">Bars:</span> <span class="font-mono text-sc-ink2">{preview.total_bars.toLocaleString()}</span></div>
+						<div><span class="text-sc-ink3">Entries:</span> <span class="font-mono text-sc-ink">{preview.entry_count}</span></div>
+						<div><span class="text-sc-ink3">Exits:</span> <span class="font-mono text-sc-ink2">{preview.exit_count}</span></div>
+						<div><span class="text-sc-ink3">Bars between entries:</span> <span class="font-mono text-sc-ink2">{preview.avg_bars_between_entries == null ? '–' : Math.round(preview.avg_bars_between_entries).toLocaleString()}</span></div>
+						<div><span class="text-sc-ink3">Density:</span>
+							<span class="font-mono {preview.signal_density === 'dense' ? 'text-emerald-400' : preview.signal_density === 'moderate' ? 'text-amber-400' : 'text-sc-ink2'}">{preview.signal_density}</span></div>
+					</div>
+					{#if preview.sample_entries?.length}
+						<div class="mt-2 text-[11px] text-sc-ink3">
+							First entries:
+							<span class="font-mono text-sc-ink2">{preview.sample_entries.slice(0, 5).map((e) => String(e.timestamp).slice(0, 16).replace('T', ' ')).join(' · ')}</span>
+						</div>
+					{/if}
+					{#if preview.warnings?.length}
+						<div class="mt-2 space-y-1">
+							{#each preview.warnings as w}<div class="border border-amber-900 bg-amber-500/5 px-3 py-1.5 text-[11px] text-amber-400">{w}</div>{/each}
+						</div>
+					{/if}
+				{/if}
+			</section>
+		</aside>
 	</form>
 
 	<!-- Results -->
 	{#if runs.length || viewedId}
-		<section id="bt-results" class="mt-6 scroll-mt-6">
+		<section id="bt-results" tabindex="-1" class="mt-6 scroll-mt-6" aria-label="Backtest results">
 			{#if runs.length}
-				<div class="terminal-card p-4">
-					<div class="flex items-center justify-between gap-3">
-						<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Runs this session</div>
-						<button type="button" class="text-[12px] text-sc-ink3 underline hover:text-sc-ink" on:click={clearHistory}>Clear</button>
-					</div>
-					<div class="mt-2 overflow-x-auto">
-						<table class="w-full text-[11px]">
-							<thead class="text-sc-ink3">
-								<tr class="border-b border-sc-line">
-									<th class="px-2 py-1.5 text-left font-medium">Strategy</th>
-									<th class="px-2 py-1.5 text-left font-medium">Market</th>
-									<th class="px-2 py-1.5 text-left font-medium">Window</th>
-									<th class="px-2 py-1.5 text-left font-medium">Changes</th>
-									<th class="px-2 py-1.5 text-right font-medium">OOS return</th>
-									<th class="px-2 py-1.5 text-right font-medium">OOS Sharpe</th>
-									<th class="px-2 py-1.5 text-right font-medium">OOS max DD</th>
-									<th class="px-2 py-1.5 text-right font-medium">OOS trades</th>
-								</tr>
-							</thead>
-							<tbody class="font-mono text-sc-ink2">
-								{#each runs as run (run.resultId)}
-									<tr class="border-b border-sc-line {run.resultId === viewedId ? 'bg-sc-ink/5 text-sc-ink' : ''}">
-										<td class="max-w-[16rem] truncate px-2 py-1.5" title={run.label}>
-											<button type="button" class="max-w-full truncate text-left hover:text-sc-ink hover:underline" on:click={() => showRun(run)}
-												aria-current={run.resultId === viewedId ? 'true' : undefined}>{run.label}</button>
-										</td>
-										<td class="px-2 py-1.5">{run.market}</td>
-										<td class="whitespace-nowrap px-2 py-1.5 text-sc-ink3">{run.requestedStart} → {run.requestedEnd}</td>
-										<td class="max-w-[14rem] truncate px-2 py-1.5 text-sc-ink3" title={run.overrides.join(' · ')}>{run.overrides.length ? run.overrides.join(' · ') : '—'}</td>
-										{#if run.status === 'succeeded' && run.summary}
-											<td class="px-2 py-1.5 text-right {toneFor(run.summary.returnPct)}">{fmtPct(run.summary.returnPct)}</td>
-											<td class="px-2 py-1.5 text-right">{fmtNum(run.summary.sharpe)}</td>
-											<td class="px-2 py-1.5 text-right">{run.summary.maxDrawdownPct === null ? '–' : `${run.summary.maxDrawdownPct.toFixed(1)}%`}</td>
-											<td class="px-2 py-1.5 text-right">{run.summary.trades ?? '–'}</td>
-										{:else if run.status === 'failed'}
-											<td class="px-2 py-1.5 text-right text-red-400" colspan="4">failed</td>
-										{:else if run.status === 'detached'}
-											<td class="px-2 py-1.5 text-right text-amber-300" colspan="4">status unknown</td>
-										{:else if run.status === 'succeeded'}
-											<td class="px-2 py-1.5 text-right text-sc-ink3" colspan="4">done</td>
-										{:else}
-											<td class="px-2 py-1.5 text-right text-amber-400" colspan="4">{run.status}… {fmtElapsed(now - run.submittedAt)}</td>
-										{/if}
-									</tr>
-								{/each}
-							</tbody>
-						</table>
+				<div class="terminal-card session">
+					<header>
+						<h2>Runs this session <span>({runs.length})</span></h2>
+						<button type="button" title="Clear completed and detached rows from this tab. Saved reports stay in Backtest history."
+							disabled={!runs.some(run => run.status !== 'queued' && run.status !== 'running')}
+							on:click={clearHistory}>Clear list</button>
+					</header>
+					<div class="session-list">
+						<div class="run-row labels" aria-hidden="true">
+							<span>Strategy / market</span><span>Requested window / changes</span>
+							<span>OOS return</span><span>Sharpe</span><span>Max DD</span><span>Trades</span>
+						</div>
+						{#each runs as run (run.resultId)}
+							<button type="button" class="run-row" on:click={() => showRun(run)}
+								aria-current={run.resultId === viewedId ? 'true' : undefined}>
+								<span><strong>{run.label}</strong><small>{run.market}</small></span>
+								<span>{run.requestedStart} → {run.requestedEnd}
+									<small>{run.overrides.length ? run.overrides.join(' · ') : 'No overrides'}</small>
+								</span>
+								{#if run.status === 'succeeded' && run.summary}
+									<span class={toneFor(run.summary.returnPct)}><small>OOS return</small>{fmtPct(run.summary.returnPct)}</span>
+									<span><small>Sharpe</small>{fmtNum(run.summary.sharpe)}</span>
+									<span><small>Max DD</small>{run.summary.maxDrawdownPct === null ? '–' : run.summary.maxDrawdownPct.toFixed(1) + '%'}</span>
+									<span><small>Trades</small>{run.summary.trades ?? '–'}</span>
+								{:else}
+									<span class="state" class:failed={run.status === 'failed'}>
+										{#if run.status === 'failed'}Failed
+										{:else if run.status === 'detached'}Status unknown
+										{:else if run.status === 'succeeded'}Completed
+										{:else}{run.status} · {fmtElapsed(now - run.submittedAt)}{/if}
+									</span>
+								{/if}
+							</button>
+						{/each}
 					</div>
 				</div>
 			{/if}
 
 			{#if viewedRun}
-				<div id="bt-result-detail" class="mt-4 scroll-mt-6 border-b border-sc-line pb-4">
+				<div id="bt-result-detail" tabindex="-1" class="terminal-card mt-4 scroll-mt-6 p-4">
 					<div class="flex flex-wrap items-start justify-between gap-3">
 						<div class="min-w-0">
-							<h2 class="text-[14px] font-semibold text-sc-ink">Result</h2>
+							<h2>Result <span>· {viewedRun.resultId}</span></h2>
 							<p class="mt-1 text-xs text-sc-ink2">
 								<span class="font-mono text-sc-ink2">{viewedRun.label}</span> on <span class="font-mono text-sc-ink2">{viewedRun.market}</span>
 							</p>
@@ -1248,7 +1344,7 @@
 								</p>
 							{/if}
 						</div>
-						<div class="flex items-center gap-2">
+						<div class="flex flex-wrap items-center gap-2">
 							<button type="button" on:click={() => scrollToId('bt-config')}
 								class="terminal-button text-[12px]">Return to current form</button>
 							{#if viewedResult}
@@ -1264,7 +1360,7 @@
 						<div class="terminal-card p-6 text-center text-xs text-sc-ink2" role="status" aria-live="polite">
 							<div class="uppercase tracking-widest text-sc-ink2">{viewedRun.status === 'queued' ? 'Queued' : 'Running'} · {fmtElapsed(now - viewedRun.submittedAt)}</div>
 							{#if viewedRun.progress}<div class="mt-1 text-sc-ink3">{viewedRun.progress}</div>{/if}
-							<div class="mt-2 text-[11px] text-sc-ink3">You can keep editing or leave the page; the run keeps going and is saved to the strategy.</div>
+							<div class="mt-2 text-[11px] text-sc-ink3">You can keep editing or leave this page. The run continues in the background.</div>
 							{#if now - viewedRun.submittedAt > 60_000}
 								<button type="button" class="terminal-button mt-3 text-[12px]" on:click={() => viewedRun && stopWaiting(viewedRun)}>Stop waiting</button>
 							{/if}
@@ -1307,18 +1403,18 @@
 						{/if}
 
 						{#if split}
-							<div class="rounded-md border border-sc-line bg-sc-panel p-4">
-								<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">In-sample vs out-of-sample</div>
+							<div class="terminal-card comparison p-4">
+								<h3>In-sample vs out-of-sample</h3>
 								<div class="mt-2 overflow-x-auto">
 									<table class="w-full text-[11px]">
 										<thead class="text-sc-ink3">
 											<tr class="border-b border-sc-line">
 												<th class="px-2 py-1 text-left font-medium">Period</th>
-												<th class="px-2 py-1 text-right font-medium">OOS return</th>
-												<th class="px-2 py-1 text-right font-medium">OOS Sharpe</th>
-												<th class="px-2 py-1 text-right font-medium">OOS max DD</th>
+												<th class="px-2 py-1 text-right font-medium">Return</th>
+												<th class="px-2 py-1 text-right font-medium">Sharpe</th>
+												<th class="px-2 py-1 text-right font-medium">Max DD</th>
 												<th class="px-2 py-1 text-right font-medium">Win rate</th>
-												<th class="px-2 py-1 text-right font-medium">OOS trades</th>
+												<th class="px-2 py-1 text-right font-medium">Trades</th>
 											</tr>
 										</thead>
 										<tbody class="font-mono text-sc-ink2">
@@ -1327,7 +1423,7 @@
 												{ name: 'Out-of-sample', dates: window_ ? `${fmtDay(window_.outOfSampleStart)} → ${fmtDay(window_.outOfSampleEnd)}` : '', stats: split.outOfSample },
 											] as row}
 												<tr class="border-b border-sc-line">
-													<td class="px-2 py-1.5 text-left">{row.name}<span class="ml-2 text-[10px] text-sc-ink3">{row.dates}</span></td>
+													<td class="px-2 py-1.5 text-left">{row.name}<span class="block text-xs text-sc-ink3">{row.dates}</span></td>
 													<td class="px-2 py-1.5 text-right {toneFor(row.stats.totalReturnPct)}">{fmtPct(row.stats.totalReturnPct)}</td>
 													<td class="px-2 py-1.5 text-right">{fmtNum(row.stats.sharpe)}</td>
 													<td class="px-2 py-1.5 text-right">{row.stats.maxDrawdownPct === null ? '–' : `${row.stats.maxDrawdownPct.toFixed(1)}%`}</td>
@@ -1352,7 +1448,7 @@
 							</div>
 						{/if}
 
-						<BacktestResultSummary result={viewedResult} />
+						<div class="report"><h3>Out-of-sample results</h3><BacktestResultSummary result={viewedResult} /></div>
 					{:else if viewedRun.status === 'succeeded'}
 						<div class="terminal-card p-6 text-sm text-sc-ink2">
 							Result saved (<span class="font-mono">{viewedRun.resultId}</span>) but could not be loaded here.
@@ -1364,3 +1460,142 @@
 		</section>
 	{/if}
 </div>
+
+<style>
+	.manual {
+		container: manual / inline-size;
+		max-width: 1360px;
+		margin: auto;
+		padding: clamp(12px, 1.65vw, 26px) clamp(12px, 1.65vw, 26px) 40px;
+		font-size: 14px;
+		font-variant-numeric: tabular-nums;
+		color: #e9f1fe;
+		overflow-wrap: anywhere;
+	}
+	.page-header, nav, nav a, .resume, .step-header, .step-header > :first-child,
+	.summary > div, .split-legend, .session header, .advanced > summary {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+	}
+	.page-header, .resume, .step-header, .session header { justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+	.page-header { margin-bottom: 18px; }
+	nav { flex-wrap: wrap; }
+	h1 { font-size: 24px; font-weight: 600; line-height: 1.3; letter-spacing: -.65px; }
+	h2, h3, #bt-strategy-label { font-size: 16px; font-weight: 600; letter-spacing: -.2px; }
+	.resume { margin-bottom: 16px; padding: 10px 16px; background: #101d30; color: #b9d4f8; border-radius: 10px; }
+	.manual .terminal-card { background: #101824; border: 1px solid #253146; border-radius: 14px; min-width: 0; }
+	.manual .example { background: #101d30; border-color: #2b4566; }
+	.manual :global(.terminal-input), .manual :global(.terminal-select) {
+		min-width: 0; max-width: 100%; min-height: 38px; font-size: 14px; border-radius: 8px; background-color: #0b121c; border-color: #304059;
+	}
+	.manual :global(.terminal-input:focus), .manual :global(.terminal-select:focus) { border-color: #8dbfff; }
+	.manual .terminal-button, .manual .terminal-button-primary { padding: 7px 11px; border-radius: 8px; font-size: 13px; }
+	.manual .terminal-button { background: #111a28; border-color: #2b3b52; color: #c1d3ec; }
+	.manual .terminal-button:hover:not(:disabled) { color: white; background: #20314a; }
+	.manual .terminal-button-primary { background: #92c5ff; border-color: #acd2ff; color: #07182c; font-weight: 600; }
+	.manual .terminal-button-primary:hover:not(:disabled) { background: #b4d8ff; }
+	.manual :global(.font-plex-cond) { text-transform: none; letter-spacing: normal; font: inherit; font-weight: 500; }
+	.manual :global(.text-sc-ink3) { color: #a4b5cc; }
+	.manual :global(.text-\[11px\]) { font-size: 12.5px; }
+	.manual :global([role="alert"]), .manual :global(.border-amber-900) { border-radius: 8px; }
+	.manual :global(button:focus-visible), .manual :global(summary:focus-visible) { outline: 2px solid #8dbfff; outline-offset: 2px; }
+	form { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(355px, 1fr); align-items: start; gap: 16px; scroll-margin-top: 18px; }
+	.setup { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 15px; }
+	.step { padding: clamp(14px, 1.45vw, 22px); }
+	.number { display: grid; place-items: center; width: 25px; height: 25px; color: #90c4ff; background: #1b304b; font-size: 13px; border-radius: 8px; }
+	.sources { display: flex; padding: 3px; background: #0b121c; border: 1px solid #253146; border-radius: 9px; }
+	.sources button { padding: 5px 10px; color: #a4b5cc; font-size: 12.5px; font-weight: 500; border-radius: 6px; }
+	.sources button:hover { color: #ebf5ff; }
+	.sources button[aria-pressed="true"] { color: #dcecff; background: #20314a; }
+	.picker, .market-fields { display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; }
+	.searchable { grid-template-columns: minmax(195px, 1fr) minmax(0,1.6fr); }
+	.market-fields { margin-top: 14px; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 14px; }
+	.dates { margin-top: 16px; padding-top: 14px; border-top: 1px solid #253146; }
+	.dates > :global(div) { border: 0; padding: 0; background: transparent; }
+	.dates :global(span) { border: 0; border-radius: 6px; }
+	.dates :global(button) { border-color: #2b3b52; color: #b8cbe6; padding: 5px 11px; border-radius: 7px; font-weight: 500; }
+	.dates :global(button[aria-pressed=true]), .dates :global(.bg-sc-ink) { color: #a7d0ff; background: #1c314b; border-color: #456995; }
+	.dates :global(button:hover) { border-color: #8dbfff; }
+	.dates :global(input) { display: block; width: 100%; }
+	.advanced > summary { padding: 16px 20px; color: #a4b5cc; cursor: pointer; list-style: none; }
+	.advanced > summary::-webkit-details-marker { display: none; }
+	.advanced > summary strong { color: #e9f1fe; margin-right: auto; font-weight: 550; }
+	.advanced > summary span { font-size: 12.5px; }
+	.advanced > summary:hover { color: #8dbfff; }
+	.advanced[open] > summary :global(svg:last-child) { transform: rotate(90deg); }
+	.parameter-panel, .execution { padding: 15px 20px; border-top: 1px solid #253146; }
+	.execution label { min-width: 0; }
+	.review { position: sticky; top: 16px; align-self: start; }
+	.kind { color: #9ec9ff; background: #192a41; padding: 3px 9px; border-radius: 7px; font-size: 12px; }
+	.selection { display: grid; gap: 4px; padding-block: 16px; }
+	.selection strong { font-size: 17px; line-height: 1.35; font-weight: 550; }
+	.selection span, .summary dt, .sample p, .sizing { color: #a4b5cc; font-size: 13px; }
+	.summary { border-block: 1px solid #253146; padding: 13px 0; display: grid; gap: 8px; }
+	.summary > div { align-items: baseline; justify-content: space-between; font-size: 13.5px; }
+	.summary dt { flex-shrink: 0; }
+	.summary dd { text-align: right; font-weight: 500; }
+	.sizing, .changes { margin-top: 12px; }
+	.changes, .view-run, .session header button { color: #8dbfff; font-size: 13px; }
+	.sample { margin-top: 18px; }
+	.split-legend { justify-content: space-between; font-size: 12px; font-weight: 500; color: #9ac6ff; }
+	.split-legend span + span { color: #65d8c2; }
+	.split-track { margin: 7px 0; height: 6px; border-radius: 4px; background: linear-gradient(to right, #8dbfff 70%, transparent 70% calc(70% + 3px), #59dabc calc(70% + 3px)); }
+	.problem { margin-top: 12px; padding: 10px 12px; color: #f0c58e; border-radius: 8px; background: #28231c; font-size: 13px; }
+	.problem[role=alert] { color: #ff9da5; background: #291921; }
+	.run-actions { display: flex; gap: 10px; margin-top: 18px; flex-wrap: wrap; }
+	.run-actions button { flex: 1 1 auto; min-height: 41px; }
+	.run-actions .terminal-button-primary { flex-grow: 2; font-size: 14px; }
+	.view-run { display: block; margin: 12px auto 0; }
+	.session header { padding: 16px 18px; }
+	.session header button:disabled { opacity: .5; }
+	h2 span:not(.number) { color: #a4b5cc; font-size: 13px; font-weight: 400; }
+	.session-list { max-height: 370px; overflow-y: auto; border-radius: 0 0 14px 14px; }
+	.run-row { width: 100%; display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0,1.15fr) repeat(4,minmax(0, .5fr)); gap: 10px; text-align: left; align-items: center; font-size: 13.5px; padding: 12px 18px; border-top: 1px solid #253146; }
+	.run-row.labels { position: sticky; top: 0; background: #0d1520; color: #a4b5cc; font-size: 12px; padding-block: 8px; }
+	button.run-row[aria-current] { background: #19273b; box-shadow: inset 3px 0 0 #8dbfff; }
+	button.run-row:hover { background: #1a293f; }
+	.manual button.run-row:focus-visible { outline-offset: -2px; }
+	.run-row > span:nth-child(n+3) { text-align: right; }
+	.run-row strong { color: #bad9ff; font-weight: 550; }
+	.run-row small { display: block; color: #a4b5cc; font-size: 12px; margin-top: 2px; }
+	.run-row > span:nth-child(n+3) small { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+	.state { grid-column: 3 / -1; text-transform: capitalize; }
+	.state.failed { color: #ff9da5; }
+	.comparison table { min-width: 540px; font-size: 13px; }
+	.comparison td, .comparison th { padding: 10px 8px; }
+	.comparison tbody { font-family: inherit; }
+	.report h3 { margin: 22px 0 12px; }
+	.report :global(.bg-sc-panel) { border-radius: 12px; background: #101824; border-color: #253146; }
+	.report :global(.font-mono.text-sm) { font-family: inherit; font-size: 18px; font-weight: 550; }
+	@media (max-height: 760px) { .review { position: static; } }
+	@container manual (max-width: 855px) {
+		form { grid-template-columns: minmax(0,1fr); }
+		.review { position: static; }
+		.run-row.labels { display: none; }
+		.run-row { grid-template-columns: repeat(4,minmax(0,1fr)); gap: 8px; }
+		.run-row > span:nth-child(-n+2) { grid-column: span 2; }
+		.run-row > span:nth-child(n+3) { text-align: left; }
+		.run-row > span:nth-child(n+3) small { position: static; width: auto; height: auto; clip-path: none; }
+		.state { grid-column: 1 / -1; }
+	}
+	@container manual (max-width: 560px) {
+		.page-header { gap: 10px; }
+		h1 { font-size: 21px; }
+		.searchable { grid-template-columns: minmax(0,1fr); }
+		.advanced > summary, .parameter-panel, .execution { padding: 14px; }
+		.advanced > summary span { display: none; }
+		.market-fields, .dates :global(.grid) { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
+		.run-row { padding: 12px 14px; grid-template-columns: repeat(2,minmax(0,1fr)); }
+		.run-row > span:nth-child(-n+2) { grid-column: 1 / -1; }
+		.run-row small { display: inline; margin-left: 5px; }
+		.run-row > span:nth-child(n+3) small { display: block; margin-left: 0; }
+	}
+	@container manual (max-width: 390px) {
+		.market-fields, .dates :global(.grid) { grid-template-columns: minmax(0,1fr); }
+		.manual nav a { padding: 7px; font-size: 12.5px; }
+		nav a :global(svg) { display: none; }
+		.sources button { padding-inline: 7px; }
+		.summary > div { flex-wrap: wrap; gap: 3px; }
+	}
+</style>

@@ -1104,15 +1104,17 @@ def _load_recent_execution_metrics(
     execution_pattern: str,
     lookback_hours: int,
 ) -> dict | None:
+    from forven.evidence_quality import PAPER_EXIT_OK_SQL
+
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=lookback_hours)).isoformat()
     with get_db() as conn:
         trade_rows = conn.execute(
-            """
+            f"""
             SELECT pnl_pct
             FROM trades
             WHERE COALESCE(strategy_id, strategy) = ?
               AND status = 'CLOSED'
-              AND pnl_pct IS NOT NULL
+              AND pnl_pct IS NOT NULL AND ({PAPER_EXIT_OK_SQL})
               AND LOWER(COALESCE(execution_type, '')) LIKE ?
               AND datetime(closed_at) >= datetime(?)
             """,

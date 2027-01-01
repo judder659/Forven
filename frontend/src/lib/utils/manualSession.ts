@@ -64,6 +64,30 @@ export function sessionRuns(raw: unknown): RunRecord[] {
 	return runs;
 }
 
+let pendingRun: Promise<RunRecord> | null = null;
+
+export function pendingManualRun(): Promise<RunRecord> | null {
+	return pendingRun;
+}
+
+/** An accepted run belongs to the browser session, even if its form unmounts. */
+export function trackManualSubmission(submit: () => Promise<RunRecord>): Promise<RunRecord> {
+	if (pendingRun) return pendingRun;
+	const work = submit().then(record => {
+		let stored: RunRecord[] = [];
+		try { stored = sessionRuns(JSON.parse(sessionStorage.getItem(RUNS_KEY) ?? '[]')); }
+		catch { /* Recover from older or broken storage. */ }
+		try {
+			sessionStorage.setItem(RUNS_KEY, JSON.stringify(sessionRuns([record, ...stored])));
+		} catch { /* The mounted page can still follow a receipt without storage. */ }
+		return record;
+	});
+	pendingRun = work;
+	const settled = () => { if (pendingRun === work) pendingRun = null; };
+	void work.then(settled, settled);
+	return work;
+}
+
 interface Draft {
 	selectedKey: string;
 	source: 'mine' | 'builtin';
@@ -98,16 +122,27 @@ export function validDraft(draft: unknown): draft is Draft {
 
 export function resumeBacktestHref(): string | null {
 	try {
-		const example = sessionStorage.getItem(EXAMPLE_KEY);
-		const normal = sessionStorage.getItem(DRAFT_KEY);
 		const last = sessionStorage.getItem(LAST_DRAFT_KEY);
-		if (last?.startsWith(DRAFT_KEY + ':') && sessionStorage.getItem(last)) {
-			return '/backtest/new?strategy=' + encodeURIComponent(last.slice(DRAFT_KEY.length + 1));
+		if (last?.startsWith(DRAFT_KEY + ':')) {
+			const strategy = last.slice(DRAFT_KEY.length + 1);
+			if (id(strategy) && hasStoredDraft(last)) {
+				return '/backtest/new?strategy=' + encodeURIComponent(strategy) + '&resume=1';
+			}
 		}
-		if (example && (!normal || sessionStorage.getItem(LAST_DRAFT_KEY) === EXAMPLE_KEY)) {
-			return '/backtest/new?example=1&resume=1';
-		}
-		if (normal || sessionStorage.getItem(VIEWED_KEY)) return '/backtest/new?resume=1';
+		const example = hasStoredDraft(EXAMPLE_KEY);
+		if (last === EXAMPLE_KEY && example) return '/backtest/new?example=1&resume=1';
+		if (hasStoredDraft(DRAFT_KEY)) return '/backtest/new?resume=1';
+		if (example) return '/backtest/new?example=1&resume=1';
+		const runs = sessionRuns(JSON.parse(sessionStorage.getItem(RUNS_KEY) ?? '[]'));
+		if (runs.length || pendingManualRun()) return '/backtest/new?resume=1';
 	} catch { /* Storage is optional. */ }
 	return null;
+}
+
+function hasStoredDraft(key: string): boolean {
+	try {
+		return validDraft(JSON.parse(sessionStorage.getItem(key) ?? 'null'));
+	} catch {
+		return false;
+	}
 }

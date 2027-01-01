@@ -1,7 +1,7 @@
 // Reading manifest values out of the settings blob, shared by every area.
 import { get } from 'svelte/store';
 import { SETTINGS_MANIFEST, type SettingsEntry } from './manifest';
-import { dirtyFields, originalValues, pendingValues } from './dirty';
+import { originalValues, rebaseOriginals } from './dirty';
 
 export function readByPath(obj: unknown, path: string): unknown {
   return path
@@ -22,9 +22,7 @@ export function entryValue(settings: unknown, entry: SettingsEntry): unknown {
 export function replaceOriginals(settings: unknown): void {
   const fresh: Record<string, unknown> = {};
   for (const entry of SETTINGS_MANIFEST) fresh[entry.id] = entryValue(settings, entry);
-  const dirty = get(dirtyFields);
-  pendingValues.update((values) => Object.fromEntries(Object.entries(values).filter(([id]) => dirty.has(id))));
-  originalValues.set(fresh);
+  rebaseOriginals(fresh);
 }
 
 /**
@@ -68,6 +66,8 @@ function same(a: unknown, b: unknown): boolean {
  */
 export function differsFromDefault(entry: SettingsEntry, value: unknown): boolean {
   if (entry.type === 'secret' || entry.type === 'requirement' || entry.hidden) return false;
+  // A group reset should not choose a network on an operator's behalf.
+  if (entry.id === 'hyperliquid.use_testnet' && value === null) return false;
   if (value === undefined || value === null || value === '') {
     return !(entry.default === undefined || entry.default === null || entry.default === '');
   }

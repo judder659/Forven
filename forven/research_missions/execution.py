@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 
-from forven.db import get_db, get_db_immediate
+from forven.db import get_db, get_db_immediate, kv_read_scope
 from forven.research_missions import (
     authority, budgets, declarations, experiments, lifecycle, lineage, policy, references, repository as repo,
     review_sources,
@@ -35,7 +35,7 @@ def _load(lease: authority.Lease) -> tuple[dict, str]:
         if mission["schema_version"] == 2:
             if mission["strategy_id"]:
                 plan["registration_digest"] = references.registration_digest(conn, mission["strategy_id"])
-                plan["registered_sources"] = references.for_candidate(conn, mission["strategy_id"])
+                plan["registered_sources"] = references.for_candidate(conn, mission["strategy_id"], as_of=plan["as_of"])
             plan["declaration"] = declarations.declare(plan)
         if (not declarations.matches(mission, plan) or experiment["plan_json"]
                 or plan["as_of"] != experiment["authored_at"]):
@@ -124,7 +124,9 @@ def _publish(
     lease: authority.Lease, digest: str, report: dict, source: review_sources.CheckedSource | None = None,
 ) -> None:
     """Independently match the answer to all four durable preview receipts."""
-    with get_db_immediate() as conn:
+    from forven.research_missions import overlap_study
+
+    with overlap_study.verified_writer(lease.mission_id) as conn:
         now = policy.now()
         mission, experiment = _verified(conn, lease, now, digest)
         saved = _previews(conn, lease.experiment_id)
@@ -164,6 +166,22 @@ def _publish(
 
 
 def run(lease: authority.Lease) -> None:
+    # The legacy settings resolver also consults credential stores. Keep its
+    # unscoped reads on a credential-free WAL snapshot throughout the synthetic
+    # exercise. Every lease check separately validates current policy and inputs.
+    with get_db() as conn:
+        conn.execute("BEGIN")
+        mission = repo.get(conn, lease.mission_id)
+        if mission["initiator"] != "operator" and mission["subject"] == "strategy":
+            from forven.research_missions.shadow_readiness import _credential_store_present
+            if _credential_store_present(conn):
+                raise Blocked("credential_store", "This exercise requires a disposable credential-free profile.")
+            with kv_read_scope(connection=conn):
+                return _run(lease)
+    _run(lease)
+
+
+def _run(lease: authority.Lease) -> None:
     plan, digest = _load(lease)
     # Recheck local prices, funding and the protected boundary before even the
     # offline request if a worker is continuing an old declaration.

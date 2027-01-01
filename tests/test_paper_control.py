@@ -92,7 +92,7 @@ def _insert_open_trade(
 def _set_mid(asset: str, price: float) -> None:
     from forven.db import kv_set
 
-    kv_set("daemon_state", {"last_prices": {asset: price}})
+    kv_set("daemon_state", {"last_tick_ts": datetime.now(timezone.utc).timestamp(), "last_prices": {asset: price}})
 
 
 @pytest.fixture(autouse=True)
@@ -968,3 +968,31 @@ def test_manual_percentage_sizing_requires_current_routed_equity(
         assert caught.value.status_code in (409, 502)
         assert "sensitive provider detail" not in caught.value.detail
         assert "sizing" not in observed and "order" not in observed
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_manual_netted_close_retains_nested_order_and_wallet(forven_db, monkeypatch, force: bool) -> None:
+    from types import SimpleNamespace
+
+    from forven import live_netting
+    from forven.api_domains import trading
+
+    _insert_paper_strategy()
+    _insert_live_trade("L100", direction="long", size=1.0, entry_price=100.0)
+    _set_mid("BTC", 110.0)
+    monkeypatch.setattr(live_netting, "active_for", lambda vault: True)
+    monkeypatch.setattr(live_netting, "_stop_account", lambda testnet: "account")
+    monkeypatch.setattr(live_netting, "close_position", lambda *a, **kw: {
+        "netting": True, "netting_close_mode": "reduce", "filled_size": 1.0, "exit_price": 110.0,
+        "response": {"data": {"statuses": [{"filled": {"oid": 1234}}]}},
+    })
+    if force:
+        assert trading.force_close_trade("L100", SimpleNamespace(reason="test"))["ok"]
+    else:
+        pc.close_paper_position(STRATEGY_ID, reason="flatten")
+    trade = _get_trade("L100")
+    assert trade["fill_exit_price"] == 110
+    sd = json.loads(trade["signal_data"])
+    assert sd["netting_close_account"] == "account"
+    assert sd["netting_close_mode"] == "reduce"
+    assert sd["exit_exchange_order_id"] == "1234"

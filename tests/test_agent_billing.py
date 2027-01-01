@@ -887,13 +887,29 @@ def test_verified_free_recovery_keeps_tool_and_brain_replay_guards(forven_db: Pa
     kv_set("agent_checkpoint:77", {"inflight": True, "has_tools": True})
     reserve_call("lmstudio", "local", task_id=77, agent_id="researcher", token="")
     reserve_call("lmstudio", "local", task_id=-77, agent_id="brain", token="")
-    assert recover_dangling_runtime_tasks()["brain_blocked"] == 1
+    recovered = recover_dangling_runtime_tasks()
+    assert recovered["brain_blocked"] == recovered["agent_blocked"] == 1
     assert claim_pending_tasks("brain_invoke") == []
+    assert claim_pending_agent_tasks("researcher") == []
+    with get_db() as conn:
+        row = conn.execute("SELECT status, error FROM agent_tasks WHERE id=77").fetchone()
+        assert row["status"] == "blocked" and "prior tool was interrupted" in row["error"]
+    with pytest.raises(HTTPException, match="No safe checkpoint"):
+        resume_checkpoint(77)
+
+    # An installation upgraded with an already queued legacy task must
+    # still encounter the independent worker guard.
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO agent_tasks (id,agent_id,type,status,source) "
+            "VALUES(78,'researcher','research','pending','user')"
+        )
+    kv_set("agent_checkpoint:78", {"inflight": True, "has_tools": True})
     claimed = claim_pending_agent_tasks("researcher")[0]
     result = asyncio.run(run_agent_task({"id": "researcher"}, claimed))
     assert "prior tool was interrupted" in result["reason"]
     with pytest.raises(HTTPException, match="No safe checkpoint"):
-        resume_checkpoint(77)
+        resume_checkpoint(78)
 
 
 def test_rejected_paid_attempt_stays_released_after_a_conflicting_receipt(forven_db: Path) -> None:

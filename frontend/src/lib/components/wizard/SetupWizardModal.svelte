@@ -10,6 +10,7 @@
 	import { getCatalog, getJob } from '$lib/api/dataManager';
 	import type { DataJob } from '$lib/api/dataManagerTypes';
 	import { addToast } from '$lib/stores/processTracker';
+	import { effectiveRiskReport } from '$lib/settings/effective';
 	import { wizardOpen, wizardStep, closeWizard, clearWizardResume } from '$lib/stores/setupWizard';
 	import WizardStepRail, { type WizardRailStep } from './WizardStepRail.svelte';
 	import WelcomeStep from './steps/WelcomeStep.svelte';
@@ -87,6 +88,7 @@
 	let finishing = false;
 	let walletBusy = false;
 	let walletDirty = false;
+	let networkMismatch = false;
 	let discardAction: (() => void) | null = null;
 	let skipConfirmOpen = false;
 	let maxStepVisited = 0;
@@ -161,7 +163,14 @@
 
 	$: step = STEPS[$wizardStep] ?? STEPS[0];
 	$: hyperliquidConfigured = Boolean(settings?.hyperliquid_has_key);
-	$: hyperliquidTestnet = settings?.hyperliquid_testnet !== false;
+	$: savedTestnet = settings?.hyperliquid_testnet;
+	$: onMainnet = effectiveRiskReport(settings)?.on_mainnet;
+	// A fresh paper setup starts on Testnet. An existing wallet needs an
+	// explicit selection that agrees with the active network.
+	$: existingWallet = hyperliquidConfigured || settings.hyperliquid_wallet
+		|| settings.hyperliquid_api_address || settings.trading_mode === 'live';
+	$: selectedTestnet = typeof savedTestnet === 'boolean' ? savedTestnet : existingWallet ? null : true;
+	$: hyperliquidTestnet = onMainnet === null || onMainnet === selectedTestnet ? null : selectedTestnet;
 	$: connectedProviderIds = providers
 		.filter((p) => p?.status === 'active')
 		.map((p) => String(p.provider));
@@ -441,6 +450,9 @@
 						{:else if step.id === 'trading'}
 							<TradingModeStep
 								{settings}
+								savedNetwork={hyperliquidTestnet}
+								networkUnconfirmed={onMainnet === null}
+								bind:networkMismatch
 								bind:mode={tradingMode}
 								bind:busy={walletBusy}
 								bind:dirty={walletDirty}
@@ -462,7 +474,7 @@
 							<ReadyStep
 								{tradingMode}
 								{hyperliquidConfigured}
-								{hyperliquidTestnet}
+								hyperliquidTestnet={networkMismatch ? null : hyperliquidTestnet}
 								{connectedProviderIds}
 								{datasetCount}
 								{starterJobs}

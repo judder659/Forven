@@ -291,10 +291,11 @@ def _configure_logging() -> None:
     home_env = os.environ.get("FORVEN_HOME")
     try:
         if home_env:
+            from forven.config import configured_home
             from forven.logging_config import setup_rotating_file_logger
 
             setup_rotating_file_logger(
-                Path(home_env) / "logs" / "api.log", level=logging.INFO, fmt=fmt, also_stdout=True
+                configured_home(home_env) / "logs" / "api.log", level=logging.INFO, fmt=fmt, also_stdout=True
             )
         elif not logging.getLogger().handlers:
             logging.basicConfig(level=logging.INFO, format=fmt, stream=sys.stdout)

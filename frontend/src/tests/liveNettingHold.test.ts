@@ -1,4 +1,4 @@
-import { cleanup, render } from '@testing-library/svelte';
+import { cleanup, fireEvent, render } from '@testing-library/svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import LiveNettingPanel from '$lib/components/risk/LiveNettingPanel.svelte';
 import DeskSlots from '$lib/components/trading/desk/DeskSlots.svelte';
@@ -11,6 +11,107 @@ vi.mock('$lib/api/core', async (original) => ({
 afterEach(() => {
 	cleanup();
 	request.mockReset();
+	vi.useRealTimers();
+});
+
+const status = (size: number) => ({
+	enabled: true, active: true, books_on: false, coins: [],
+	settings: { live_netting_slots_override: size, live_netting_slot_coverage_pct: 95 },
+	slots: { slots: size, in_use: 1, slot_usd: 100 },
+});
+
+it.each(['risk', 'desk'])('treats a partial netting response as unavailable on %s', async surface => {
+	request.mockResolvedValueOnce({ ...status(8), error: 'Local ledger unavailable' });
+	const panel = surface === 'risk' ? render(LiveNettingPanel) : render(DeskSlots);
+	await panel.findByText(/Local ledger unavailable|Slots could not be read/);
+	expect(panel.container).not.toHaveTextContent(/No live position/);
+	expect(panel.queryByRole('button', { name: 'Turn off' })).toBeNull();
+});
+
+it('does not call an unswept coin a match', async () => {
+	request.mockResolvedValueOnce({ ...status(8), coins: [{
+		coin: 'ETH', book_units: 1, exchange_units: null, long_units: 1, short_units: 0, trades: [],
+	}] });
+	const panel = render(LiveNettingPanel);
+	const row = (await panel.findByText('ETH')).closest('tr');
+	expect(row).toHaveTextContent('checking');
+	expect(row).not.toHaveTextContent('matches');
+});
+
+it('keeps an explicit automatic slot draft across polls', async () => {
+	vi.useFakeTimers();
+	request.mockResolvedValue(status(8));
+	const panel = render(LiveNettingPanel);
+	await vi.advanceTimersByTimeAsync(0);
+	const input = panel.getByPlaceholderText('auto');
+	await fireEvent.input(input, { target: { value: '' } });
+	await vi.advanceTimersByTimeAsync(20_000);
+	expect(input).toHaveValue('');
+});
+
+it('keeps the saved slot count over a late poll', async () => {
+	vi.useFakeTimers();
+	let finish!: (next: ReturnType<typeof status>) => void;
+	request.mockResolvedValueOnce(status(8))
+		.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+		.mockResolvedValueOnce(status(12));
+	const panel = render(LiveNettingPanel);
+	await vi.advanceTimersByTimeAsync(0);
+	const input = panel.getByPlaceholderText('auto');
+	await fireEvent.input(input, { target: { value: '12' } });
+	await vi.advanceTimersByTimeAsync(20_000);
+	await fireEvent.click(panel.getByRole('button', { name: 'Save' }));
+	expect(panel.container).toHaveTextContent('1 of 12');
+	finish(status(8));
+	await vi.advanceTimersByTimeAsync(0);
+	expect(panel.container).toHaveTextContent('1 of 12');
+	expect(request).toHaveBeenCalledTimes(3);
+});
+
+it.each(['desk', 'risk'])('accepts a slow status read on %s before starting another poll', async surface => {
+	vi.useFakeTimers();
+	let finish!: (next: ReturnType<typeof status>) => void;
+	request.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+	const panel = surface === 'risk' ? render(LiveNettingPanel) : render(DeskSlots);
+	await vi.advanceTimersByTimeAsync(21_000);
+	finish(status(8));
+	await vi.advanceTimersByTimeAsync(0);
+	expect(panel.container).toHaveTextContent('of 8');
+	expect(request).toHaveBeenCalledOnce();
+});
+
+it.each(['desk', 'risk'])('drops the previous netting read and recovers after access loss on %s', async surface => {
+	vi.useFakeTimers();
+	request.mockResolvedValueOnce(status(8)).mockRejectedValueOnce(new Error('Access lost')).mockResolvedValueOnce(status(12));
+	const panel = surface === 'risk' ? render(LiveNettingPanel) : render(DeskSlots);
+	await vi.advanceTimersByTimeAsync(0);
+	expect(panel.container).toHaveTextContent('of 8');
+	await vi.advanceTimersByTimeAsync(20_000);
+	expect(panel.container).not.toHaveTextContent('of 8');
+	expect(panel.queryByRole('button', { name: 'Turn off' })).toBeNull();
+	await vi.advanceTimersByTimeAsync(20_000);
+	expect(panel.container).toHaveTextContent('of 12');
+});
+
+it('requires fresh status and a new confirmation after an unconfirmed netting change', async () => {
+	vi.useFakeTimers();
+	request.mockResolvedValueOnce(status(8)).mockResolvedValueOnce(status(8))
+		.mockResolvedValueOnce(status(12));
+	const panel = render(LiveNettingPanel);
+	await vi.advanceTimersByTimeAsync(0);
+	await fireEvent.click(panel.getByRole('button', { name: 'Turn off' }));
+	await fireEvent.input(panel.getByPlaceholderText('ONE PER COIN'), { target: { value: 'ONE PER COIN' } });
+	await fireEvent.click(panel.getByRole('button', { name: 'Turn off' }));
+	await vi.advanceTimersByTimeAsync(0);
+	expect(panel.getByRole('alert')).toHaveTextContent('change unconfirmed');
+	expect(panel.queryByRole('button', { name: 'Turn off' })).toBeNull();
+	expect(panel.container).not.toHaveTextContent('1 of 8');
+	await fireEvent.click(panel.getByRole('button', { name: 'Retry' }));
+	await vi.advanceTimersByTimeAsync(0);
+	expect(panel.container).toHaveTextContent('1 of 12');
+	await fireEvent.click(panel.getByRole('button', { name: 'Turn off' }));
+	expect(panel.getByPlaceholderText('ONE PER COIN')).toHaveValue('');
+	expect(request.mock.calls.filter(([, options]) => options?.method === 'POST')).toHaveLength(1);
 });
 
 it.each([0, 0.5])('shows the stop evidence and safe next step for a position of %s', async (held) => {

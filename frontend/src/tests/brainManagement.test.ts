@@ -208,6 +208,22 @@ describe('Brain management', () => {
 		expect(navigation.goto).toHaveBeenLastCalledWith('/tasks/T00007?returnTo=%2Fbrain');
 	});
 
+	it('filters by the linked research execution status without equating completion to success', async () => {
+		api.getBrainDecisions.mockResolvedValue({ items: [{ id: 12, cycle_id: 'research-' + 'f'.repeat(32),
+			outcome_display: 'completed', outcome_observed: null }], total: 1 });
+		app = mount(BrainDecisionsTab, { target });
+		await settle();
+		const select = target.querySelector('optgroup[label="Research status"]')!.closest('select')!;
+		select.value = 'completed';
+		select.dispatchEvent(new Event('change', { bubbles: true }));
+		await settle();
+		expect(api.getBrainDecisions).toHaveBeenLastCalledWith({
+			strategyId: 'S123', outcome: 'completed', offset: 0, limit: 50,
+		});
+		expect(button('research-').textContent).toContain('completed');
+		expect(button('research-').textContent).not.toContain('success');
+	});
+
 	it('blocks cycle requests after a stale refresh or disabled agent', async () => {
 		api.getBrainOverview.mockResolvedValue({
 			memory: notes, stats: {}, attention: [], active_tasks: [], activity: [], repeated_failures: [], recent_tasks: [],

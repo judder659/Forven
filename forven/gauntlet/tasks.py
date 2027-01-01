@@ -13,6 +13,7 @@ from forven import quick_screen_rule
 from forven.engine_provenance import artifact_engine_version
 from forven.gauntlet.engine import RETRYABLE_BLOCK_REASON_CODES, _SEPARATED_SCREEN_VERSION
 from forven.gauntlet.history import ResearchCalendar, _bar
+from forven.gauntlet.paper_evidence import MEASURED_REJECTION_CODES
 from forven.gauntlet.preview import selection_calendar, unsupported_quote_reason
 from forven.gauntlet.settings import minimum_fold_trades
 from forven.transition_evidence import VISIBLE_BASELINE_SQL, evidence_timestamp
@@ -637,6 +638,7 @@ def _prior_research_end(workflow: dict[str, Any]) -> tuple[datetime | None, bool
     those dates. Only read this candidate's research, never the sealed test.
     """
     from forven.db import kv_read_scope
+    from forven.research_missions import commission_record
     from forven.strategy_creation import observed_selection_end
     from forven.transition_evidence import is_nonresult_validation_row, result_object
 
@@ -662,11 +664,23 @@ def _prior_research_end(workflow: dict[str, Any]) -> tuple[datetime | None, bool
         # A later task may reuse a deleted task's display ID. Its cutoff
         # belongs to a different study. Require the original receipt instead.
         handoff = origin[1] if origin else None
-        if origin and origin[0] and (not handoff or origin[2]):
-            try:
+        try:
+            commissioned = commission_record.registered(conn, workflow["strategy_id"])
+            if commissioned:
+                latest = evidence_timestamp(commissioned["end"])
+                if latest is None:
+                    unverified = True
+                elif conn.execute(
+                    "SELECT 1 FROM agent_tasks WHERE id=? AND created_at=? AND display_id=?",
+                    (commissioned["task_id"], commissioned["task_created"], commissioned["origin"]),
+                ).fetchone():
+                    # Preserve any later previews of the original task, never those of a reused display ID.
+                    observed = observed_selection_end(commissioned["origin"])
+                    latest = max(latest, observed) if observed else latest
+            elif origin and origin[0] and (not handoff or origin[2]):
                 latest = observed_selection_end(origin[0])
-            except ValueError:
-                unverified = True
+        except ValueError:
+            unverified = True
         prior_ids = set()
         for event in conn.execute(
             """SELECT e.payload_json,e.event_type,e.workflow_id FROM gauntlet_events e
@@ -2669,6 +2683,10 @@ def run_confirmation_backtest(workflow: dict[str, Any], step: dict[str, Any]) ->
             **_calendar_hold("The confirmation did not score the full reserved period. Check data coverage."),
             "result_id": response["result_id"],
         }
+    from forven.gauntlet.recovery import empty_confirmation
+
+    if issue := empty_confirmation(confirmation_metrics, response["result_id"]):
+        return issue
     # Backfill an empty display summary for the declared-timeframe path. The
     # paper gate reads the completed step's persisted result directly, even
     # when this summary still describes the winning quick screen.
@@ -3564,6 +3582,11 @@ def _validation_wait(
     """A repairable gate must schedule the missing work, not just repeat the gate."""
     snapshot = details.get("gauntlet_status")
     steps = snapshot.get("steps") if isinstance(snapshot, dict) else None
+    if not keys and reason_code == "missing_evidence":
+        from forven.gauntlet.peer_replay import blocked_fit, message as peer_message
+
+        if fit := blocked_fit({"reason_code": reason_code, "gauntlet_status": snapshot}):
+            reason_code, message = "peer_coverage", peer_message(fit)
     observed = {step.get("step_key"): step for step in steps or [] if isinstance(step, dict)}
     reruns = {
         key: _rearm_validation(workflow, key, observed=observed.get(key)) for key in dict.fromkeys(keys)
@@ -3787,6 +3810,10 @@ def run_paper_promotion_gate(workflow: dict[str, Any], step: dict[str, Any]) -> 
     if code in {"zero_trade", "insufficient_trades", "data_quality_hold", "invalid_strategy_code",
                 "no_signal", "dead_market"}:
         outcome.update(merit=False, retryable=False)
+    elif raw_code in MEASURED_REJECTION_CODES:
+        # Use the gate's explicit decision. Review text can mention a
+        # previous failure even when the current check has no verdict.
+        outcome.update(merit=True, retryable=False)
     elif (kind == "evidence" or code == "gate_reject"
           or not (code.endswith("_reject") or code == "overfitting_guardrails")):
         # An unrecognised transition refusal carries no quality verdict.

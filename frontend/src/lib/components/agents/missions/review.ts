@@ -33,6 +33,17 @@ export function commandReview(
 		['Mission', mission.id], ['Version', String(request.expected_version)],
 		['Question', request.objective ?? mission.objective],
 	];
+	if (mission.subject === 'portfolio') {
+		rows.push(['Evidence', 'Same paper cohort and threshold, seven complete UTC days after start'],
+			['Deadline', timestamp(limits.deadline)], ['Cost', 'No model calls or queued work']);
+		if (request.reason) rows.push(['Reason', request.reason]);
+		return {
+			title: buttons[action] + '?', cta: buttons[action], rows, run, danger: action === 'cancel',
+			warn: action === 'start' ? 'Freeze the next full week. Return after it ends to check the prediction.'
+				: action === 'close' ? 'Record the result. Missing or incomparable evidence leaves the prediction unresolved.'
+				: 'End the observation without evaluating the prediction.',
+		};
+	}
 	if (mission.subject === 'setting') {
 		rows.push(['Data', 'Simulated workloads in isolated copies'], ['Scope', 'No changes to your profile']);
 		if (mission.study) rows.push(['Ideas in progress at once', `${mission.study.baseline} (control) → ${mission.study.variant} (trial)`]);

@@ -1,0 +1,65 @@
+{
+  "as_of_utc": "2026-12-30",
+  "base_commit": "36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7",
+  "scope": "Development selections on disposable copies with local edits. No approval or frozen release implied.",
+  "manifest_method": "Sorted regular non-symlink paths from git ls-files -co --exclude-standard -- forven scripts tests templates frontend pyproject.toml. Frontend contains frontend/ only. Python contains the rest. Hash UTF-8 lines of lowercase file SHA-256, two spaces, relative path and LF in sequence.",
+  "python": {
+    "file_count": 2066,
+    "manifest_sha256": "31f55eb188143a1d438c5f62e44004ffa9abf4fb0e7df53847ef2139922e8ca9",
+    "result": {
+      "tests": 435,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "command": "python -m pytest -n 7 --dist=load --tb=short -q tests/test_research_exclusions.py tests/test_paper_runtime_preflight.py tests/test_db_migration_safety.py tests/test_finish_db_layering.py tests/test_migrations.py tests/test_pool_dispatch_recheck.py tests/test_research_assignments.py tests/test_research_cohort_report.py tests/test_research_creation_owner.py tests/test_research_delegated_cancellation.py tests/test_research_delegated_candidate.py tests/test_research_delegated_ledger.py tests/test_research_delegated_paper.py tests/test_research_delegation.py tests/test_research_mission_budgets.py tests/test_research_mission_handoff.py tests/test_research_mission_local_sources.py tests/test_research_mission_recovery.py tests/test_research_mission_worker.py tests/test_research_overlap_study.py tests/test_research_policy.py tests/test_research_portfolio_proposals.py tests/test_research_remediation.py tests/test_research_routes.py tests/test_research_runtime.py tests/test_research_selection.py tests/test_reviewer_qualification.py tests/test_upgrade_snapshots.py",
+    "additional_selection": {
+      "command": "python -m pytest -n 2 --dist=load --tb=short -q tests/test_skeptic_qualification.py tests/test_skeptic_service.py tests/test_research_queue_freshness.py tests/test_research_paper_windows.py tests/test_research_guidance.py",
+      "result": {
+        "tests": 51,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      }
+    }
+  },
+  "frontend": {
+    "file_count": 822,
+    "manifest_sha256": "e58794e60034192919ea63ff850f07828e1556f526c86ada228f31bf51f04b35",
+    "command": "npm test -- --maxWorkers=3",
+    "files_passed": 166,
+    "tests_passed": 1895,
+    "svelte_check": {
+      "errors": 0,
+      "warnings": 0
+    },
+    "vite_build": "passed",
+    "packaged_build": "passed",
+    "packaged_assets": {
+      "html_pages": 35,
+      "inline_scripts": 35,
+      "local_assets": 178
+    }
+  },
+  "preflight": {
+    "revision": "36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7",
+    "decision": "hold",
+    "checked": {
+      "frontend": "Packaged content only. Checked 35 pages, 35 scripts and 178 assets."
+    },
+    "blocked": {
+      "source": "Freeze the combined candidate. Tracked or untracked changes remain.",
+      "soak": "No official uninterrupted 24-hour launcher evidence supplied.",
+      "pilot": "No separate seven-day integrated paper exercise supplied."
+    },
+    "independent_review_required": {
+      "freeze": "Confirm D, phase demonstrations, build and dependency hashes, CI and Windows results on this commit.",
+      "soak": "Review stderr, memory trend and filter latency against the base build.",
+      "pilot": "Verify seven days on this commit and a separate profile, fault evidence, weekly outcomes and reconciled receipts.",
+      "reviewer": "Verify S6 for the effective route, independent value, usage and service rehearsal. Scores alone cannot qualify it.",
+      "handback": "Independently verify Stop, owner handback, pending effects, backup, restore and Directed restart.",
+      "ui": "Bind artifacts to this commit and verify Svelte, frontend tests, both Playwright projects and operator readbacks.",
+      "decision": "Record gate R for the proposed scope. Local opt-in remains a separate operator decision."
+    }
+  }
+}

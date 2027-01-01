@@ -40,17 +40,21 @@ def _wrap_untrusted(payload: Any) -> str:
     """
     return _UNTRUSTED_PREFIX + json.dumps(payload) + _UNTRUSTED_SUFFIX
 
+from forven.agent_context import current_claim, current_tool
 from forven.agents.context import _current_agent_id_var, _current_task_display_id_var
-from forven.agents.tool_registry import register_tool
+from forven.agents.execution_state import current_execution
+from forven.agents.tool_registry import register_tool, require_active_tool_grant
 
-from forven.db import get_db
+from forven.db import get_db, kv_write_scope
 from forven.hypotheses import (
     add_hypothesis_artifact,
     create_hypothesis,
     list_hypothesis_artifacts,
     record_data_gap,
+    record_mission_data_gap,
     update_hypothesis,
 )
+from forven.research_missions import guidance
 from forven.strategy_creation import CREATION_AGENT_ID, OPERATOR_ORIGIN, declare_discovery_idea, discovery_plan
 from forven.strategy_extrapolation import extrapolate_strategy_spec, record_extrapolation_gaps
 
@@ -460,6 +464,22 @@ def _normalize_youtube_inspect_result(raw_result: Any) -> dict[str, Any]:
 
 
 @register_tool(
+    name="search_research_findings",
+    description="Return permitted prior study references for this research assignment. No outcome or action authority.",
+    input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+    permissions={"quant-researcher", "strategy-developer"},
+    category="research",
+)
+def _tool_search_research_findings(params: dict) -> str:
+    from forven.agent_context import current_tools_context
+
+    if params or not guidance.enabled(current_tools_context.get()):
+        return '{"items":[]}'
+    items = guidance.export_findings(_current_research_contract())
+    return json.dumps({"items": items}, separators=(",", ":"))
+
+
+@register_tool(
     name="create_hypothesis",
     description=(
         "Write down an idea before building strategies from it: the market behaviour it "
@@ -647,6 +667,9 @@ def _tool_create_hypothesis(params: dict) -> str:
             "error": "disproof is required: state the backtest or forward result that would show the idea is wrong.",
         })
     try:
+        execution = current_execution.get()
+        if execution and guidance.EXPOSURE in execution.checkpoint and not guidance.enabled("research"):
+            raise ValueError(guidance.CHANGED)
         fields = dict(
             title=params["title"],
             market_thesis=params["market_thesis"],
@@ -673,7 +696,9 @@ def _tool_create_hypothesis(params: dict) -> str:
             if not hypothesis:
                 raise ValueError("Cannot verify the original assignment. Review the running task.")
         else:
-            hypothesis = create_hypothesis(**fields)
+            hypothesis = guidance.declare_if_informed(fields)
+            if hypothesis is None:
+                hypothesis = create_hypothesis(**fields)
     except ValueError as exc:
         return json.dumps({"ok": False, "error": str(exc)})
     if operator_task:
@@ -1181,13 +1206,23 @@ def _tool_inspect_github_repo(params: dict) -> str:
 
 @register_tool(
     name="record_data_gap",
-    description="Record missing data that blocks a hypothesis or strategy.",
+    description=(
+        "Record a new evidence requirement once. Reuse known_blocker IDs for unchanged requests. "
+        "Supply a real linked_hypothesis_id or linked_strategy_id. "
+        "For a mission-wide gap in an active Brain specialist task, omit both and the server "
+        "will link the current mission. Never invent IDs or put a BM- ID in a strategy or hypothesis field."
+    ),
     input_schema={
         "type": "object",
         "properties": {
             "title": {"type": "string"},
             "category": {"type": "string"},
-            "missing_dataset": {"type": "string"},
+            "missing_dataset": {"type": "string", "description": (
+                "Describe the missing records. When known, add an exact source on its own line, e.g. "
+                "Source: series:ohlcv:BTC/USDT@4h (also oi, funding, ls_ratio, taker or basis), "
+                "workspace:reports/audit.md, result:<id>, strategy:<id>, trades:open or returns:BTC/USDT@4h. "
+                "For a required market end add a separate Required through: <UTC ISO timestamp> line. Never guess."
+            )},
             "linked_hypothesis_id": {"type": "string"},
             "linked_strategy_id": {"type": "string"},
             "missing_fields": {"type": "array", "items": {"type": "string"}},
@@ -1199,17 +1234,38 @@ def _tool_inspect_github_repo(params: dict) -> str:
     },
 )
 def _tool_record_data_gap(params: dict) -> str:
-    gap = record_data_gap(
-        title=params["title"],
-        category=params["category"],
-        missing_dataset=params["missing_dataset"],
-        linked_hypothesis_id=params.get("linked_hypothesis_id"),
-        linked_strategy_id=params.get("linked_strategy_id"),
-        missing_fields=params.get("missing_fields"),
-        why_it_matters=params.get("why_it_matters"),
-        requested_by_agent_id=params.get("requested_by_agent_id") or _current_agent_id(),
-        requested_by_model=params.get("requested_by_model"),
-    )
+    try:
+        for field in ("title", "category", "missing_dataset"):
+            if not isinstance(params.get(field), str) or not params[field].strip():
+                raise ValueError(f"{field} must be nonempty text")
+        fields = params.get("missing_fields", [])
+        if not isinstance(fields, list) or not all(isinstance(item, str) for item in fields):
+            raise ValueError("missing_fields must be a list of strings")
+        for field in ("linked_strategy_id", "linked_hypothesis_id"):
+            if field in params and params[field] is not None and not isinstance(params[field], str):
+                raise ValueError(f"{field} must be a real ID or omitted")
+        if {"linked_mission_id", "brain_mission_id", "mission_id"} & params.keys():
+            raise ValueError("Omit mission IDs. The current Brain mission is linked automatically.")
+        claim = current_claim.get()
+        if (not params.get("linked_hypothesis_id") and not params.get("linked_strategy_id")
+                and claim and claim.task_id > 0 and current_tool.get() == "record_data_gap"):
+            with kv_write_scope() as conn:
+                require_active_tool_grant(conn)
+                gap = record_mission_data_gap(conn, task_id=claim.task_id, agent_id=claim.agent_id, params=params)
+            return json.dumps({"ok": True, "data_gap": gap})
+        gap = record_data_gap(
+            title=params["title"],
+            category=params["category"],
+            missing_dataset=params["missing_dataset"],
+            linked_hypothesis_id=params.get("linked_hypothesis_id"),
+            linked_strategy_id=params.get("linked_strategy_id"),
+            missing_fields=params.get("missing_fields"),
+            why_it_matters=params.get("why_it_matters"),
+            requested_by_agent_id=claim.agent_id if claim else _current_agent_id() or params.get("requested_by_agent_id"),
+            requested_by_model=params.get("requested_by_model"),
+        )
+    except ValueError as exc:
+        return json.dumps({"ok": False, "error": str(exc)})
     return json.dumps({"ok": True, "data_gap": gap})
 
 

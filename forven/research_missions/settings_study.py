@@ -30,7 +30,7 @@ _PACKAGE = Path(__file__).resolve().parents[1]
 _WORKER = "research_missions/settings_study_worker.py"
 _SOURCES = (
     "research_missions/settings_study.py", "research_missions/settings_study_replay.py", _WORKER,
-    "research_missions/declarations.py", "research_missions/models.py",
+    "research_missions/declarations.py", "research_missions/models.py", "research_missions/creation_status.py",
     "api_core.py", "settings_apply.py", "research_contract.py", "strategy_creation.py", "creation_markets.py",
     "creation_research.py", "system_mode_policy.py", "brain.py", "db.py", "agent_claims.py", "creation_trials.py",
     "runtime_worker.py", "agents/runner.py", "agent_context.py", "agent_queue.py", "roster.py", "system_pause.py",

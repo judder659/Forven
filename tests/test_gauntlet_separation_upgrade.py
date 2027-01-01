@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -39,6 +39,46 @@ def test_separation_upgrade_does_not_reopen_an_archive(forven_db: object) -> Non
     assert kv_get(engine._engine_rebaseline_marker_key(sid)) is None
     with get_db() as conn:
         assert conn.execute("SELECT stage FROM strategies WHERE id=?", (sid,)).fetchone()[0] == "archived"
+
+
+@pytest.mark.parametrize("confirmation", ["unused", "used", "during_probe"])
+def test_archive_revival_requires_unused_confirmation_dates(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, confirmation: str,
+) -> None:
+    sid = _strategy(stage="archived")
+    wf = store.create_or_get_workflow(strategy_id=sid, settings_snapshot={"engine_version": 14})
+    steps = {s["step_key"]: s for s in store.get_workflow_detail(wf["id"])["steps"]}
+    _insert_result(sid, "walk_forward", result_id="old-wfa", engine_version=14, verdict="FAIL")
+    with get_db() as conn:
+        conn.execute("UPDATE gauntlet_workflows SET status='failed_gate' WHERE id=?", (wf["id"],))
+
+    def record_screen(overlap: bool) -> None:
+        # The adapter's last observation is dated Jan 1, inclusive. A
+        # confirmation reserve starting Jan 2 is still entirely unused.
+        boundary = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        plan = _plan() if overlap else replace(_plan(), validation_not_before=boundary)
+        store.update_step_status(steps["quick_screen"]["id"], "passed", output={"research_calendar": plan.as_dict()})
+
+    probes: list[str] = []
+
+    def probe(strategy_id: str) -> None:
+        probes.append(strategy_id)
+        if confirmation == "during_probe":
+            record_screen(True)
+
+    record_screen(confirmation == "used")
+    monkeypatch.setattr(engine, "_strategy_reproducibly_crashes", probe)
+    revived = confirmation == "unused"
+    assert engine.requeue_stale_engine_artifacts()["revived"] == int(revived)
+    assert probes == ([] if confirmation == "used" else [sid])
+    assert bool(kv_get(engine._engine_rebaseline_marker_key(sid))) == revived
+    with get_db() as conn:
+        stage = conn.execute("SELECT stage FROM strategies WHERE id=?", (sid,)).fetchone()[0]
+        assert stage == ("quick_screen" if revived else "archived")
+    if not revived:
+        detail = store.get_workflow_detail(wf["id"])
+        assert detail["workflow"]["status"] == "failed_gate"
+        assert not any(event["event_type"] == "workflow_reset" for event in detail["events"])
 
 
 def test_manual_reentry_uses_a_new_date_but_preserves_the_old_measurement(forven_db: object) -> None:

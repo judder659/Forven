@@ -31,6 +31,7 @@ from datetime import datetime, timedelta, timezone
 from statistics import mean
 from typing import Any
 
+from forven.evidence_quality import PAPER_EXIT_OK_SQL
 from forven.db import get_db, kv_get, kv_set_best_effort
 from forven.trade_accounting import missing_reference_sql, net_pnl_sql
 from forven.transition_evidence import PAPER_FORWARD_SQL
@@ -103,7 +104,7 @@ def measured_execution_skew(
         if bucket == "paper":
             from forven.policy import _paper_trade_window_since
 
-            paper_filter = f"AND {PAPER_FORWARD_SQL}"
+            paper_filter = f"AND {PAPER_FORWARD_SQL} AND ({PAPER_EXIT_OK_SQL})"
             since = _paper_trade_window_since(params_row)
             if since:
                 paper_filter += " AND datetime(closed_at) >= datetime(?)"
@@ -206,7 +207,7 @@ def _paper_forward_stats(strategy_id: str, since: str | None = None) -> dict[str
                 WHERE COALESCE(strategy_id, strategy) = ?
                   AND status = 'CLOSED'
                   AND execution_type IN ('paper', 'paper_challenger')
-                  AND {PAPER_FORWARD_SQL}
+                  AND {PAPER_FORWARD_SQL} AND ({PAPER_EXIT_OK_SQL})
                   AND (? IS NULL OR datetime(closed_at) >= datetime(?))""",
             (strategy_id, since or None, since or None),
         ).fetchone()

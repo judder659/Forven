@@ -157,7 +157,7 @@ describe('portfolio evidence', () => {
 		let resolve!: (result: PortfolioSnapshot) => void;
 		vi.mocked(getPortfolio).mockResolvedValueOnce(snapshot())
 			.mockReturnValueOnce(new Promise(done => resolve = done))
-			.mockResolvedValueOnce({...snapshot(), scope_id: 'next'});
+			.mockImplementationOnce(async () => ({...snapshot(), scope_id: 'next'}));
 		const seen: PortfolioState[] = [];
 		const unsub = store.subscribe(value => seen.push(value));
 		await vi.advanceTimersByTimeAsync(46_000);
@@ -169,6 +169,41 @@ describe('portfolio evidence', () => {
 		await flush();
 		expect(seen.at(-1)).toMatchObject({stale: false, value: {scope_id: 'next'}});
 		cancel();
+	});
+
+	it('does not renew current headroom on a cached snapshot and recovers on a fresh read', async () => {
+		const cached = snapshot();
+		vi.mocked(getPortfolio).mockResolvedValue(cached);
+		const panel = render(PortfolioBudgetStrip, { network: 'testnet' });
+		await flush();
+		expect(panel.getByTestId('portfolio-room')).toHaveTextContent('$41.20');
+		await vi.advanceTimersByTimeAsync(46_000);
+		expect(getPortfolio).toHaveBeenCalledTimes(3);
+		expect(panel.getByTestId('portfolio-room')).toHaveTextContent('Unknown');
+		vi.mocked(getPortfolio).mockResolvedValueOnce(snapshot());
+		await fireEvent.click(panel.getByRole('button', { name: 'Refresh' }));
+		await vi.advanceTimersByTimeAsync(801);
+		expect(panel.getByTestId('portfolio-room')).toHaveTextContent('$41.20');
+	});
+
+	it('withholds capacity on expired, future-dated and incomplete wallet responses', async () => {
+		const current = snapshot();
+		const store = createPortfolioStore();
+		vi.mocked(getPortfolio)
+			.mockResolvedValueOnce({ ...current, as_of_ms: Date.now() - 50_000 })
+			.mockResolvedValueOnce({ ...current, as_of_ms: Date.now() + 60_000 })
+			.mockResolvedValueOnce({ ...current, scope: { ...current.scope, wallet: '' } })
+			.mockResolvedValueOnce(current);
+		const seen: PortfolioState[] = [];
+		const unsub = store.subscribe(value => seen.push(value));
+		await flush();
+		for (let i = 0; i < 3; i++) {
+			expect(seen.at(-1)).toMatchObject({ stale: true, loading: false });
+			store.refresh();
+			await vi.advanceTimersByTimeAsync(801);
+		}
+		expect(seen.at(-1)).toMatchObject({ stale: false, value: current });
+		unsub();
 	});
 
 	it('rejects out-of-order or simulation snapshots on the monitoring surface', async () => {
@@ -281,4 +316,22 @@ it('keeps real entry holds and runtime warnings visible with the pool', async ()
 	expect(view.queryByTestId('portfolio-budget')).toBeNull();
 	expect(view.getByText('Entries held for review.')).toBeVisible();
 	expect(view.getByText('Execution code changed since startup')).toBeVisible();
+});
+
+it('surfaces unverified protection after a known hold until access is denied', async () => {
+	const data = snapshot();
+	data.entry_permission = 'held';
+	data.exit_health = 'review';
+	vi.mocked(getPortfolio).mockResolvedValueOnce(data)
+		.mockRejectedValueOnce(new ApiError(503, 'Portfolio evidence unavailable'))
+		.mockRejectedValueOnce(new ApiError(403, 'Operator access was refused'));
+	const view = render(PortfolioBudgetStrip, { network: 'testnet', compact: true, alertsOnly: true });
+	await flush();
+	expect(view.getByText('Exits need review.')).toBeVisible();
+	await vi.advanceTimersByTimeAsync(20_000);
+	expect(view.getByText('Current portfolio status unavailable.')).toBeVisible();
+	expect(view.getByText('Last report flagged exits for review.')).toBeVisible();
+	await vi.advanceTimersByTimeAsync(20_000);
+	expect(getPortfolio).toHaveBeenCalledTimes(3);
+	expect(view.queryByText('Last report flagged exits for review.')).toBeNull();
 });

@@ -27,6 +27,7 @@ from typing import Any
 
 from forven.candle_intervals import INTERVAL_TO_MS
 from forven.symbols import normalize_symbol
+from forven.evidence_quality import paper_exit_ok_sql
 from forven.transition_evidence import PAPER_FORWARD_SQL, result_object
 
 log = logging.getLogger("forven.maker_shadow")
@@ -394,6 +395,10 @@ def _load_closed_paper_trades(
     ]
     if has_signal_data:
         where_parts.append(f"({PAPER_FORWARD_SQL.replace('signal_data', 't.signal_data')})")
+
+    if {"signal_data", "entry_price", "fill_entry_price", "exit_price", "fill_exit_price",
+            "closed_at", "direction"} <= cols:
+        where_parts.append(paper_exit_ok_sql(joined=True))
 
     order_expr = "t.asset, t.opened_at"
     if "id" in cols:

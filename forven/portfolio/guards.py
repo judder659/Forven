@@ -125,7 +125,10 @@ def _generation(conn: sqlite3.Connection, strategy: str, rows: list[dict[str, An
         elif key == "daily_risk":
             value = _stable_json(value, keep=("date", "start_equity"))
         elif key == "forven:live_netting:last_sweep":
-            value = _stable_json(value, drop=("at", "started_ns"))
+            # The sweep counts a pending coin before skipping its unfilled
+            # reservation. Its loop count can change on our own preflight.
+            # Positions, stops, mismatches and all other evidence stay bound.
+            value = _stable_json(value, drop=("at", "started_ns", "coins"))
         controls.append((key, value))
     positions = [
         tuple(row)

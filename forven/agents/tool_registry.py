@@ -47,6 +47,7 @@ from forven.agents.context import (
 from forven.agents.execution_state import IncompleteTask, current_execution
 from forven.db import agent_task_is_mission, get_db
 from forven.redact import redact
+from forven.research_missions import guidance
 from forven.roster import REVIEW_TASK_TYPE, is_experiment_review
 
 # ---------------------------------------------------------------------------
@@ -431,6 +432,8 @@ def _resolve_tool_enabled(
     context: str,
 ) -> bool:
     """Override-resolution order: exact name > mcp:<server> > category:<cat> > default."""
+    if tool.name == guidance.TOOL and not guidance.enabled(context):
+        return False
     if is_experiment_review(None, context):
         return False
     if tool.name in overrides:
@@ -486,7 +489,7 @@ def get_tools_for_agent(
             subject in tool.permissions for subject in subjects
         ):
             continue
-        if use_context and not _resolve_tool_enabled(tool, overrides, context or ""):
+        if (use_context or tool.name == guidance.TOOL) and not _resolve_tool_enabled(tool, overrides, context or ""):
             continue
         result.append({
             "name": tool.name,
@@ -515,7 +518,7 @@ def filter_tools_for_context(
     if experiment_review_active(agent_id, context):
         return []
     if context not in VALID_CONTEXTS:
-        return tools
+        return [entry for entry in tools if entry.get("name") != guidance.TOOL]
     overrides = _load_toolset_overrides(agent_id, context or "")
     out: list[dict] = []
     for entry in tools:
@@ -551,7 +554,10 @@ def compute_effective_toolset(
         # Determine the matching rule + result.
         source = "default-allow"
         enabled = True
-        if tool.name in overrides:
+        if tool.name == guidance.TOOL and not guidance.enabled(context):
+            enabled = False
+            source = "default-deny"
+        elif tool.name in overrides:
             enabled = overrides[tool.name]
             source = f"override:tool:{tool.name}"
         elif tool.name.startswith("mcp_"):
@@ -853,6 +859,8 @@ def _grant_denial(tool: ToolDef, conn: sqlite3.Connection | None) -> str:
         return _REVIEW_DENIAL
     agent_id = _current_agent_id_var.get()
     context = _current_tools_context_var.get()
+    if tool.name == guidance.TOOL and not guidance.enabled(context):
+        return "Research guidance is unavailable."
     claim = current_claim.get()
     if claim is not None:
         if not conn or claim.agent_id != agent_id or context not in VALID_CONTEXTS:
@@ -884,7 +892,7 @@ def _may_mutate(name: str) -> bool:
     """Unclassified tools (including external MCP handlers) need a durable boundary."""
     from forven.agents.tool_definitions import CHAT_AUTO_READONLY_TOOL_NAMES
 
-    return name not in CHAT_AUTO_READONLY_TOOL_NAMES
+    return name != guidance.TOOL and name not in CHAT_AUTO_READONLY_TOOL_NAMES
 
 
 async def _dispatch_tool(tool: ToolDef, payload: dict) -> str:
@@ -994,6 +1002,8 @@ async def execute_tool(tool_name: str, tool_input: dict) -> str:
             tool_name=tool_name,
             task_display_id=current_task_display_id,
             agent_id=current_agent_id,
+            # A gap receipt is a single bounded JSON object with a verified fingerprint.
+            max_chars_per_line=DEFAULT_MAX_BYTES if tool_name == "inspect_gap_evidence" else DEFAULT_MAX_CHARS_PER_LINE,
         )
     except Exception as exc:
         log.warning("tool output post-processing failed for %s: %s", tool_name, exc)

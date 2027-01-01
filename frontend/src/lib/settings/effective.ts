@@ -9,7 +9,7 @@ export interface EffectiveRiskValue {
 }
 
 export interface EffectiveRiskReport {
-  on_mainnet: boolean;
+  on_mainnet: boolean | null;
   leverage_cap: number | null;
   master_wallet_uses_slots?: boolean;
   locked: Record<string, EffectiveRiskValue>;
@@ -19,6 +19,15 @@ export function effectiveRiskReport(settings: unknown): EffectiveRiskReport | nu
   const report = (settings as { risk_effective?: unknown } | null)?.risk_effective;
   if (!report || typeof report !== 'object') return null;
   return report as EffectiveRiskReport;
+}
+
+// An explicit null means the active wallet network is unconfirmed. Only
+// older responses without a network report may use the saved preference.
+export function effectiveMainnet(settings: { hyperliquid_testnet?: unknown }): boolean | null | undefined {
+  const mainnet = effectiveRiskReport(settings)?.on_mainnet;
+  if (mainnet === null || typeof mainnet === 'boolean') return mainnet;
+  const testnet = settings?.hyperliquid_testnet;
+  return typeof testnet === 'boolean' ? !testnet : undefined;
 }
 
 export function effectiveValueFor(settings: unknown, backendPath: string): EffectiveRiskValue | null {

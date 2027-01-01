@@ -182,8 +182,8 @@ export function getIdentityAudit(): Promise<IdentityAuditResponse> {
 	return fetchApi('/data/identity/audit', { timeoutMs: LONG_TIMEOUT_MS });
 }
 
-export function getUniversePlanDiff(): Promise<UniversePlanDiff> {
-	return fetchApi('/data/universe/plan-diff');
+export function getUniversePlanDiff(signal?: AbortSignal): Promise<UniversePlanDiff> {
+	return fetchApi('/data/universe/plan-diff', { signal });
 }
 
 // ---------------------------------------------------------------- freshness (B)
@@ -230,8 +230,8 @@ export function getJobsSummary(signal?: AbortSignal): Promise<DataJobSummary> {
 	return fetchApi('/data/jobs/summary', { signal });
 }
 
-export function getJob(id: string): Promise<DataJob> {
-	return fetchApi(`/data/jobs/${seg(id)}`);
+export function getJob(id: string, signal?: AbortSignal): Promise<DataJob> {
+	return fetchApi(`/data/jobs/${seg(id)}`, { signal });
 }
 
 export async function cancelJob(id: string): Promise<DataJob> {
@@ -240,6 +240,10 @@ export async function cancelJob(id: string): Promise<DataJob> {
 
 export async function retryJob(id: string): Promise<DataJob> {
 	return jobOf(await fetchApi<DataJob | { job: DataJob }>(`/data/jobs/${seg(id)}/retry`, { method: 'POST' }));
+}
+
+export function clearFailedJobs(routine?: boolean): Promise<{ deleted: number }> {
+	return fetchApi(`/data/jobs/clear-failed${toQuery({ routine })}`, { method: 'POST' });
 }
 
 export async function extendHistory(request: HistoryExtendRequest): Promise<DataJob> {

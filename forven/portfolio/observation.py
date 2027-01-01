@@ -132,6 +132,8 @@ class Capture:
             or (strat.get("params") or {}).get("execution_profile")
             or {}
         )
+        from forven.venue_observations import context
+
         known = _ms()
         row = self.candidates.setdefault(
             key,
@@ -153,6 +155,7 @@ class Capture:
                 "bar": bar_label,
                 "bar_ms": _bar_ms(bar),
                 "known_ms": known,
+                "venue_context": context(self.snapshot["scope"]["network"], asset, known),
                 "first_quote": latest_quote(
                     self.snapshot["scope"]["network"], asset, known
                 ),
@@ -360,7 +363,16 @@ class Capture:
             key for key, report in self.reports.items() if report["outcome"] == "failed"
         )
         received = len(self.reports)
+        from forven.venue_observations import depth
+
         candidates = list(self.candidates.values())
+        for item in candidates:
+            # Never wait for a quote or substitute a later quote for the decision.
+            at = _ms()
+            quote = latest_quote(self.snapshot["scope"]["network"], item["asset"], at)
+            item["depth"] = depth(item)
+            item["scan_end_ms"] = at
+            item["delayed_quote"] = quote if quote and quote["at_ms"] > item["known_ms"] else None
         with self.connect(0.025) as conn:
             # These are point-in-time observations only. Never reserve the
             # SQLite writer while reading trade evidence or serializing it.

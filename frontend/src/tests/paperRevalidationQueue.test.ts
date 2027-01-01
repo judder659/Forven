@@ -20,6 +20,22 @@ function data(status: PaperRevalidation['status'] = 'running', id = 'S/01'): Pap
 describe('paper revalidation queue', () => {
 	afterEach(() => { cleanup(); get.mockReset(); retry.mockReset(); });
 
+	it('keeps the queue link target while loading and shows Manual mode guidance', async () => {
+		const waiting = data('retry');
+		Object.assign(waiting.items[0], {
+			action: 'Manual mode pauses automatic paper rechecks. Review System mode in Settings → Automation.',
+			automatic_paused: true, next_attempt_at: '2026-12-30T02:00:00Z',
+		});
+		let finish!: (value: PaperRevalidationOverview) => void;
+		get.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+		const view = render(PaperRevalidationQueue);
+		expect(view.container.querySelector('#paper-rechecks')).toBeInTheDocument();
+		finish(waiting);
+		await fireEvent.click(await screen.findByRole('button', { name: /View all/ }));
+		expect(await screen.findByText(/Manual mode pauses automatic paper rechecks/)).toBeVisible();
+		expect(screen.queryByText(/Next attempt/)).toBeNull();
+	});
+
 	it('keeps a damaged research policy on hold until a reviewed cutoff is available', async () => {
 		const broken = data('held');
 		Object.assign(broken.items[0], {

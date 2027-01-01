@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
+from forven.paper_integrity import increase_hold
 from forven.portfolio.models import identity
 from forven.portfolio.pool_access import version, write
 from forven.portfolio.pool_receipts import APPROVALS, TRIALS, account, kv
@@ -38,6 +39,8 @@ def adoption(conn: sqlite3.Connection) -> dict[str, Any]:
         row = dict(r)
         sid = row["id"]
         prior, binding = upgrade._admission(conn, row, before, caps.get(sid, {}))
+        if hold := increase_hold(conn, sid):
+            raise ValueError(hold)
         if not prior["_unlocked"] or sid in kv(conn, TRIALS):
             raise ValueError("existing_hold")
         grants[sid] = {

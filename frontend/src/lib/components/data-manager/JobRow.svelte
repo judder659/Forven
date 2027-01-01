@@ -2,6 +2,7 @@
 	// One data job: status in words, what it works on, progress with an ETA,
 	// the error in plain language, and Cancel / Retry.
 	import { createEventDispatcher } from 'svelte';
+	import { asRecord } from '$lib/api/core';
 	import { cancelJob, retryJob } from '$lib/api/dataManager';
 	import type { DataJob } from '$lib/api/dataManagerTypes';
 	import { clock } from '$lib/stores/dataManager';
@@ -18,11 +19,19 @@
 		jobSeriesText,
 		jobStatusClass,
 		originLabel,
+		plural,
 		progressFraction,
 		progressText,
 	} from './format';
 
 	export let job: DataJob;
+
+	type ReclaimResult = {
+		kind?: string;
+		moved?: number;
+		rows_pruned?: number;
+		failed?: Array<{ id: string; error: string }>;
+	};
 
 	const dispatch = createEventDispatcher<{ changed: DataJob }>();
 	let busy = false;
@@ -35,11 +44,32 @@
 	$: whenWord = running ? 'started' : job.status === 'queued' ? 'queued' : 'finished';
 	$: series = jobSeriesText(job);
 	$: tick = job.routine && job.result && typeof job.result === 'object' ? (job.result as Record<string, number>) : null;
+	$: reclaim = job.kind === 'reclaim' && job.result && typeof job.result === 'object' ? (job.result as ReclaimResult) : null;
+	$: reclaimFailures = Array.isArray(reclaim?.failed) ? reclaim.failed : [];
+	$: reclaimProgress = reclaim?.kind === 'revisions'
+		? `${plural(reclaim.rows_pruned ?? 0, 'revision')} pruned`
+		: `${plural(reclaim?.moved ?? 0, 'item')} moved`;
+	$: history = job.kind === 'history_extend' && job.status === 'succeeded' ? asRecord(job.result) : null;
+	$: historyFailures = Object.entries(asRecord(history?.symbols) ?? {}).flatMap(([symbol, stats]) =>
+		Object.entries(asRecord(stats) ?? {}).flatMap(([key, message]) =>
+			key.endsWith('_error') && typeof message === 'string'
+				? [{ symbol, stream: key.slice(0, -'_error'.length), message }]
+				: [],
+		),
+	);
+	$: historyErrorCount = typeof history?.errors === 'number' ? history.errors : historyFailures.length;
+	$: finishedWithErrors = reclaimFailures.length > 0 || historyErrorCount > 0;
+	$: statusLabel = finishedWithErrors ? 'Finished with errors' : JOB_STATUS_LABEL[job.status] ?? job.status;
+	$: statusClass = finishedWithErrors ? 'border-amber-900 text-amber-400' : jobStatusClass(job.status);
 
 	async function cancel() {
 		busy = true;
 		const next = await runAction('Cancelling the job', () => cancelJob(job.id), {
-			success: (j) => (j.status === 'cancelled' ? `Cancelled “${j.title}”` : `Asked “${j.title}” to stop at its next checkpoint`),
+			success: (j) => {
+				if (j.status === 'cancelled') return `Cancelled “${j.title}”`;
+				if (j.status === 'running' || j.status === 'queued') return `Asked “${j.title}” to stop at its next checkpoint`;
+				return `“${j.title}” already finished`;
+			},
 		});
 		busy = false;
 		if (next) dispatch('changed', next);
@@ -57,7 +87,7 @@
 	<div class="flex items-start gap-2">
 		<div class="min-w-0 flex-1">
 			<div class="flex min-w-0 items-center gap-2">
-				<span class="shrink-0 border px-1 py-px font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] {jobStatusClass(job.status)}">{JOB_STATUS_LABEL[job.status] ?? job.status}</span>
+				<span class="shrink-0 border px-1 py-px font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] {statusClass}">{statusLabel}</span>
 				<span class="truncate text-[12px] text-sc-ink" title={job.title}>{job.title}</span>
 			</div>
 			<div class="mt-0.5 flex flex-wrap gap-x-1.5 text-[10px] text-sc-ink3">
@@ -103,6 +133,26 @@
 		<div class="mt-1 font-mono text-[10px] tabular-nums text-sc-ink2">
 			refreshed {formatCount(tick.refreshed)} · +{formatCount(tick.bars_added)} bars{#if tick.failed} · <span class="text-amber-400">{tick.failed} failed</span>{/if}{#if tick.deferred} · {formatCount(tick.deferred)} deferred{/if}
 		</div>
+	{/if}
+	{#if reclaimFailures.length}
+		<details class="mt-1 text-[11px]">
+			<summary class="cursor-pointer text-amber-400">{plural(reclaimFailures.length, 'item')} failed · {reclaimProgress}</summary>
+			<ul class="ml-4 list-disc break-all text-sc-ink3">
+				{#each reclaimFailures as failure}
+					<li>{failure.id} · {failure.error}</li>
+				{/each}
+			</ul>
+		</details>
+	{/if}
+	{#if historyErrorCount > 0}
+		<details class="mt-1 text-[11px]">
+			<summary class="cursor-pointer text-amber-400">{plural(historyErrorCount, 'history error')}</summary>
+			<ul class="ml-4 list-disc break-words text-sc-ink3">
+				{#each historyFailures as failure}
+					<li>{failure.symbol} · {failure.stream} · {failure.message}</li>
+				{/each}
+			</ul>
+		</details>
 	{/if}
 	{#if job.error}
 		<div class="mt-1 text-[11px] {job.status === 'interrupted' ? 'text-amber-400' : 'text-red-400'}" title={job.error.message}>

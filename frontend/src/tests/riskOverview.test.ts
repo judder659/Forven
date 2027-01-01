@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { accountReadings, activity, breakerHealth, distribution, riskLink, scopedPositions, sectionFor, signedExposure, signedReadings } from '../lib/components/risk/overview';
+import { accountReadings, activity, breakerHealth, distribution, paperPositionRows, riskLink, scopedPositions, sectionFor, signedExposure, signedReadings } from '../lib/components/risk/overview';
 import { snapshot } from './pilotFixture';
 
 const dashboard = { account: { accountValue: 950 } };
@@ -54,6 +54,15 @@ describe('risk overview', () => {
 		]},null);
 		expect(distribution(positions!).map(s=>[s.asset,s.share,s.offset])).toEqual([['ETH',.75,0],['BTC',.25,.75]]);
 		expect(scopedPositions('paper',{positions:[{asset:'BTC'}]},null)).toBeNull();
+	});
+
+	it('accepts both paper execution engines and rejects incomplete or mixed-scope positions', () => {
+		const paper = { id: 'P1', execution_type: 'paper', asset: 'BTC' };
+		const challenger = { id: 'P2', execution_type: 'paper_challenger', asset: 'ETH' };
+		const trades = [paper, challenger];
+		expect(scopedPositions('paper', null, paperPositionRows({ trades, total: 2 }))?.map(row => row.asset)).toEqual(['BTC', 'ETH']);
+		expect(paperPositionRows({ trades, total: 3 })).toBeNull();
+		expect(paperPositionRows({ trades: [paper, { ...challenger, execution_type: 'live' }], total: 2 })).toBeNull();
 	});
 
 	it('keeps global stops visible in both scopes and liquidity checks in live only', () => {

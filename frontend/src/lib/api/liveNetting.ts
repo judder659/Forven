@@ -155,30 +155,46 @@ export interface NettingStatus {
 
 export type NettingResolveAction = 'trade_to_books' | 'close_books';
 
-export function getLiveNetting(): Promise<NettingStatus> {
-	return fetchApi<NettingStatus>('/api/live/netting');
+// The backend can return a partial status with HTTP 200 during recovery.
+// An empty coin list in that response is not proof that the account is flat.
+function verifiedStatus(status: NettingStatus): NettingStatus {
+	if (!status || status.error != null || typeof status.active !== 'boolean'
+		|| typeof status.enabled !== 'boolean' || !status.settings || !Array.isArray(status.coins)) {
+		throw new Error(status?.error || 'Live netting status is incomplete.');
+	}
+	return status;
 }
 
-export function setLiveNetting(enabled: boolean, confirm?: string): Promise<NettingStatus> {
-	return fetchApi<NettingStatus>('/api/live/netting', {
+export async function getLiveNetting(): Promise<NettingStatus> {
+	return verifiedStatus(await fetchApi<NettingStatus>('/api/live/netting'));
+}
+
+export async function setLiveNetting(enabled: boolean, confirm?: string): Promise<NettingStatus> {
+	const status = verifiedStatus(await fetchApi<NettingStatus>('/api/live/netting', {
 		method: 'POST',
 		body: JSON.stringify({ enabled, confirm: confirm ?? null })
-	});
+	}));
+	if (status.enabled !== enabled) throw new Error('Netting change unconfirmed. Refresh before retrying.');
+	return status;
 }
 
-export function updateLiveNettingSettings(changes: {
+export async function updateLiveNettingSettings(changes: {
 	slots_override?: number;
 	slot_coverage_pct?: number;
 	disaster_gap_pct?: number;
 }): Promise<NettingStatus> {
-	return fetchApi<NettingStatus>('/api/live/netting/settings', {
+	const status = verifiedStatus(await fetchApi<NettingStatus>('/api/live/netting/settings', {
 		method: 'POST',
 		body: JSON.stringify(changes)
-	});
+	}));
+	if (changes.slots_override != null && status.settings.live_netting_slots_override !== changes.slots_override) {
+		throw new Error('Slot count unconfirmed. Refresh before retrying.');
+	}
+	return status;
 }
 
 export function checkLiveNetting(): Promise<NettingStatus> {
-	return fetchApi<NettingStatus>('/api/live/netting/check', { method: 'POST' });
+	return fetchApi<NettingStatus>('/api/live/netting/check', { method: 'POST' }).then(verifiedStatus);
 }
 
 export function retireOffsettingLegs(
@@ -216,5 +232,5 @@ export function resolveLiveNetting(coin: string, action: NettingResolveAction): 
 	return fetchApi<NettingStatus>('/api/live/netting/resolve', {
 		method: 'POST',
 		body: JSON.stringify({ coin, action })
-	});
+	}).then(verifiedStatus);
 }

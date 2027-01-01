@@ -117,6 +117,41 @@ def test_init_db_records_legacy_bulk_migration():
         assert mig.is_applied(conn, f"legacy_bulk_v{SCHEMA_VERSION}") is True
 
 
+def test_job_history_index_upgrade_preserves_legacy_rows(in_memory_conn: sqlite3.Connection) -> None:
+    from forven.job_history import BACKTEST_JOB_ID, TASK_BUCKET, TASK_JOB_ID
+
+    conn = in_memory_conn
+    conn.execute("CREATE TABLE tasks(id INTEGER PRIMARY KEY, payload TEXT, status TEXT, created_at TEXT, completed_at TEXT)")
+    conn.execute("CREATE TABLE backtest_results(result_id TEXT PRIMARY KEY, config_json TEXT)")
+    conn.executemany(
+        "INSERT INTO tasks(payload,status,created_at,completed_at) VALUES (?, 'done', ?, ?)",
+        [
+            ('{"job_id":"early"}', "2001-01-01T01:01:01Z", "2026-12-03T11:22:33.987654-04:00"),
+            ("broken", "2026-12-01 13:00:00", None),
+            (None, "now", ""),
+            ('{"job_id":""}', "2026-02-30T12:00:00Z", None),
+        ],
+    )
+    conn.executemany("INSERT INTO backtest_results VALUES (?,?)", [("good", '{"job_id":"early"}'), ("bad", "{")])
+    before = list(conn.execute("SELECT * FROM tasks ORDER BY id"))
+    conn.execute("PRAGMA trusted_schema=OFF")
+    mig._install_job_history_indexes(conn)
+    mig._install_job_history_indexes(conn)
+    assert list(conn.execute("SELECT * FROM tasks ORDER BY id")) == before
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    assert conn.execute(f"SELECT COUNT(*) FROM tasks WHERE {TASK_BUCKET} IS NOT NULL").fetchone()[0] == 1
+    assert conn.execute(f"SELECT id FROM tasks WHERE {TASK_JOB_ID}='task_2'").fetchone()[0] == 2
+    assert conn.execute(f"SELECT result_id FROM backtest_results WHERE {BACKTEST_JOB_ID}='early'").fetchone()[0] == "good"
+    names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert "idx_tasks_job_update" in names
+    if mig._supports_json_indexes(conn):
+        assert {"idx_tasks_job_identity", "idx_backtest_results_job_identity"} <= names
+    # No custom functions or provider configuration should be needed to write new rows.
+    conn.execute("UPDATE tasks SET completed_at='2026-12-05T00:00:00Z',payload='{' WHERE id=2")
+    conn.execute("UPDATE backtest_results SET config_json=NULL")
+    assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
 def test_portfolio_position_execution_type_migration_backfills(in_memory_conn):
     in_memory_conn.execute(
         """CREATE TABLE portfolio_positions (

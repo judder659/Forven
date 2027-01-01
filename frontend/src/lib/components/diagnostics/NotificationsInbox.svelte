@@ -8,6 +8,7 @@
 		type ForvenNotification,
 	} from '$lib/api';
 	import { triggerHeartbeat } from '$lib/stores/heartbeat';
+	import { removeAcknowledgedNotifications } from '$lib/stores/toasts';
 	import { createRealtimeRefresh, type RealtimeRefreshController } from '$lib/utils/realtime';
 	import {
 		loadLastSeenNotificationId,
@@ -82,22 +83,71 @@
 	}
 
 	let readVersion = 0;
+	let logVersion = 0;
+	let sourceRevision = 0;
+	let inboxScope: string | null | undefined;
+	let logScope: string | null | undefined;
+	// A feed requested before an acknowledgement may arrive after it.
+	let acknowledgedDuringRead = new Map<number, string>();
 	let lastRead: Date | null = null;
+
+	function clearLog() {
+		++logVersion;
+		logScope = undefined;
+		logItems = [];
+		logHasMore = false;
+		logLoadingMore = false;
+	}
+
+	function handleDisconnect() {
+		++sourceRevision;
+		++readVersion;
+		inboxScope = undefined;
+		items = [];
+		expanded = new Set();
+		ackInFlight = new Set();
+		ackAllInFlight = false;
+		lastRead = null;
+		loading = false;
+		error = 'The connection changed. Refresh to verify the notifications.';
+		clearLog();
+		logLoading = false;
+		logError = error;
+	}
+
+	function handleReconnect() {
+		if (activeTab === 'log') void loadLog(true);
+	}
+
 	async function refreshInbox(): Promise<void> {
 		const version = ++readVersion;
+		acknowledgedDuringRead = new Map();
 		if (!lastRead) loading = true;
 		try {
 			const feed = await getNotificationFeed({ limit: FETCH_LIMIT, actionable: true });
 			if (version !== readVersion) return;
+			const scope = feed.notification_scope || null;
+			if (inboxScope !== scope) {
+				++sourceRevision;
+				inboxScope = scope;
+				seenBaseline = loadLastSeenNotificationId(scope);
+				expanded = new Set();
+				ackInFlight = new Set();
+				ackAllInFlight = false;
+				if (logScope !== undefined && logScope !== scope) {
+					clearLog();
+					if (activeTab === 'log') void loadLog(true);
+				}
+			}
 			lastRead = new Date();
-			items = feed.items ?? [];
+			items = (feed.items ?? []).filter(item => !item.ack_token || acknowledgedDuringRead.get(item.id) !== item.ack_token);
 			error = '';
 			const maxId = items.reduce((acc, item) => Math.max(acc, item.id), 0);
 			if (seenBaseline === 0 && maxId > 0) {
 				// First-ever visit: establish the baseline without flagging history.
 				seenBaseline = maxId;
 			}
-			persistLastSeenNotificationId(maxId);
+			persistLastSeenNotificationId(maxId, scope);
 		} catch (err) {
 			if (version === readVersion) error = err instanceof Error ? err.message : 'Failed to load notifications.';
 		} finally {
@@ -106,24 +156,37 @@
 	}
 
 	async function loadLog(reset: boolean): Promise<void> {
+		if (!reset && (logLoading || logLoadingMore || !logHasMore)) return;
+		const version = ++logVersion;
+		logError = '';
 		if (reset) {
 			logLoading = true;
-			logError = '';
+			logLoadingMore = false;
 		} else {
-			if (logLoadingMore || !logHasMore) return;
 			logLoadingMore = true;
 		}
 		try {
 			const beforeId = reset ? undefined : logItems[logItems.length - 1]?.id;
 			const feed = await getNotificationFeed({ limit: LOG_PAGE_SIZE, before_id: beforeId });
+			if (version !== logVersion) return;
+			const scope = feed.notification_scope || null;
+			if (!reset && logScope !== scope) {
+				clearLog();
+				void loadLog(true);
+				return;
+			}
+			logScope = scope;
 			const page = feed.items ?? [];
 			logItems = reset ? page : [...logItems, ...page];
 			logHasMore = page.length >= LOG_PAGE_SIZE;
 		} catch (err) {
+			if (version !== logVersion) return;
 			logError = err instanceof Error ? err.message : 'Failed to load the notification log.';
 		} finally {
-			logLoading = false;
-			logLoadingMore = false;
+			if (version === logVersion) {
+				logLoading = false;
+				logLoadingMore = false;
+			}
 		}
 	}
 
@@ -133,43 +196,71 @@
 		if (tab === 'log') void loadLog(true);
 	}
 
+	function removeAcknowledged(ids: number[], tokens: Record<number, string>) {
+		for (const id of ids) acknowledgedDuringRead.set(id, tokens[id]);
+		items = items.filter(item => !item.ack_token || acknowledgedDuringRead.get(item.id) !== item.ack_token);
+		removeAcknowledgedNotifications(ids, tokens);
+		if (activeTab === 'log') void loadLog(true);
+		triggerHeartbeat();
+	}
+
 	async function handleAcknowledge(notification: ForvenNotification): Promise<void> {
-		if (ackInFlight.has(notification.id)) return;
+		if (ackAllInFlight || ackInFlight.has(notification.id) || !items.includes(notification)) return;
+		const token = notification.ack_token;
+		if (!token) {
+			await refreshInbox();
+			error ||= 'Verify the current notification before acknowledging it.';
+			return;
+		}
+		const revision = sourceRevision;
 		ackInFlight = new Set(ackInFlight).add(notification.id);
-		const previous = items;
-		items = items.filter((item) => item.id !== notification.id);
+		error = '';
 		try {
-			await acknowledgeNotification(notification.id);
-			triggerHeartbeat();
+			const result = await acknowledgeNotification(notification.id, token);
+			if (revision !== sourceRevision) return;
+			if (!result.ok || result.item?.id !== notification.id || result.item.status !== 'acknowledged') {
+				throw new Error('Acknowledgement was not confirmed.');
+			}
+			removeAcknowledged([notification.id], { [notification.id]: token });
 		} catch (err) {
-			items = previous;
-			error = `Acknowledge of #${notification.id} failed: ${err instanceof Error ? err.message : 'unknown error'}`;
+			if (revision === sourceRevision) error = `Acknowledge of #${notification.id} failed: ${err instanceof Error ? err.message : 'unknown error'}`;
 		} finally {
-			const next = new Set(ackInFlight);
-			next.delete(notification.id);
-			ackInFlight = next;
+			if (revision === sourceRevision) {
+				const next = new Set(ackInFlight);
+				next.delete(notification.id);
+				ackInFlight = next;
+			}
 		}
 	}
 
 	async function handleAcknowledgeAll(): Promise<void> {
-		if (ackAllInFlight || items.length === 0) return;
+		if (ackAllInFlight || ackInFlight.size > 0 || items.length === 0) return;
+		if (items.some(item => !item.ack_token)) {
+			await refreshInbox();
+			error ||= 'Verify the current notifications before acknowledging them.';
+			return;
+		}
+		const revision = sourceRevision;
 		ackAllInFlight = true;
-		const previous = items;
+		error = '';
 		const ids = items.map((item) => item.id);
-		items = [];
+		const tokens = Object.fromEntries(items.map(item => [item.id, item.ack_token!]));
 		try {
-			await acknowledgeNotifications(ids);
-			triggerHeartbeat();
+			const result = await acknowledgeNotifications(ids, tokens);
+			if (revision !== sourceRevision) return;
+			const confirmed = new Set(result.ok ? result.items.filter(item => item.status === 'acknowledged').map(item => item.id) : []);
+			removeAcknowledged(ids.filter(id => confirmed.has(id)), tokens);
+			if (ids.some(id => !confirmed.has(id))) throw new Error('Some acknowledgements were not confirmed.');
 		} catch (err) {
-			items = previous;
-			error = `Acknowledge all failed: ${err instanceof Error ? err.message : 'unknown error'}`;
+			if (revision === sourceRevision) error = `Acknowledge all failed: ${err instanceof Error ? err.message : 'unknown error'}`;
 		} finally {
-			ackAllInFlight = false;
+			if (revision === sourceRevision) ackAllInFlight = false;
 		}
 	}
 
 	onMount(() => {
-		seenBaseline = loadLastSeenNotificationId();
+		window.addEventListener('forven:disconnected', handleDisconnect);
+		window.addEventListener('forven:reconnected', handleReconnect);
 		poller = createRealtimeRefresh(refreshInbox, {
 			fallbackMs: REFRESH_FALLBACK_MS,
 			pollWhenWsOfflineOnly: false,
@@ -180,6 +271,13 @@
 	});
 
 	onDestroy(() => {
+		++readVersion;
+		++logVersion;
+		++sourceRevision;
+		if (typeof window !== 'undefined') {
+			window.removeEventListener('forven:disconnected', handleDisconnect);
+			window.removeEventListener('forven:reconnected', handleReconnect);
+		}
 		poller?.stop();
 		poller = null;
 	});
@@ -192,8 +290,8 @@
 </script>
 
 <div class="rounded-md border border-sc-line bg-sc-panel">
-	<div class="px-4 py-3 border-b border-sc-line flex items-center justify-between gap-4">
-		<div class="flex items-center gap-4">
+	<div class="work-card-heading">
+		<div class="flex flex-wrap items-center gap-2 sm:gap-4">
 			<h2 class="text-[14px] font-semibold text-sc-ink2">Notifications</h2>
 			<div class="flex items-center gap-1">
 				<button
@@ -221,7 +319,7 @@
 			<button
 				class="rounded-md text-[12px] border border-sc-line2 px-3 py-1.5 text-sc-ink2 hover:text-sc-ink hover:border-sc-line2 transition-colors disabled:opacity-60"
 				on:click={() => void handleAcknowledgeAll()}
-				disabled={ackAllInFlight}
+				disabled={ackAllInFlight || ackInFlight.size > 0}
 				title="Mark every listed notification as acknowledged"
 			>
 				{ackAllInFlight ? 'Acknowledging…' : 'Acknowledge all'}
@@ -283,7 +381,7 @@
 								<button
 									class="rounded-md text-[12px] border border-sc-line2 px-2 py-1 text-sc-ink2 hover:text-sc-ink hover:border-sc-line2 transition-colors disabled:opacity-60"
 									on:click={() => void handleAcknowledge(item)}
-									disabled={ackInFlight.has(item.id)}
+									disabled={ackAllInFlight || ackInFlight.has(item.id)}
 									title="Mark as acknowledged"
 								>
 									Ack
@@ -299,12 +397,15 @@
 		{/if}
 	{:else}
 		{#if logError}
-			<div class="px-4 py-3 text-xs text-red-400 border-b border-sc-line">{logError}</div>
+			<div role="alert" class="px-4 py-3 text-xs text-red-400 border-b border-sc-line">
+				{logError}
+				<button type="button" class="underline" disabled={logLoading} on:click={() => void loadLog(true)}>Retry log</button>
+			</div>
 		{/if}
 
 		{#if logLoading}
 			<div class="px-4 py-6 text-center text-xs text-sc-ink3">Loading log…</div>
-		{:else if logItems.length === 0}
+		{:else if logItems.length === 0 && !logError}
 			<div class="px-4 py-6 text-center text-xs text-sc-ink3">No notifications recorded yet.</div>
 		{:else}
 			<div class="divide-y divide-sc-line">

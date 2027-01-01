@@ -41,7 +41,12 @@ vi.mock('$lib/api/dashboard', () => dashboardApiMocks);
 vi.mock('$lib/stores/forvenWebSocket', () => ({
 	forvenLivePrices: writable({ SOL: 120, BTC: 84000 }), forvenWsConnected: writable(true),
 }));
-vi.mock('$lib/utils/realtime', () => ({ createRealtimeRefresh: vi.fn(() => realtimeController) }));
+vi.mock('$lib/utils/realtime', () => ({
+	createRealtimeRefresh: vi.fn((refresh: () => Promise<void>, options: { seeded?: boolean }) =>
+		options.seeded ? realtimeController : {
+			start: () => { void refresh(); }, stop: vi.fn(), trigger: vi.fn(),
+		}),
+}));
 vi.mock('$lib/components/dashboard/CriticalAlertsBanner.svelte', async () => ({
 	default: (await import('./fixtures/Stub.svelte')).default,
 }));
@@ -317,6 +322,17 @@ describe('live-first dashboard', () => {
 		expect(table.textContent).toContain('BTC/USDT');
 	});
 
+	it('retains a recovery hold from the available Risk response during a partial refresh', async () => {
+		mockBackend(DASHBOARD, LIVE_FLEET);
+		apiMocks.getForvenDashboard.mockRejectedValueOnce(new Error('Account temporarily unavailable'));
+		apiMocks.getForvenRisk.mockResolvedValueOnce({ ...RISK, recovery_requires_operator: true, recovery_summary: 'Unverified synthetic close' });
+		await render(LIVE_FLEET);
+		expect(target.textContent).toContain('Unavailable: account');
+		expect(text(target, 'attention-panel')).toContain('Exchange recovery needs you');
+		expect(text(target, 'attention-panel')).toContain('Unverified synthetic close');
+		expect(text(target, 'live-status-bar')).toContain('Recovery needs you');
+	});
+
 	it('keeps urgent notices visible without showing a false wallet failure during a slow paper startup', async () => {
 		const empty = buildFleet([]);
 		const dashboard = { ...DASHBOARD, live_strategy_count: 0 };
@@ -351,7 +367,16 @@ describe('live-first dashboard', () => {
 
 	it('returns to the most recent offline draft without changing its research permissions', async () => {
 		sessionStorage.setItem(DRAFT_KEY, '{"selectedKey":"old"}');
-		sessionStorage.setItem(EXAMPLE_KEY, '{"selectedKey":"adl"}');
+		sessionStorage.setItem(EXAMPLE_KEY, JSON.stringify({
+			selectedKey: 'adl', source: 'builtin', symbol: 'BTC/USDT', timeframe: '1h',
+			startDate: '2026-01-01', endDate: '2026-04-01', paramsDraft: {},
+			profileDraft: {
+				sizingMode: 'full', riskPct: null, fixedSize: null, atrMultiplier: null,
+				stopLossPct: null, takeProfitPct: null, trailingStopPct: null, timeStopBars: null,
+			},
+			initialCapital: null, feeBps: null, slippageBps: null, leverage: null,
+			tradeMode: '', overrideProfile: false, showExecution: false,
+		}));
 		sessionStorage.setItem(LAST_DRAFT_KEY, EXAMPLE_KEY);
 		const empty = buildFleet([]);
 		mockBackend({ ...DASHBOARD, live_strategy_count: 0 }, empty, []);
@@ -370,6 +395,12 @@ describe('live-first dashboard', () => {
 		await render(fleet);
 		expect(text(target, 'live-status-bar')).toContain('Testnet · Running · 2 open strategy positions');
 		expect(text(target, 'live-status-bar')).not.toContain('Paper only');
+		expect(text(target, 'pilot-monitor')).toContain('Strategy positions2');
+		expect(target.querySelector('[data-testid="no-live"]')).toBeNull();
+		pilotFixture.set({ mode: 'pool', view: null, reason: 'display_expired' });
+		await tick();
+		expect(text(target, 'pilot-monitor')).toContain('Status unknown');
+		expect(target.querySelector('[data-testid="no-live"]')).toBeNull();
 	});
 
 	it('retains the reported bot and distinguishes activity from configured mode', async () => {

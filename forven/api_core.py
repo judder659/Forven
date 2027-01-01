@@ -31,6 +31,7 @@ from forven.model_routing import (
 # `api_core.FORVEN_HOME` has been a public attribute for the whole life of the
 # file. Deleting it is a separate, grep-first decision.
 from forven import config as runtime_config
+from forven.venue_activity import parse_testnet_choice as _parse_testnet_choice
 from forven.config import AUTH_FILE, FORVEN_HOME, is_beta_build  # noqa: F401
 from forven.agents.manager import (
     RESERVED_AGENT_IDS, AgentIdentityError, RetiredAgent, RetiredAgentToken,
@@ -203,6 +204,7 @@ from forven.settings_apply import (  # noqa: F401
     _SETTINGS_MUTATION_LOCK,
     _PAPER_SERVICE_TEST_BACKUP_KEY,
     _PAPER_TEST_FLAGS,
+    _POSITION_COUNT_KEYS,
     _check_paper_flags,
     _normalize_paper_flags,
     _SETTINGS_PIPELINE_STORAGE_KEY,
@@ -229,6 +231,8 @@ from forven.settings_apply import (  # noqa: F401
     _normalize_graveyard_strategy_limit_mode,
     _normalize_graveyard_strategy_limit_payload,
     _normalize_graveyard_strategy_limit_value,
+    _normalize_saved_position_counts,
+    _position_count,
     _resolve_legacy_risk_limits,
     _validate_settings_section_payload,
 )
@@ -601,8 +605,8 @@ async def _on_startup():
     except Exception as exc:
         log.warning("Research settings seeding failed: %s", exc)
     try:
-        # Data Manager jobs: rows a previous process left queued/running become
-        # "interrupted" (retryable), old rows are pruned, expired trash purged.
+        # Reclaim orphaned downloads before new requests arrive. Other abandoned
+        # jobs remain available for manual retry.
         # API process only, before anything can submit a new data job.
         from forven.api_domains.data_ops import run_startup_maintenance
 
@@ -999,6 +1003,11 @@ def _get_model_policy_compat() -> dict:
 
     primary_provider = (provider_priority[0] if provider_priority else _SUPPORTED_AUTH_PROVIDERS[0])
     primary_model = str(default_models.get(primary_provider, "")).strip() or get_default_model_for_provider(primary_provider)
+    skeptic_entry = policy.get("skeptic") if isinstance(policy.get("skeptic"), dict) else {}
+    skeptic = {
+        "provider": str(skeptic_entry.get("provider") or "openai").strip().lower(),
+        "model_id": str(skeptic_entry.get("model_id") or "gpt-6.2-sol").strip(),
+    }
     return {
         "primary_provider": primary_provider,
         "primary_model": primary_model,
@@ -1009,6 +1018,7 @@ def _get_model_policy_compat() -> dict:
             if model_id
         },
         "fallback_chains": fallback_chains,
+        "skeptic": skeptic,
     }
 
 
@@ -1054,6 +1064,8 @@ def _collect_model_policy_warnings(next_policy: dict) -> list[dict]:
 
     for provider, model in (next_policy.get("default_models") or {}).items():
         _add(provider, model)
+    if isinstance(next_policy.get("skeptic"), dict):
+        _add(next_policy["skeptic"].get("provider"), next_policy["skeptic"].get("model_id"))
     for chain in (next_policy.get("fallback_chains") or {}).values():
         for entry in chain or []:
             if isinstance(entry, dict):
@@ -1353,24 +1365,40 @@ def _load_settings_payload() -> dict:
     return payload
 
 
-def _save_settings_payload(payload: dict) -> None:
+def _preserve_network_source(snapshot: dict) -> dict:
+    """Keep a display default from superseding external or legacy credentials.
+
+    A stored network flag by itself selects the Settings credential source.
+    Read the original record inside the caller's settings transaction.
+    """
+    raw = kv_get(_SETTINGS_STORAGE_KEY, {})
+    if isinstance(raw, dict) and "hyperliquid_testnet" not in raw:
+        return {key: value for key, value in snapshot.items() if key != "hyperliquid_testnet"}
+    return snapshot
+
+
+def _save_settings_payload(payload: dict, *, preserve_network: bool = False) -> None:
     snapshot = dict(payload)
     _normalize_paper_flags(snapshot)
-    kv_set(_SETTINGS_STORAGE_KEY, snapshot)
+    kv_set(_SETTINGS_STORAGE_KEY, _preserve_network_source(snapshot) if preserve_network else snapshot)
 
 
 def seed_default_research_settings() -> dict:
     with _SETTINGS_MUTATION_LOCK, kv_write_scope():
         raw = kv_get(_SETTINGS_STORAGE_KEY, {})
         payload = _load_settings_payload()
-        if not isinstance(raw, dict) or not isinstance(payload.get("research_settings"), dict):
+        if not isinstance(raw, dict):
             return payload
-        if raw.get("research_settings") != payload["research_settings"]:
-            _save_settings_payload(payload)
-        elif all(raw.get(key) == 0 for key in GAP_KEYS):
-            # A gap-only migration must not reserialize unrelated profile settings.
+        research = payload.get("research_settings")
+        if isinstance(research, dict) and raw.get("research_settings") != research:
+            _save_settings_payload(payload, preserve_network=True)
+        else:
+            # Migrate only the affected worker settings, including on profiles
+            # whose research section must stay on hold until explicitly repaired.
             migrated = dict(raw)
-            normalize_saved_gaps(migrated)
+            _normalize_saved_position_counts(migrated)
+            if isinstance(research, dict) and all(raw.get(key) == 0 for key in GAP_KEYS):
+                normalize_saved_gaps(migrated)
             if migrated != raw:
                 kv_set(_SETTINGS_STORAGE_KEY, migrated)
         return payload
@@ -1480,6 +1508,7 @@ def _apply_settings_section(section: str, payload: dict, actor: str = "ui") -> d
     # API-02: validate BEFORE the first mutation so a rejected write leaves the
     # blob (and therefore live enforcement) exactly as it was.
     _validate_settings_section_payload(section, payload)
+    set_network = False
 
     if section == "exchange":
         exchange = str(payload.get("exchange", "")).strip().lower()
@@ -1489,7 +1518,8 @@ def _apply_settings_section(section: str, payload: dict, actor: str = "ui") -> d
             updates["exchange"] = exchange if exchange == "hyperliquid" else "hyperliquid"
 
     elif section == "hyperliquid":
-        from forven.control_plane.venue_settings import guard_account_change
+        from forven.control_plane.venue_settings import guard_account_change, selected_testnet
+        from forven.daemon import account_scope
         from forven.exchange.hyperliquid import _get_creds, _get_creds_path
 
         derived_signer = False
@@ -1536,23 +1566,32 @@ def _apply_settings_section(section: str, payload: dict, actor: str = "ui") -> d
                         pass
             else:
                 secrets.pop("hyperliquid_private_key", None)
-        testnet_payload_key = None
-        for candidate in ("use_testnet", "hyperliquid_testnet"):
-            if candidate in payload:
-                testnet_payload_key = candidate
-                break
-        if testnet_payload_key:
-            updates["hyperliquid_testnet"] = _coerce_bool(
-                payload.get(testnet_payload_key),
-                updates["hyperliquid_testnet"],
-            )
+        network = selected_testnet(payload)
+        if network is not None:
+            updates["hyperliquid_testnet"] = network
+        # First local credentials default to Testnet. A matching address
+        # alone must not retarget an existing profile with no network flag.
+        set_network = network is not None or (
+            not any(old_snapshot.get(field) for field in ("hyperliquid_wallet", "hyperliquid_api_address", "hyperliquid_has_key"))
+            and bool(updates.get("hyperliquid_wallet") or updates.get("hyperliquid_api_address") or secrets.get("hyperliquid_private_key"))
+        )
         with credential_access(), kv_read_scope() as conn:
+            raw = kv_get(_SETTINGS_STORAGE_KEY, {})
+            selecting_network = (
+                set_network and isinstance(raw, dict)
+                and _parse_testnet_choice(raw.get("hyperliquid_testnet")) is None
+            )
             guard_account_change(
                 conn, old_snapshot, updates,
+                selecting_network=selecting_network,
+                read_account_scope=account_scope,
                 derived_signer=derived_signer, read_credentials=_get_creds, legacy_path=_get_creds_path,
                 key_changed=old_secret != secrets.get("hyperliquid_private_key"),
                 removing_key=bool(old_snapshot.get("hyperliquid_has_key") and not secrets.get("hyperliquid_private_key")),
             )
+            if selecting_network:
+                # Audit the first actual choice, even if it matches the UI default.
+                old_snapshot["hyperliquid_testnet"] = None
 
     elif section == "trading-mode":
         if "trading_mode" in payload:
@@ -1631,13 +1670,9 @@ def _apply_settings_section(section: str, payload: dict, actor: str = "ui") -> d
                 updates["max_daily_loss_pct"] = daily_usd / capital * 100.0
         if "max_drawdown_pct" in payload:
             updates["max_drawdown_pct"] = _coerce_float(payload.get("max_drawdown_pct"), updates["max_drawdown_pct"])
-        if "max_concurrent_positions" in payload:
-            updates["max_concurrent_positions"] = _coerce_optional_int(payload.get("max_concurrent_positions"), updates["max_concurrent_positions"])
-        if "paper_max_concurrent_positions" in payload:
-            updates["paper_max_concurrent_positions"] = _coerce_optional_int(
-                payload.get("paper_max_concurrent_positions"),
-                updates.get("paper_max_concurrent_positions", 0),
-            )
+        for key in ("max_concurrent_positions", "paper_max_concurrent_positions"):
+            if payload.get(key) is not None:
+                updates[key] = _position_count(key, payload[key])
         if "live_max_leverage" in payload:
             updates["live_max_leverage"] = _coerce_optional_int(
                 payload.get("live_max_leverage"), updates.get("live_max_leverage", 3)
@@ -1651,6 +1686,11 @@ def _apply_settings_section(section: str, payload: dict, actor: str = "ui") -> d
         for _book_key in ("hyperliquid_long_book_address", "hyperliquid_short_book_address"):
             if _book_key in payload:
                 updates[_book_key] = str(payload.get(_book_key) or "").strip()
+        if "live_equity_include_master" in payload:
+            updates["live_equity_include_master"] = _coerce_bool(
+                payload.get("live_equity_include_master"),
+                bool(updates.get("live_equity_include_master", False)),
+            )
         with kv_read_scope() as conn:
             guard_book_change(conn, old_snapshot, updates)
         if "hyperliquid_use_cross_margin" in payload:
@@ -1715,11 +1755,6 @@ def _apply_settings_section(section: str, payload: dict, actor: str = "ui") -> d
             )
         # EQ-BASIS-1: whether the master wallet counts toward the live equity
         # basis when direction books are enabled (forven.daemon).
-        if "live_equity_include_master" in payload:
-            updates["live_equity_include_master"] = _coerce_bool(
-                payload.get("live_equity_include_master"),
-                bool(updates.get("live_equity_include_master", False)),
-            )
         # SLICE-BASE-1: size live opens off the combined long+short pool
         # (forven.scanner._book_sizing_equity). Off = routed-book-only slices.
         if "live_slice_combined_books" in payload:
@@ -2332,12 +2367,15 @@ def _apply_settings_section(section: str, payload: dict, actor: str = "ui") -> d
     # leave enforcement diverged from display. Replaces the two separate
     # _save_settings_secrets / _save_settings_payload calls that used to run
     # here and the third blob save the endpoint did after appending audit.
+    stored = updates if set_network else _preserve_network_source(updates)
     kv_set_many({
         **writes,
         _SETTINGS_SECRET_STORAGE_KEY: _encrypt_settings_secrets(secrets),
-        _SETTINGS_STORAGE_KEY: updates,
+        _SETTINGS_STORAGE_KEY: stored,
     })
-    return updates
+    # A display default must not look like an explicitly saved network in
+    # the write receipt. Settings reads still supply the full display model.
+    return stored
 
 
 def _after_settings_commit(section: str, payload: dict) -> None:
@@ -3776,6 +3814,14 @@ def get_settings():
     payload["mainnet_armed"] = bool(_arming.get("armed"))
     payload["mainnet_arming"] = _arming
     payload["trading_mode"] = effective_mode(runtime_config.get_execution_mode)
+    if payload["trading_mode"] == "live" and any(
+        payload.get(field) for field in ("hyperliquid_wallet", "hyperliquid_api_address", "hyperliquid_has_key")
+    ):
+        # The form compares new selections with this value. A Testnet default
+        # here would prevent the operator from confirming Testnet explicitly.
+        payload["hyperliquid_testnet"] = _parse_testnet_choice(
+            _preserve_network_source(payload).get("hyperliquid_testnet")
+        )
     payload["polygon_env_override"] = bool(os.getenv("POLYGON_API_KEY", "").strip())
     try:
         status = _api_key_status("polygon", _load_api_keys_payload().get("polygon"))
@@ -3803,7 +3849,7 @@ def get_settings_audit_log(limit: int = 5) -> list[dict]:
 
 
 def put_settings_section(section: str, payload: dict):
-    from forven.control_plane.venue_settings import effective_mode
+    from forven.control_plane.venue_settings import effective_mode, wallet_route_lock
 
     # Serialize the entire read->apply->diff->audit->save sequence so two
     # concurrent section saves can't race the read-modify-write (losing one
@@ -3811,10 +3857,17 @@ def put_settings_section(section: str, payload: dict):
     # the audit entries against its own pre-mutation snapshot and persists the
     # secrets + main blob (audit included) in ONE atomic transaction, so there
     # is no longer a second re-read/diff/save out here.
-    with _SETTINGS_MUTATION_LOCK, kv_write_scope():
+    normalized = str(section or "").strip().lower()
+    with (
+        _SETTINGS_MUTATION_LOCK,
+        wallet_route_lock(runtime_config.FORVEN_HOME, section=normalized, payload=payload),
+        kv_write_scope(),
+    ):
         result = _apply_settings_section(section, payload, actor="ui")
         result["trading_mode"] = effective_mode(runtime_config.get_execution_mode)
-    _after_settings_commit(str(section or "").strip().lower(), payload)
+        if "hyperliquid_testnet" in result:
+            result["hyperliquid_testnet"] = _parse_testnet_choice(result["hyperliquid_testnet"])
+    _after_settings_commit(normalized, payload)
     return result
 
 
@@ -3846,9 +3899,9 @@ def post_settings_test_discord():
 
 
 def post_settings_reset():
-    from forven.control_plane.venue_settings import require_clear_route
+    from forven.control_plane.venue_settings import require_clear_route, wallet_route_lock
 
-    with _SETTINGS_MUTATION_LOCK, kv_write_scope() as conn:
+    with _SETTINGS_MUTATION_LOCK, wallet_route_lock(runtime_config.FORVEN_HOME), kv_write_scope() as conn:
         require_clear_route(conn)
         _save_settings_payload(_default_settings_payload())
     return {"status": "ok"}
@@ -7241,7 +7294,7 @@ def register_manual_backtest_strategy(body: ManualStrategyBody) -> dict:
             fh.write('"""Custom strategies — registered modules."""\n')
     manual_path = os.path.join(custom_dir, f"manual_{type_name}.py")
     try:
-        from forven.strategies.registry import _TYPE_MAP, discover, reset
+        from forven.strategies.registry import _TYPE_MAP, discover
         discover()
         if type_name in _TYPE_MAP:
             existing_module = str(getattr(_TYPE_MAP[type_name], "__module__", ""))
@@ -7255,7 +7308,7 @@ def register_manual_backtest_strategy(body: ManualStrategyBody) -> dict:
                         "errors": [f"TYPE_NAME '{type_name}' is already registered by another strategy ({existing_module or 'unknown'}). Choose a unique name."],
                         "warnings": warnings}
     except Exception:
-        reset = discover = None  # type: ignore
+        discover = None  # type: ignore
 
     # A Forge strategy was tested on this file's code; swapping the code under it
     # would leave its evidence describing other code (and fail its identity check).
@@ -7278,11 +7331,12 @@ def register_manual_backtest_strategy(body: ManualStrategyBody) -> dict:
     default_params: dict = {}
     registered = False
     try:
-        from forven.strategies.registry import _TYPE_MAP, load_custom_module
+        from forven.strategies.registry import _TYPE_MAP, discard_custom_registration, load_custom_module
 
         # REG-RACE-1: register just this module; a reset() would empty the
         # registry for every live strategy while it is rebuilt.
-        load_custom_module(f"manual_{type_name}")
+        module_name = f"manual_{type_name}"
+        registered_instances = load_custom_module(module_name)
         cls = _TYPE_MAP.get(type_name)
         if cls is None:
             return {"valid": True, "registered": False, "strategy_name": type_name,
@@ -7320,7 +7374,7 @@ def register_manual_backtest_strategy(body: ManualStrategyBody) -> dict:
             crash_reason = detect_execution_crash(instance)
             if leak_reason or crash_reason:
                 registered = False
-                reset()
+                discard_custom_registration(module_name, type_name, cls, registered_instances)
                 try:
                     os.remove(manual_path)
                 except OSError:

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import '$lib/components/ui/workspace.css';
 	import { onMount, tick } from 'svelte';
 	import LeaveDraft from '$lib/components/ui/LeaveDraft.svelte';
 	import ProprChallenge from '$lib/components/propr/ProprChallenge.svelte';
@@ -82,8 +83,8 @@
 <svelte:head><title>Propr | Forven</title></svelte:head>
 
 <LeaveDraft changed={() => rosterDirty || keyDirty} />
-<div class="mx-auto grid w-full min-w-0 max-w-[1760px] gap-4 p-3 text-[13px] text-sc-ink2 [overflow-wrap:anywhere] sm:p-5" data-testid="propr-page">
-	<header class="flex min-w-0 flex-wrap items-center justify-between gap-3">
+<div class="work-page grid gap-4" data-testid="propr-page">
+	<header class="work-heading">
 		<div class="flex min-w-0 flex-wrap items-center gap-2.5">
 			<h1 class="mr-1 text-[22px] font-semibold tracking-tight text-sc-ink">Propr</h1>
 			{#if local?.enabled}
@@ -220,10 +221,10 @@
 		{#if local.api_key_configured}
 			<ProprChallenge {overview} {mirror} {now} {venueStale} {mirrorStale} checked={$reader.overview.checked} />
 		{/if}
-		<nav bind:this={navigation} aria-label="Propr views" class="grid scroll-mt-3 min-w-0 grid-cols-2 gap-1 rounded-lg border border-sc-line bg-sc-panel p-1 sm:flex">
+		<nav bind:this={navigation} aria-label="Propr views" class="work-tabs scroll-mt-3">
 			{#each tabs as [name, label] (name)}
 				{#if local.api_key_configured || name === 'connection' || name === 'mirror'}
-					<button aria-pressed={active === name} on:click={() => selectView(name)} class="view">
+					<button aria-pressed={active === name} on:click={() => selectView(name)}>
 						{label}
 						{#if name === 'venue' && count !== undefined && !venueStale}<span class="ml-1 font-plex-mono text-[11px]">{count}</span>{/if}
 						{#if (name === 'mirror' && rosterDirty) || (name === 'connection' && keyDirty)} · Unsaved{/if}
@@ -288,8 +289,6 @@
 	.problem.danger { @apply border-red-500/50 bg-red-500/10; }
 	.problem.success { @apply border-emerald-500/40 bg-emerald-500/5; }
 	.skeleton { @apply rounded-md bg-sc-panel2 motion-safe:animate-pulse; }
-	.view { @apply rounded-md px-2 py-2 text-xs font-medium text-sc-ink2 transition-colors hover:bg-sc-panel2 hover:text-sc-ink sm:px-4 sm:text-[13px]; }
-	.view[aria-pressed="true"] { @apply bg-sc-raise text-sc-accent; }
 	[hidden] { display: none; }
 	@media (prefers-reduced-motion: reduce) { svg { animation: none; } }
 </style>

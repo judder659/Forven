@@ -651,3 +651,19 @@ it('keeps a dirty draft inert while the profile is temporarily disabled', async 
 	expect(button('Save draft')).toBeEnabled();
 	expect(api.create).not.toHaveBeenCalled();
 });
+
+it('offers the forward check when the week ends without a worker event', async () => {
+	current = record({
+		subject: 'portfolio', state: 'active', objective: 'Will the issue persist?',
+		allowed_actions: ['cancel'], proposal_id: 'a'.repeat(32), proposal_version: 2,
+		rule_digest: 'e'.repeat(64),
+	});
+	render(MissionsView, { missionId: current.id });
+	await screen.findByRole('link', { name: 'View paper proposal' });
+	expect(screen.queryByRole('button', { name: 'Close with report' })).toBeNull();
+	expect(document.body).not.toHaveTextContent(claim);
+	current = { ...current, allowed_actions: ['cancel', 'close'] };
+	await vi.advanceTimersByTimeAsync(8100);
+	expect(await screen.findByRole('button', { name: 'Close with report' })).toBeEnabled();
+	expect(api.command).not.toHaveBeenCalled();
+});

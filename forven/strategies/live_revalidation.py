@@ -64,6 +64,10 @@ def accepted_live_baseline(conn: sqlite3.Connection, row: dict[str, Any]) -> dic
     ).fetchone()
     if event is None:
         return {}  # Ordinary admission retains its original promotion evidence.
+    return _reviewed_baseline(event, admission)
+
+
+def _reviewed_baseline(event: sqlite3.Row, admission: sqlite3.Row) -> dict[str, Any]:
     details = _object(event["details_json"])
     validation = details.get("execution_validation")
     if (
@@ -79,6 +83,60 @@ def accepted_live_baseline(conn: sqlite3.Connection, row: dict[str, Any]) -> dic
         # Never fall through to an earlier paper approval on a damaged replacement.
         return {"verified": False, "reason": "Live execution baseline is unverified. Review a fresh backtest."}
     return validation
+
+
+def reviewed_peer_upgrade(
+    conn: sqlite3.Connection, trade: dict[str, Any], original: str, current: dict[str, Any],
+) -> bool:
+    """Prove the open lot crossed only operator-reviewed, engine-only renewals.
+
+    The current scored artifact has already been verified by portfolio fit.
+    The prior acceptance snapshot is evidence of what ran at entry, never a
+    replacement for that artifact or authorization for a new order.
+    """
+    from forven.transition_evidence import evidence_timestamp
+
+    sid = trade["strategy_id"]
+    admission = _latest_live_admission(conn, sid)
+    opened = evidence_timestamp(trade["opened_at"])
+    admitted = evidence_timestamp(admission["created_at"]) if admission else None
+    if not admission or not opened or not admitted or opened < admitted or opened > datetime.now(timezone.utc):
+        return False
+    if not conn.execute(
+        "SELECT 1 FROM trades WHERE id=? AND strategy_id=? AND timeframe=?",
+        (trade["id"], sid, current["timeframe"]),
+    ).fetchone():
+        return False
+    reviews = conn.execute(
+        "SELECT actor, reason, details_json, created_at FROM strategy_events WHERE strategy_id=? AND id>? "
+        "AND from_state=to_state AND to_state IN ('live_graduated','deployed','live') "
+        "AND CASE WHEN json_valid(details_json) THEN json_extract(details_json,'$.event') END='live_execution_baseline' "
+        "ORDER BY id DESC", (sid, admission["id"]),
+    )
+    newer = None
+    settings = None
+    version = engine_provenance.BACKTEST_ENGINE_VERSION
+    for event in reviews:
+        accepted = _reviewed_baseline(event, admission)
+        at = evidence_timestamp(event["created_at"])
+        if (not accepted.get("verified") or not at or at < admitted or at == opened or at > datetime.now(timezone.utc)
+                or (newer and at >= newer)):
+            return False
+        contract = dict(accepted["contract"])
+        engine = contract.pop("engine_version", None)
+        if type(engine) is not int or engine <= 0 or engine > version:
+            return False
+        if settings is None:
+            if (at < opened or accepted["result_id"] != current["result_id"] or engine != version
+                    or contract.get("asset") != current["asset"] or contract.get("timeframe") != current["timeframe"]):
+                return False
+            settings = contract
+        elif contract != settings or engine == version:
+            return False
+        if at < opened:
+            return accepted["result_id"] == original
+        newer, version = at, engine
+    return False
 
 
 def review_context(conn: sqlite3.Connection, row: dict[str, Any], accepted: dict[str, Any]) -> str:

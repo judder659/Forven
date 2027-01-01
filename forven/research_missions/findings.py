@@ -14,7 +14,7 @@ import sqlite3
 
 from forven.research_missions import (
     assessments, budgets, ledger, policy, repository as repo, review_protocol as protocol,
-    review_route, review_sources, review_state, skeptic_judgment,
+    review_route, review_sources, review_state,
 )
 from forven.research_missions.models import Blocked, MissionError, OPERATOR
 from forven.roster import SKEPTIC_ID
@@ -60,12 +60,25 @@ def _setting(plan: dict, report: dict) -> tuple[str, str, list[str]]:
         f"The scheduler checked for room every {resources['tick_minutes']} minutes."
     )
     legs = [row[side] for row in report["previews"] for side in ("baseline", "variant")]
+    durations = [leg["elapsed_min"] for leg in legs]
+    scope += (
+        f" Settings declaration v{plan['declaration']['schema_version']}. "
+        f"The simulated queues ran for {min(durations):g} to {max(durations):g} minutes."
+    )
     counts = {(leg["valid"], leg["attempts"]) for leg in legs}
     if len(counts) == 1:
         valid, attempts = counts.pop()
         sample = f"Both limits produced {valid} valid investigations from {attempts} attempts per queue, including rejections."
     else:
         sample = f"The smallest sample was {min(leg['valid'] for leg in legs)} valid investigations per queue."
+    for side in ("baseline", "variant"):
+        rows = [row[side] for row in report["previews"]]
+        sample += (
+            f" At limit {plan[side]}, the {len(rows)} queues recorded "
+            f"{sum(row['valid_rejections'] for row in rows)} valid rejections, "
+            f"{sum(row['failures'] for row in rows)} failures and "
+            f"{sum(row['duplicates'] for row in rows)} duplicates."
+        )
     # Each repeat must meet the target. A pooled average would mask failed repeats.
     gains = [gain for part in ("primary", "confirmation") for gain in report[part]["repeat_gains_pct"]]
     result = "A throughput comparison was unavailable on at least one queue."
@@ -136,6 +149,8 @@ def _terms(conn: sqlite3.Connection, row: sqlite3.Row, source: str) -> dict:
     route = (row["route"], row["model"])
     if route == (protocol.TERMS["provider"], protocol.TERMS["model"]):
         terms, notice = protocol.TERMS, protocol.INDEPENDENCE
+    elif route == (review_route.OAUTH_TERMS["provider"], review_route.OAUTH_TERMS["model"]) and source == "synthetic":
+        terms, notice = review_route.OAUTH_TERMS, review_route.OAUTH_NOTICE
     elif route == ledger.SKEPTIC_ROUTE and source == "synthetic":
         terms, notice = review_route.LOCAL_TERMS, review_route.LOCAL_NOTICE
     else:
@@ -148,7 +163,7 @@ def _terms(conn: sqlite3.Connection, row: sqlite3.Row, source: str) -> dict:
     ).fetchone()
     expected = {"experiment_id": row["experiment_id"], "review_id": row["id"], "terms": terms}
     if (mission["subject"] != "review" or mission["origin"] != "operator" or mission["rule_digest"] != row["packet_digest"]
-            or mission["max_tokens"] != terms["max_tokens"] or mission["max_cost_microusd"] != 0
+            or mission["max_tokens"] != terms["max_tokens"] or mission["max_cost_microusd"] != terms["max_cost_microusd"]
             or row["independence"] != notice or not event or json.loads(event[0]) != expected):
         raise Unavailable()
     return terms
@@ -181,7 +196,7 @@ def _review_body(
     if terms == protocol.TERMS:
         body = protocol.validate(packet, response)
     else:
-        body = skeptic_judgment.validate(packet, response, conclusion=exp["conclusion"])
+        body = review_route.candidate_body(packet, response, exp["conclusion"], terms)
     if (not review_route.verified_receipt(saved, recorded_terms=terms)
             or saved["request_digest"] != review_route.request_digest(row["id"], exp, snapshot, terms)
             or repo.encode(body) != row["body_json"] or repo.digest(body) != row["body_digest"]):

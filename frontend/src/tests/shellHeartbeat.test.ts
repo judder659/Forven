@@ -99,6 +99,41 @@ describe('shell refresh', () => {
 		expect(get(navIndicators)).toEqual({ ...snapshot.nav_indicators, '/data': indicator });
 	});
 
+	it('refreshes sidebar badges without launching additional fleet reads', async () => {
+		const initial = pending<unknown>();
+		api.fleet.mockReturnValueOnce(initial.promise);
+		startHeartbeat();
+		await vi.advanceTimersByTimeAsync(0);
+		for (const type of ['task_status_changed', 'approval_resolved', 'notification']) {
+			window.dispatchEvent(new CustomEvent('forven:event', {
+				detail: { type, data: { actionable: true } },
+			}));
+			await vi.advanceTimersByTimeAsync(1500);
+		}
+		expect(api.heartbeat).toHaveBeenCalledTimes(4);
+		expect(api.fleet).toHaveBeenCalledOnce();
+
+		initial.resolve({ strategies: [], live_bots_armed: 0, generated_at: new Date().toISOString() });
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(api.fleet).toHaveBeenCalledTimes(2);
+	});
+
+	it('queues a fresh fleet read after exposure events while the prior read is pending', async () => {
+		const initial = pending<unknown>();
+		api.fleet.mockReturnValueOnce(initial.promise);
+		startHeartbeat();
+		for (const event of ['trade', 'strategy_transition', 'kill_switch_activated']) {
+			window.dispatchEvent(new CustomEvent('forven:event', { detail: { event } }));
+			await vi.advanceTimersByTimeAsync(1500);
+		}
+		expect(api.heartbeat).toHaveBeenCalledTimes(4);
+		expect(api.fleet).toHaveBeenCalledOnce();
+
+		initial.resolve({ strategies: [], live_bots_armed: 0, generated_at: new Date().toISOString() });
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(api.fleet).toHaveBeenCalledTimes(2);
+	});
+
 	it('keeps known exposure when a section or the whole server fails, and recovers', async () => {
 		const noise = vi.spyOn(console, 'error').mockImplementation(() => {});
 		api.census.mockResolvedValueOnce(indicator);

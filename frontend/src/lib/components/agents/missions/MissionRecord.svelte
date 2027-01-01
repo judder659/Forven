@@ -210,7 +210,7 @@
 			{/if}
 		</div>
 	{/each}
-	<p class="px-4 py-3 text-xs text-sc-ink3">{providerSummary(fixtureTokens)}</p>
+	<p class="px-4 py-3 text-xs text-sc-ink3">{mission.subject === 'portfolio' ? 'Passive observation. No model calls or queued work.' : providerSummary(fixtureTokens)}</p>
 	{#each mission.reservations as item (item.id)}
 		<div class="grid min-w-0 gap-1 px-4 py-3 text-xs">
 			<div class="flex flex-wrap items-baseline justify-between gap-2 text-sc-ink">
@@ -265,7 +265,7 @@
 				{#if attempt.failure_class}<p class="text-[#e7b24a]">{label(attempt.failure_class)}</p>{/if}
 			</li>
 		{:else}
-			<li class="pt-1 text-xs text-sc-ink3">No work has started.</li>
+			<li class="pt-1 text-xs text-sc-ink3">{mission.subject === 'portfolio' ? 'No worker is needed.' : 'No work has started.'}</li>
 		{/each}
 	</ul>
 </section>

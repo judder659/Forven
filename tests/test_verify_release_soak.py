@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -20,6 +21,24 @@ def _log(path: Path, cycles: int = 3, **header: Any) -> None:
                 "wall_time": 2 + index * 30, "rss_bytes": 100 + index, "filter_ms": index, "restored": index % 20 == 0,
                 "finished": index == 2880, "trades": 23,
             }), file=stream)
+
+
+def test_soak_reference_matches_the_real_execution_fixture(forven_db: Path) -> None:
+    """Check the actual trade shape before launching a 24-hour rehearsal."""
+    from tests import test_per_bar_kernel_adapter as fixture
+
+    frame = fixture._frame()
+    trades = fixture._closed(fixture._run(fixture._VecSMA("VEC", {}), frame), frame)
+    assert len(trades) == 23
+    payload = json.dumps(trades, sort_keys=True, default=str, allow_nan=False).encode()
+    assert hashlib.sha256(payload).hexdigest() == EXPECTED_DIGEST
+    # The new entry cost is the only addition to the original reference.
+    for trade in trades:
+        cost = (fixture.FEE_BPS + fixture.SLIP_BPS) / 10_000 * fixture.LEVERAGE * trade["size_fraction_raw"]
+        assert trade["entry_drag_pct_raw"] == pytest.approx(cost, rel=1e-12)
+    prior = [{k: v for k, v in trade.items() if k != "entry_drag_pct_raw"} for trade in trades]
+    payload = json.dumps(prior, sort_keys=True, default=str, allow_nan=False).encode()
+    assert hashlib.sha256(payload).hexdigest() == "96670aeb357ed3b87240ac8b6030aec751f5b91683d10c6343ba59edd5b29417"
 
 
 def test_exit_distinguishes_partial_from_complete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

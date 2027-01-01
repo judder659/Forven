@@ -249,6 +249,8 @@ export interface LiveFleetStrategy {
 	};
 	last_scan: {
 		at: string;
+		/** Paper only. When the scanner confirmed a flat strategy was waiting for a new candle. */
+		same_bar_wait_checked_at?: string;
 		signal_type: string;
 		matched: boolean;
 		executed: boolean;
@@ -258,6 +260,8 @@ export interface LiveFleetStrategy {
 	blocked_entries: {
 		window_days: number;
 		count: number;
+		in_force_at?: string | null;
+		in_force_reason?: string | null;
 		last_at: string | null;
 		last_reason: string | null;
 		top_reason: string | null;
@@ -635,7 +639,7 @@ export interface TaskHealthQueues {
 export interface TaskHealth {
 	status: string;
 	issues: string[];
-	queues: TaskHealthQueues;
+	queues: TaskHealthQueues | null;
 	long_running_scheduler_jobs: number;
 	overdue_due_scheduler_jobs: number;
 }
@@ -643,11 +647,14 @@ export interface TaskHealth {
 export async function getTaskHealth(): Promise<TaskHealth> {
 	const payload = asRecord(await fetchApi<unknown>('/health')) ?? {};
 	const details = asRecord(payload.details) ?? {};
-	const queues = asRecord(details.queues) ?? {};
+	const queues = asRecord(details.queues);
+	// An older or unavailable health response cannot establish an idle queue.
+	const known = queues && ['agent_pending', 'agent_running', 'brain_pending', 'brain_running']
+		.every(key => Number.isSafeInteger(queues[key]) && Number(queues[key]) >= 0);
 	return {
 		status: String(payload.status ?? 'unknown').trim() || 'unknown',
 		issues: asArray(payload.issues).map((issue) => String(issue ?? '')).filter(Boolean),
-		queues: {
+		queues: known ? {
 			agent_pending: toNumberOr(queues.agent_pending, 0),
 			agent_running: toNumberOr(queues.agent_running, 0),
 			agent_stale_pending: toNumberOr(queues.agent_stale_pending, 0),
@@ -656,7 +663,7 @@ export async function getTaskHealth(): Promise<TaskHealth> {
 			brain_running: toNumberOr(queues.brain_running, 0),
 			brain_stale_pending: toNumberOr(queues.brain_stale_pending, 0),
 			brain_stale_running: toNumberOr(queues.brain_stale_running, 0),
-		},
+		} : null,
 		long_running_scheduler_jobs: toNumberOr(details.long_running_scheduler_jobs, 0),
 		overdue_due_scheduler_jobs: toNumberOr(details.overdue_due_scheduler_jobs, 0),
 	};

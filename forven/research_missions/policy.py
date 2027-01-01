@@ -31,6 +31,34 @@ def history_disabled_reason() -> str | None:
     return availability.history_disabled_reason(config.get_execution_mode)
 
 
+def isolated_profile() -> bool:
+    from forven import db
+
+    return availability.isolated_profile(config, db)
+
+
+def runtime_requested() -> bool:
+    from forven import db
+
+    return availability.runtime_requested(config, db)
+
+
+def portfolio_enabled() -> bool:
+    return availability.portfolio_enabled(config)
+
+
+def proposals_enabled() -> bool:
+    from forven import db
+
+    return availability.proposals_enabled(config, db)
+
+
+def shadow_enabled() -> bool:
+    from forven import db
+
+    return availability.shadow_enabled(config, db)
+
+
 def require_enabled() -> None:
     reason = disabled_reason()
     if reason:

@@ -112,6 +112,10 @@ def check(
         raise LostLease
     if mission["deadline"] <= timestamp:
         raise Blocked("deadline", "The absolute mission deadline elapsed.")
+    if mission["initiator"] != "operator" and mission["subject"] == "strategy":
+        from forven.research_missions.shadow_readiness import _credential_store_present
+        if _credential_store_present(conn):
+            raise Blocked("credential_store", "This offline exercise requires a profile without credential records.")
     experiment = repo.latest(conn, lease.mission_id)
     if not experiment or experiment["id"] != lease.experiment_id:
         raise Blocked("scope_changed", "The comparison revision has changed.")

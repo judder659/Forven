@@ -48,8 +48,10 @@ test('paper desk shows incomplete net results at phone and desktop widths', asyn
 	const fills = page.getByTestId('desk-fills');
 	await expect(account).toContainText(coverage);
 	await expect(account).not.toContainText('100%');
-	await expect(rail).not.toContainText('of 2 won');
 	const blotter = page.getByTestId('desk-blotter');
+	await expect(blotter.getByRole('tab', { name: /^Positions/ })).toHaveAttribute('aria-selected', 'true');
+	await blotter.getByRole('tab', { name: /^Strategies/ }).click();
+	await expect(rail).not.toContainText('of 2 won');
 	for (const width of [390, 1440]) {
 		await page.setViewportSize({ width, height: 900 });
 		if (width === 390) await blotter.getByRole('button', { name: 'More views' }).click();

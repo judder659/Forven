@@ -29,6 +29,7 @@ const api = vi.hoisted(() => ({
 	getForvenAgents: vi.fn(),
 	getBrainAuxiliary: vi.fn(),
 	getSettings: vi.fn(),
+	updateSettingsSection: vi.fn(),
 }));
 
 const appState = vi.hoisted(() => ({ url: new URL('http://localhost/agents') }));
@@ -54,6 +55,8 @@ vi.mock('$lib/utils/polling', () => ({ createPoller: vi.fn(() => ({ start: vi.fn
 vi.mock('$lib/stores/processTracker', () => ({ addToast: vi.fn() }));
 
 import AgentsPage from '../routes/agents/+page.svelte';
+import * as brain from '$lib/api/brain';
+import * as mainnet from '$lib/api/mainnetResearch';
 import * as missions from '$lib/api/researchMissions';
 import * as findings from '$lib/api/researchFindings';
 import { ApiError } from '$lib/api/core';
@@ -95,6 +98,11 @@ function fleet() {
 	};
 }
 
+const research = {
+	enabled: false, active: false, pending: false, version: 0, start_context: null, expires_at: null, hold: null,
+	last_check: null, next_check: null, report: null, previous: null,
+};
+
 let target: HTMLElement;
 let instance: ReturnType<typeof mount> | null = null;
 
@@ -109,6 +117,15 @@ async function flush(rounds = 6): Promise<void> {
 beforeEach(() => {
 	for (const fn of [...Object.values(hub), ...Object.values(api)]) fn.mockReset();
 	goto.mockReset();
+	vi.spyOn(mainnet, 'getMainnetResearch').mockResolvedValue(research);
+	vi.spyOn(brain, 'getBrainDecisions').mockResolvedValue({ items: [], total: 0, offset: 0, limit: 1 });
+	vi.spyOn(missions, 'listResearchMissions').mockResolvedValue({
+		enabled: true, items: [], next_cursor: null, disabled_reason: null, capability: {
+			market: 'BTC/USDT', timeframe: '4h', rule_digest: 'a'.repeat(64), claim: 'Compare rules',
+			control: 'Unchanged rule', description: 'Compare local results', minimum_trades: 30,
+			provider: 'local_fixture', fixture_tokens: 16, sources: ['synthetic', 'local'],
+		},
+	});
 	hub.getAgentFleet.mockResolvedValue(fleet());
 	hub.getAgentActivity.mockResolvedValue([]);
 	hub.getAgentYield.mockResolvedValue({ days: 1, since: iso(1440), strategies: [], ideas: {}, spend: {} });
@@ -131,10 +148,50 @@ afterEach(() => {
 	if (instance) unmount(instance);
 	instance = null;
 	target.remove();
+	localStorage.removeItem('forven.agents.lastOutput');
 	vi.restoreAllMocks();
 });
 
 describe('Agents page', () => {
+	it('drops an approval deep link when the operator switches to another tab', async () => {
+		appState.url = new URL('http://localhost/agents?decision=27#decisions');
+		instance = mount(AgentsPage, { target });
+		await flush();
+		const schedules = [...target.querySelectorAll<HTMLButtonElement>('button')]
+			.find(button => button.textContent?.trim() === 'Schedules')!;
+		schedules.click();
+		expect(goto).toHaveBeenLastCalledWith('/agents?tab=schedules', { keepFocus: true, noScroll: true });
+	});
+
+	it('changes only the requested schedule fields and clears a resolved save error', async () => {
+		appState.url = new URL('http://localhost/agents?tab=schedules');
+		api.getForvenSchedulerJobs.mockResolvedValue([{
+			id: 'review', name: 'Review evidence', command: 'review', enabled: true,
+			schedule_type: 'interval', schedule_expr: '60000',
+		}]);
+		api.updateForvenSchedulerJob.mockRejectedValueOnce(new Error('Busy, retry later')).mockResolvedValue({ ok: true });
+		instance = mount(AgentsPage, { target });
+		await flush();
+		const toggle = () => target.querySelector<HTMLButtonElement>('[aria-label="Turn off Review evidence"]')!.click();
+		toggle();
+		await flush();
+		expect(target).toHaveTextContent('Busy, retry later');
+		toggle();
+		await flush();
+		expect(api.updateForvenSchedulerJob).toHaveBeenLastCalledWith('review', undefined, undefined, false);
+		expect(target).not.toHaveTextContent('Busy, retry later');
+		target.querySelector<HTMLButtonElement>('[title="Change the schedule"]')!.click();
+		await tick();
+		const input = target.querySelector<HTMLInputElement>('[aria-label="Schedule"]')!;
+		input.value = '7';
+		input.dispatchEvent(new Event('input', { bubbles: true }));
+		await tick();
+		[...target.querySelectorAll<HTMLButtonElement>('[data-testid="agents-job-row"] button')]
+			.find(button => button.textContent?.trim() === 'Save')!.click();
+		await flush();
+		expect(api.updateForvenSchedulerJob).toHaveBeenLastCalledWith('review', 'interval', '420000', undefined);
+	});
+
 	const drawerButton = (name: string) => [...target.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
 		.find(button => button.textContent?.trim() === name)!;
 
@@ -251,6 +308,37 @@ describe('Agents page', () => {
 		expect(hub.getAgentFleet).toHaveBeenCalledWith('24h');
 	});
 
+	it('opens a real agent drawer from the default map and keeps new work on the mission form', async () => {
+		appState.url = new URL('http://localhost/agents');
+		instance = mount(AgentsPage, { target });
+		await flush();
+		const network = target.querySelector('[data-testid="agent-network"]')!;
+		expect(network.querySelector('canvas')).toBeInTheDocument();
+		expect(target.querySelector('a[href="/agents?tab=missions#mission-form-title"]')).toHaveTextContent('New mission');
+		network.querySelector<HTMLButtonElement>('button[aria-label^="Strat Dev"]')!.click();
+		expect(goto).toHaveBeenCalledWith('/agents?agent=strategy-developer', { keepFocus: true, noScroll: true });
+		expect(mainnet.getMainnetResearch).toHaveBeenCalledTimes(1);
+		expect(hub.setAgentEnabled).not.toHaveBeenCalled();
+	});
+
+	it('summarizes only strategies created after the previous visit inside the measured window', async () => {
+		appState.url = new URL('http://localhost/agents');
+		const cutoff = String(Date.now() - 30 * 60000);
+		localStorage.setItem('forven.agents.lastOutput', cutoff);
+		hub.getAgentYield.mockResolvedValue({
+			days: 1, since: iso(1440), until: iso(0), ideas: {}, spend: {},
+			strategies: [
+				{ id: 'S1', agent_id: 'brain', stage: 'paper', created_at: iso(38) },
+				{ id: 'S2', agent_id: 'brain', stage: 'quick_screen', created_at: iso(12) },
+			],
+		});
+		instance = mount(AgentsPage, { target });
+		await flush();
+		const brief = target.querySelector('[data-testid="agents-brief"]');
+		expect(brief).toHaveTextContent('Since your last visit · 1 candidate created.');
+		expect(brief).not.toHaveTextContent('reached paper');
+	});
+
 	it('reports a failed provider health check and retries it without claiming zero needs', async () => {
 		appState.url = new URL('http://localhost/agents');
 		api.getProviderHealth.mockRejectedValueOnce(new Error('Service offline'));
@@ -287,6 +375,9 @@ describe('Agents page', () => {
 		instance = mount(AgentsPage, { target });
 		await flush();
 
+		const view = target.querySelector('[aria-label="Agent view"]')!;
+		[...view.querySelectorAll('button')].find(button => button.textContent?.trim() === 'List')!.click();
+		await flush();
 		const rows = [...target.querySelectorAll('[data-testid="agents-roster-row"]')];
 		const buttons = (row: Element) => [...row.querySelectorAll('button')].map((button) => button.textContent?.trim());
 		expect(buttons(rows[0])).not.toContain('Pause');
@@ -315,6 +406,66 @@ describe('Agents page', () => {
 		expect(buttons[0]?.getAttribute('aria-pressed')).toBe('true');
 	});
 
+	it('requires a current run before confirming a dismissal during a refresh', async () => {
+		appState.url = new URL('http://localhost/agents?tab=tasks');
+		const run = { id: 3, display_id: 'T3', agent_id: 'simulation-agent', status: 'blocked', type: 'analysis', error: 'Old blocker' };
+		hub.listAgentRuns.mockResolvedValue([run]);
+		instance = mount(AgentsPage, { target });
+		await flush();
+		const dismiss = [...target.querySelectorAll<HTMLButtonElement>('[data-testid="agents-run-row"] button')]
+			.find(button => button.textContent?.trim() === 'Dismiss')!;
+		dismiss.click();
+		await flush();
+		const confirm = target.querySelector<HTMLButtonElement>('[data-testid="desk-confirm-go"]')!;
+		let finish!: () => void;
+		hub.listAgentRuns.mockReturnValueOnce(new Promise(resolve => {
+			finish = () => resolve([{ ...run, status: 'failed', error: 'New failure' }]);
+		}));
+		target.querySelector<HTMLButtonElement>('button[title="Refresh"]')!.click();
+		await flush();
+		expect(confirm).toBeDisabled();
+		confirm.click();
+		expect(hub.forEachRun).not.toHaveBeenCalled();
+		finish();
+		await flush();
+		expect(confirm).toBeEnabled();
+		confirm.click();
+		await flush();
+		expect(target).toHaveTextContent('The runs changed');
+		expect(hub.forEachRun).not.toHaveBeenCalled();
+	});
+
+	it('offers Resume only after a provider receipt hold clears', async () => {
+		appState.url = new URL('http://localhost/agents?tab=tasks&status=blocked');
+		const held = { id: 3, display_id: 'T3', agent_id: 'simulation-agent', status: 'blocked', type: 'research', provider_receipt_hold: true };
+		hub.listAgentRuns.mockResolvedValue([held]);
+		instance = mount(AgentsPage, { target });
+		await flush();
+		const row = target.querySelector<HTMLElement>('[data-testid="agents-run-row"]')!;
+		const actions = (el: Element) => [...el.querySelectorAll('button')].map(button => button.textContent?.trim());
+		expect(row).toHaveTextContent('Reconcile the outstanding provider receipt');
+		expect(actions(row)).toEqual(['Dismiss']);
+		row.click();
+		await flush();
+		const details = target.querySelector('[aria-label="Run details"]')!;
+		expect(details).toHaveTextContent('Reconcile the outstanding provider receipt');
+		expect(actions(details)).toEqual(['Dismiss']);
+		row.querySelector<HTMLInputElement>('input')!.click();
+		await flush();
+		const bulk = target.querySelector('[data-testid="agents-runs-bulk"]')!;
+		const resume = bulk.querySelector<HTMLButtonElement>('button')!;
+		expect(resume).toHaveTextContent('Resume 0');
+		expect(resume).toBeDisabled();
+		expect(hub.forEachRun).not.toHaveBeenCalled();
+
+		hub.listAgentRuns.mockResolvedValueOnce([{ ...held, provider_receipt_hold: false }]);
+		target.querySelector<HTMLButtonElement>('button[title="Refresh"]')!.click();
+		await flush();
+		expect(actions(row)).toEqual(['Resume', 'Dismiss']);
+		expect(resume).toHaveTextContent('Resume 1');
+		expect(resume).toBeEnabled();
+	});
+
 	it('routes comparison decisions to Missions and keeps bulk run actions scoped to eligible tasks', async () => {
 		appState.url = new URL('http://localhost/agents?tab=tasks&status=blocked');
 		const missionId = 'a'.repeat(32);
@@ -327,13 +478,14 @@ describe('Agents page', () => {
 			{ ...base, id: 5, display_id: 'T5', type: 'review_experiment', agent_id: '@skeptic', mission_id: missionId, mission_terminal: false },
 			{ ...base, id: 6, display_id: 'T6', type: 'review_experiment', agent_id: '@skeptic' },
 			{ ...base, id: 7, display_id: 'T7', type: 'review_experiment', agent_id: '@skeptic', mission_id: missionId, mission_terminal: true, mission_dismissible: false },
+			{ ...base, id: 8, display_id: 'T8', type: 'risk_audit', brain_mission_hold: 'This Brain assignment is closed.' },
 		]);
 		hub.forEachRun.mockResolvedValue({ ok: 1, failed: [] });
 		vi.spyOn(window, 'confirm').mockReturnValue(true);
 		instance = mount(AgentsPage, { target });
 		await flush();
 
-		const [active, history, ordinary, linked, review, unlinkedReview, projected] = target.querySelectorAll<HTMLTableRowElement>('[data-testid="agents-run-row"]');
+		const [active, history, ordinary, linked, review, unlinkedReview, projected, closed] = target.querySelectorAll<HTMLTableRowElement>('[data-testid="agents-run-row"]');
 		const actions = (el: Element) => [...el.querySelectorAll('button')].map(button => button.textContent?.trim());
 		const missionLink = (el: Element) => [...el.querySelectorAll('a')].find(link => link.textContent?.trim() === 'Open mission');
 		expect(actions(active)).toEqual([]);
@@ -347,6 +499,8 @@ describe('Agents page', () => {
 		expect(missionLink(review)?.getAttribute('href')).toBe(`/agents?tab=missions&missionId=${missionId}`);
 		expect(actions(unlinkedReview)).toEqual([]);
 		expect(actions(projected)).toEqual([]);
+		expect(actions(closed)).toEqual(['Dismiss']);
+		expect(closed).toHaveTextContent('This Brain assignment is closed.');
 		expect(projected.querySelector('input')?.disabled).toBe(true);
 		active.click();
 		await flush();
@@ -358,7 +512,7 @@ describe('Agents page', () => {
 		selectAll.click();
 		await flush();
 		const bulk = () => target.querySelector('[data-testid="agents-runs-bulk"]')!;
-		expect(actions(bulk())).toEqual(['Resume 1', 'Dismiss 2', 'Clear']);
+		expect(actions(bulk())).toEqual(['Resume 1', 'Dismiss 3', 'Clear']);
 		bulk().querySelectorAll('button')[0].click();
 		await flush();
 		expect(hub.forEachRun).toHaveBeenCalledTimes(0);
@@ -372,7 +526,7 @@ describe('Agents page', () => {
 		expect(hub.forEachRun).toHaveBeenCalledTimes(1);
 		target.querySelector<HTMLButtonElement>('[data-testid="desk-confirm-go"]')!.click();
 		await flush();
-		expect(hub.forEachRun.mock.calls[1][0]).toEqual([2, 3]);
+		expect(hub.forEachRun.mock.calls[1][0]).toEqual([2, 3, 8]);
 	});
 
 	it('counts and filters Skeptic reviews in Runs without a roster entry or a matching row on the first page', async () => {
@@ -414,6 +568,28 @@ describe('Agents page', () => {
 		expect(failed?.textContent).toContain('27');
 	});
 
+	it('uses in-place Runs navigation and refreshes the selected list from the toolbar', async () => {
+		appState.url = new URL('http://localhost/agents?tab=tasks&status=blocked&model=old');
+		instance = mount(AgentsPage, { target });
+		await flush();
+		const search = target.querySelector<HTMLInputElement>('[aria-label="Search runs"]')!;
+		expect(search.value).toBe('old');
+
+		appState.url = new URL('http://localhost/agents?tab=tasks&status=failed&agent=brain');
+		subscribers.forEach(update => update(appState));
+		await flush();
+		const query = { statuses: ['failed', 'error'], agentId: 'brain', limit: 400 };
+		expect(hub.listAgentRuns).toHaveBeenLastCalledWith(query);
+		expect(search.value).toBe('');
+
+		hub.listAgentRuns.mockResolvedValue([{ id: 2, display_id: 'T00002', title: 'Updated failure', agent_id: 'brain', status: 'failed' }]);
+		target.querySelector<HTMLButtonElement>('button[title="Refresh"]')!.click();
+		await flush();
+		expect(hub.listAgentRuns).toHaveBeenCalledTimes(3);
+		expect(hub.listAgentRuns).toHaveBeenLastCalledWith(query);
+		expect(target.querySelector('[data-testid="agents-run-row"]')).toHaveTextContent('Updated failure');
+	});
+
 	it('lands the old Setup links on the new sections', async () => {
 		for (const [tab, section] of [
 			['routing', 'setup-agent-models'],
@@ -428,6 +604,70 @@ describe('Agents page', () => {
 			unmount(instance);
 			instance = null;
 		}
+	});
+
+	it('shows mainnet research on Overview independently of paper missions and rechecks on Refresh', async () => {
+		const list = vi.spyOn(missions, 'listResearchMissions').mockRejectedValue(new ApiError(404, 'off'));
+		vi.mocked(mainnet.getMainnetResearch).mockResolvedValueOnce({ ...research, enabled: true });
+		appState.url = new URL('http://localhost/agents');
+		instance = mount(AgentsPage, { target });
+		await flush();
+		expect(target.textContent).toContain('Mainnet research');
+		[...target.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Refresh')!.click();
+		await flush();
+		expect(mainnet.getMainnetResearch).toHaveBeenCalledTimes(2);
+		expect(target.textContent).not.toContain('Mainnet research');
+		expect(list).toHaveBeenCalledWith('active');
+		expect(target.querySelector('a[href*="mission-form-title"]')).toBeNull();
+	});
+
+	it('populates Missions from separate sources when directed work is disabled and removes inaccessible data on refresh', async () => {
+		vi.mocked(missions.listResearchMissions).mockResolvedValue({
+			enabled: false, items: [], next_cursor: null, disabled_reason: 'Set FORVEN_RESEARCH_MISSIONS=1', capability: {} as missions.MissionCapability,
+		});
+		vi.mocked(mainnet.getMainnetResearch).mockResolvedValueOnce({ ...research, enabled: true, active: true, investigating: true,
+			report: { start: iso(10080), end: iso(1), live_verified: 2, live_unverified: 1, paper_members: null,
+				findings: [{ key: 'live:receipts', title: 'Check receipt coverage', evidence: '2 of 3', action: 'Check the missing receipt.', repeated: false }] },
+		});
+		const update = vi.spyOn(mainnet, 'updateMainnetResearch');
+		const item = { id: 42, situation_summary: 'Compare turnover across windows', created_at: iso(12) } as brain.BrainDecisionRow;
+		vi.mocked(brain.getBrainDecisions).mockResolvedValue({ items: [item], total: 1, limit: 1, offset: 0 });
+		const read = vi.spyOn(brain, 'getBrainDecision').mockResolvedValueOnce({ ...item, linked_tasks: [{
+			id: 26, display_id: 'T00026', title: 'Measure churn', agent_id: 'simulation-agent', status: 'done',
+			type: 'research_comparison', model_id: null, provider: null, strategy_id: null, created_at: iso(12), completed_at: iso(8), cost_usd: null,
+		}] });
+		appState.url = new URL('http://localhost/agents?tab=missions');
+		instance = mount(AgentsPage, { target });
+		await flush();
+		const control = target.querySelector('[data-testid=mission-control]')!;
+		expect(control).toHaveTextContent('Check receipt coverage');
+		expect(control).toHaveTextContent('Create a strategy');
+		expect(control.querySelector('a[href^="/tasks/T00026"]')).toHaveTextContent('Simulation Agent');
+		expect(control.querySelector('a[href*="d_id=42"]')).toHaveTextContent('Brain decision #42');
+		expect(read).toHaveBeenCalledWith(42);
+		expect(target.textContent).not.toMatch(/New work is unavailable|FORVEN_RESEARCH_MISSIONS|No saved missions yet/);
+		expect(target.querySelector('#mission-form-title')).toBeNull();
+		vi.mocked(mainnet.getMainnetResearch).mockRejectedValueOnce(new ApiError(403, 'private'));
+		read.mockRejectedValueOnce(new ApiError(403, 'private'));
+		[...target.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Refresh missions')!.click();
+		await flush();
+		expect(control.textContent).not.toMatch(/Measure churn|Check receipt coverage|private/);
+		expect(control).toHaveTextContent('Create a strategy');
+		expect(update).not.toHaveBeenCalled();
+	});
+
+	it('keeps the workspace usable during research outages and recovers on refresh', async () => {
+		vi.mocked(mainnet.getMainnetResearch).mockRejectedValueOnce(new Error('no connection'));
+		appState.url = new URL('http://localhost/agents?tab=missions');
+		instance = mount(AgentsPage, { target });
+		await flush();
+		expect(target.textContent).toContain('Could not refresh research status.');
+		expect(target.querySelector('#mission-form-title')).not.toBeNull();
+		vi.mocked(mainnet.getMainnetResearch).mockResolvedValueOnce({ ...research, enabled: true, active: true });
+		[...target.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Refresh missions')!.click();
+		await flush();
+		expect(target.textContent).not.toContain('Could not refresh research status.');
+		expect(target.querySelector('[data-testid=investigation-board]')).toHaveTextContent('Daily checks');
 	});
 
 	it('keeps the selected mission private on denied access and clears its ID when switching to Runs', async () => {
@@ -504,5 +744,75 @@ describe('Agents page', () => {
 		expect(discard).toHaveBeenCalledTimes(1);
 		expect(goto).not.toHaveBeenCalled();
 		expect(target.querySelector('[data-testid="setup-shortlist"]')?.textContent).toContain('Save shortlist');
+	});
+
+	it('guards pending setup edits after using the current setup tab with a retained filter', async () => {
+		const discard = vi.spyOn(window, 'confirm').mockReturnValue(true);
+		api.getForvenAgentModelOptions.mockResolvedValue({ options: [
+			{ key: 'offline:sample', provider: 'offline', model_id: 'sample', label: 'Sample', enabled: true },
+		] });
+		await agentsConfig.load();
+		appState.url = new URL('http://localhost/agents?tab=models&status=failed');
+		instance = mount(AgentsPage, { target });
+		await flush();
+		const button = (name: string) => [...target.querySelectorAll('button')].find(el => el.textContent?.trim() === name)!;
+		button('Remove them').click();
+		await tick();
+		target.querySelector<HTMLButtonElement>('[aria-label="Agent setup"]')!.click();
+		expect(discard).not.toHaveBeenCalled();
+		expect(goto).toHaveBeenCalledWith('/agents?tab=models', { keepFocus: true, noScroll: true });
+		appState.url = new URL('http://localhost/agents?tab=models');
+		subscribers.forEach(update => update(appState));
+		await flush();
+		expect(button('Save shortlist')).toBeEnabled();
+		discard.mockReturnValue(false);
+		goto.mockClear();
+		button('Missions').click();
+		await tick();
+		expect(discard).toHaveBeenCalledOnce();
+		expect(goto).not.toHaveBeenCalled();
+	});
+
+	it('does not lose Shortlist edits made while a save is pending', async () => {
+		const entry = (name: string, enabled: boolean) => ({ key: 'openai:' + name, provider: 'openai', model_id: name, label: name, enabled });
+		api.getForvenAuthProviders.mockResolvedValue({ providers: [{ provider: 'openai', connected: true }] });
+		api.getForvenAgentModelOptions.mockResolvedValue({ options: [entry('first', true), entry('second', false)] });
+		await agentsConfig.load();
+		let finish!: () => void;
+		api.updateSettingsSection.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+		appState.url = new URL('http://localhost/agents?tab=models');
+		instance = mount(AgentsPage, { target });
+		await flush();
+		const button = (name: string) => [...target.querySelectorAll('button')].find(el => el.textContent?.trim() === name)!;
+		const search = target.querySelector<HTMLInputElement>('[aria-label="Find a model"]')!;
+		search.value = 'openai';
+		search.dispatchEvent(new Event('input'));
+		await flush();
+		target.querySelector<HTMLInputElement>('[aria-label="Shortlist first"]')!.click();
+		await flush();
+		button('Save shortlist').click();
+		await flush();
+		target.querySelector<HTMLInputElement>('[aria-label="Shortlist second"]')!.click();
+		await flush();
+		finish();
+		await flush();
+		expect(api.updateSettingsSection).toHaveBeenCalledExactlyOnceWith('agent-model-keys', { agent_model_keys: [] });
+		expect(button('Save shortlist')).toBeEnabled();
+		expect(target.querySelector('[data-testid="setup-shortlist-save"]')).toHaveTextContent('1 to add');
+	});
+
+	it('adopts the recovered model shortlist when there are no local edits', async () => {
+		api.getForvenAuthProviders.mockResolvedValue({ providers: [{ provider: 'openai', connected: true }] });
+		api.getForvenAgentModelOptions.mockRejectedValueOnce(new Error('Model list unavailable'));
+		api.getForvenAgentModelOptions.mockResolvedValue({ options: [{ key: 'openai:sample', provider: 'openai', model_id: 'sample', label: 'Sample', enabled: true }] });
+		appState.url = new URL('http://localhost/agents?tab=models');
+		instance = mount(AgentsPage, { target });
+		await flush();
+		const shortlist = target.querySelector('[data-testid="setup-shortlist"]')!;
+		expect(shortlist.querySelector('[role="alert"]')).toHaveTextContent('Model list unavailable');
+		[...shortlist.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Refresh model lists')!.click();
+		await flush();
+		expect(shortlist.querySelector('[aria-label="Shortlist sample"]')).toBeChecked();
+		expect(shortlist.querySelector('[data-testid="setup-shortlist-save"]')).toBeNull();
 	});
 });

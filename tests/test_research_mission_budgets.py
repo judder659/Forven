@@ -44,6 +44,30 @@ def _receipt(call: agent_billing.Call, *, tokens: int, micros: int) -> dict:
     return value
 
 
+@pytest.mark.parametrize("enabled_at_settlement", [True, False])
+def test_late_charge_checks_current_shadow_authority(
+    monkeypatch: pytest.MonkeyPatch, enabled_at_settlement: bool,
+) -> None:
+    """Settle once even if the observation switch changes after dispatch."""
+    for name in ("PHASE2", "PHASE3", "PORTFOLIO", "PROPOSALS"):
+        monkeypatch.setenv("FORVEN_RESEARCH_" + name, "1")
+    monkeypatch.setenv("FORVEN_API_CONTROL_PLANE_ONLY", "1")
+    monkeypatch.setenv("FORVEN_RESEARCH_RUNTIME", "0")
+    switch = "FORVEN_RESEARCH_PHASE4_SHADOW"
+    monkeypatch.setenv(switch, "0" if enabled_at_settlement else "1")
+    call = _allocate(start(), tokens=16, micros=0)
+    receipt = _receipt(call, tokens=16, micros=0)
+    monkeypatch.setenv(switch, "1" if enabled_at_settlement else "0")
+    agent_billing.settle_call(call.id, receipt)
+    agent_billing.settle_call(call.id, receipt)
+    assert scalar("SELECT COUNT(*) FROM agent_model_calls WHERE id=?", call.id) == 1
+    assert scalar("SELECT COUNT(*) FROM research_events WHERE action='usage_settled'") == 1
+    assert scalar("""
+        SELECT COUNT(*) FROM research_outbox o JOIN research_events e ON o.sequence=e.sequence
+        WHERE o.source='mission' AND e.action='usage_settled'
+    """) == int(enabled_at_settlement)
+
+
 @pytest.mark.parametrize("window", ["mission_cost", "tokens", "profile_cost"])
 def test_concurrent_last_slot_and_idempotent_settlement(window: str) -> None:
     limits = {**draft()["limits"], "max_tokens": 100 if window == "tokens" else 1_000,

@@ -1,207 +1,143 @@
-"""One-shot cutover: merge ~/.juddex into ~/.forven and (optionally) delete ~/.juddex.
+"""One-shot cutover from ~/.juddex to ~/.forven.
 
-Background: the pre-rename home was `~/.juddex/` and used DB files named
-`juddex.db` / `juddex_lab.db`. The canonical home is `~/.forven/` with
-`forven.db` / `forven_lab.db`. The automatic migration in `forven.config`
-refuses to overwrite files that already exist in the canonical home, so a
-freshly-initialized empty `forven.db` blocks the real data from being picked
-up.
+Stop both installations and keep an independent backup before running this
+script. Automatic startup leaves existing databases alone. This explicit
+cutover can replace a newly initialized database if the older database has
+more strategies. It saves the current database first, retaining older backups.
 
-This script does the cutover explicitly:
-
-  1. Copies DB files with renames (juddex.db -> forven.db, juddex_lab.db ->
-     forven_lab.db). If the canonical DB already exists it is backed up as
-     `<name>.pre-juddex-migration.bak` before being replaced. Replacement
-     only happens when the legacy DB has at least as many strategies as the
-     canonical one (never silently discards newer data).
-  2. Merges every other file/dir from `~/.juddex/` into `~/.forven/`,
-     preferring existing canonical files (does not overwrite). This picks up
-     anything the app still expects (custom strategies, workspace, chroma,
-     config) without clobbering newer state in the canonical home.
-  3. With `--cleanup`, removes `~/.juddex/` after a successful merge.
-     Without it, `~/.juddex/` is left intact so you can verify first.
-
-Usage:
-    # 0. Stop the Forven backend (it holds forven.db open).
-    python scripts/migrate_juddex_home.py            # dry-safe: no delete
-    python scripts/migrate_juddex_home.py --cleanup  # also removes ~/.juddex
-    # 1. Restart the backend.
+Run python scripts/migrate_juddex_home.py to import and keep the originals.
+Use --cleanup only for a stopped installation. Skipped databases, conflicting
+documents and files that changed during import prevent deletion.
 """
-
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
+import os
+from pathlib import Path
 import shutil
 import sqlite3
 import sys
-from pathlib import Path
+import tempfile
 
-HOME = Path.home()
-LEGACY = HOME / ".juddex"
-CANONICAL = HOME / ".forven"
+# Use the migration helpers from this checkout without importing forven.config,
+# whose startup hooks can migrate a profile before the checks below.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from filelock import FileLock
 
-DB_RENAMES = {
-    "juddex.db": "forven.db",
-    "juddex.db-journal": "forven.db-journal",
-    "juddex.db-wal": "forven.db-wal",
-    "juddex.db-shm": "forven.db-shm",
-    "juddex_lab.db": "forven_lab.db",
-    "juddex_lab.db-journal": "forven_lab.db-journal",
-    "juddex_lab.db-wal": "forven_lab.db-wal",
-    "juddex_lab.db-shm": "forven_lab.db-shm",
-}
+from forven.migration.juddex_to_forven import (
+    SIDECARS, SQLITE_NAMES, check_legacy_keys, merge_legacy_files, restore_legacy_databases,
+)
 
-# Only back-up-and-overwrite these (the main DBs). Sidecar WAL/SHM/journal
-# files are migrated via the same rename map, but only if the primary DB is
-# being replaced — otherwise they'd mismatch the in-place primary DB.
-PRIMARY_DB_PAIRS = [
-    ("juddex.db", "forven.db"),
-    ("juddex_lab.db", "forven_lab.db"),
-]
+LEGACY = Path.home() / ".juddex"
+CANONICAL = Path.home() / ".forven"
 
 
-def _strategy_count(db_path: Path) -> int | str:
-    if not db_path.exists() or db_path.stat().st_size == 0:
-        return 0
-    try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3)
-    except sqlite3.OperationalError as exc:
-        return f"open-err: {exc}"
-    try:
+def _strategy_count(path: Path) -> int | None:
+    """Read a stopped, sidecar-free database without creating new journals."""
+    uri = path.absolute().as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='strategies'").fetchone():
+            return None
+        return int(conn.execute("SELECT COUNT(*) FROM strategies").fetchone()[0])
+
+
+def _backup_current(path: Path) -> None:
+    index = 0
+    while True:
+        suffix = "" if not index else f".{index}"
+        backup = path.with_name(path.name + ".pre-juddex-migration.bak" + suffix)
         try:
-            cur = conn.execute("SELECT COUNT(*) FROM strategies")
-            return int(cur.fetchone()[0])
-        except sqlite3.OperationalError:
-            return "no-strategies-table"
-    finally:
-        conn.close()
-
-
-def _backup_and_replace(src: Path, dst: Path) -> None:
-    if dst.exists():
-        backup = dst.with_suffix(dst.suffix + ".pre-juddex-migration.bak")
-        if backup.exists():
-            backup.unlink()
-        dst.rename(backup)
-        print(f"  backed up {dst.name} -> {backup.name}")
-    shutil.copy2(src, dst)
-    print(f"  copied {src.name} -> {dst.name} ({dst.stat().st_size} bytes)")
-
-
-def _migrate_db_pair(legacy_name: str, canonical_name: str, replaced: list[str]) -> bool:
-    """Return True if the canonical DB was replaced from the legacy copy."""
-    src = LEGACY / legacy_name
-    dst = CANONICAL / canonical_name
-    if not src.exists() or src.stat().st_size == 0:
-        print(f"skip {legacy_name}: legacy missing or empty")
-        return False
-
-    src_count = _strategy_count(src)
-    dst_count = _strategy_count(dst)
-    if isinstance(src_count, int) and isinstance(dst_count, int) and dst_count >= src_count and dst_count > 0:
-        print(f"skip {legacy_name}: canonical {canonical_name} has >= strategies ({dst_count} >= {src_count})")
-        return False
-
-    print(f"migrate {legacy_name} (strategies={src_count}) -> {canonical_name} (was strategies={dst_count})")
-    _backup_and_replace(src, dst)
-    replaced.append(canonical_name)
-
-    # Bring sidecar files along only when primary DB was replaced.
-    for suffix in ("-journal", "-wal", "-shm"):
-        sc = LEGACY / (legacy_name + suffix)
-        dc = CANONICAL / (canonical_name + suffix)
-        if sc.exists():
-            if dc.exists():
-                dc.unlink()
-            shutil.copy2(sc, dc)
-            print(f"  copied sidecar {sc.name} -> {dc.name}")
-    return True
-
-
-def _merge_nonconflicting(source_root: Path, dest_root: Path) -> tuple[int, int]:
-    """Copy files/dirs from source to dest if dest doesn't already have them.
-
-    DB files and their sidecars are skipped here (handled separately).
-    Returns (files_copied, dirs_copied).
-    """
-    files_copied = 0
-    dirs_copied = 0
-    for src in sorted(source_root.iterdir()):
-        if src.name in DB_RENAMES:
-            continue  # handled by the DB migration path
-        dest_name = src.name
-        dst = dest_root / dest_name
-        if src.is_dir():
-            if not dst.exists():
-                shutil.copytree(src, dst)
-                dirs_copied += 1
-                print(f"  merged dir {src.name}/")
-            else:
-                sub_f, sub_d = _merge_nonconflicting(src, dst)
-                files_copied += sub_f
-                dirs_copied += sub_d
+            fd = os.open(backup, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+        except FileExistsError:
+            index += 1
             continue
-        if not dst.exists():
-            try:
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-                files_copied += 1
-                print(f"  merged file {src.name}")
-            except Exception as exc:
-                print(f"  SKIP {src.name}: {exc}")
-    return files_copied, dirs_copied
+        with os.fdopen(fd, "wb") as copy, path.open("rb") as original:
+            shutil.copyfileobj(original, copy)
+            copy.flush()
+            os.fsync(copy.fileno())
+        print(f"Preserved {path.name} in {backup.name}")
+        return
+
+
+def _check_destination(path: Path) -> None:
+    if path.is_symlink() or any(os.path.lexists(str(path) + suffix) for suffix in SIDECARS):
+        raise RuntimeError(f"Check {path.name} and its SQLite sidecars before replacing the database.")
+
+
+def _publish(snapshot: Path, target: Path) -> bool:
+    with FileLock(target.with_name(f".{target.name}.migration.lock"), timeout=5, mode=0o600):
+        _check_destination(target)
+        if target.exists():
+            if target.stat().st_size and not _has_more_strategies(snapshot, target):
+                print(f"Kept {target.name}. The source has no confirmed increase in strategies.")
+                return False
+            _backup_current(target)
+        _check_destination(target)
+        os.replace(snapshot, target)
+        print(f"Imported {target.name}")
+        return True
+
+
+def _has_more_strategies(snapshot: Path, target: Path) -> bool:
+    prior, incoming = _strategy_count(target), _strategy_count(snapshot)
+    return prior is not None and incoming is not None and incoming > prior
+
+
+def _inventory() -> dict[Path, tuple[int, int]]:
+    inventory = {}
+    for path in LEGACY.rglob("*"):
+        info = path.lstat()
+        inventory[path] = (info.st_size, info.st_mtime_ns)
+    return inventory
+
+
+def _cutover(cleanup: bool) -> int:
+    if LEGACY.is_symlink() or CANONICAL.is_symlink():
+        raise RuntimeError("Use the original profile directories for the cutover.")
+    if not LEGACY.is_dir():
+        print("No legacy home found.")
+        return 0
+    check_legacy_keys(LEGACY, CANONICAL)
+    before = _inventory() if cleanup else {}
+    CANONICAL.mkdir(mode=0o700, parents=True, exist_ok=True)
+    present = [name for name in SQLITE_NAMES if (LEGACY / name).is_file()]
+    imported = 0
+    with tempfile.TemporaryDirectory(dir=CANONICAL, prefix=".cutover-") as temp:
+        # Validate all snapshots before publishing any database. SQLite backup
+        # includes committed WAL pages without transplanting a journal.
+        stage = Path(temp)
+        restore_legacy_databases(LEGACY, stage, stopped=cleanup)
+        targets = [name for name in dict.fromkeys(SQLITE_NAMES.values()) if (stage / name).is_file()]
+        for name in targets:
+            _check_destination(CANONICAL / name)
+        # The main database tells startup the import is complete. If a key or
+        # settings copy fails, keep the old database active and allow retry.
+        retained = merge_legacy_files(LEGACY, CANONICAL, verify=cleanup)
+        for name in targets:
+            imported += int(_publish(stage / name, CANONICAL / name))
+
+    if cleanup:
+        if (not imported or imported != len(present) or retained or _inventory() != before
+                or any(os.path.lexists(LEGACY / (name + suffix)) for name in SQLITE_NAMES for suffix in SIDECARS)):
+            print("Cleanup refused. Some files were skipped, changed, or still have SQLite sidecars.")
+            return 2
+        shutil.rmtree(LEGACY)
+        print("Removed the verified legacy copy.")
+    else:
+        print("Originals preserved. Verify the restored profile before removing them.")
+    return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--cleanup", action="store_true", help="Remove ~/.juddex after a successful merge.")
+    parser.add_argument("--cleanup", action="store_true", help="Remove the legacy home only after a complete import.")
     args = parser.parse_args()
-
-    if not LEGACY.exists():
-        print(f"legacy home not found: {LEGACY}  (nothing to do)")
-        return 0
-
-    CANONICAL.mkdir(parents=True, exist_ok=True)
-
-    print("== pre-migration ==")
-    for _, canonical_name in PRIMARY_DB_PAIRS:
-        dst = CANONICAL / canonical_name
-        print(f"  {dst}: strategies={_strategy_count(dst)}")
-    for legacy_name, _ in PRIMARY_DB_PAIRS:
-        src = LEGACY / legacy_name
-        print(f"  {src}: strategies={_strategy_count(src)}")
-
-    print("\n== step 1: DB migration ==")
-    replaced: list[str] = []
-    for legacy_name, canonical_name in PRIMARY_DB_PAIRS:
-        _migrate_db_pair(legacy_name, canonical_name, replaced)
-
-    print("\n== step 2: merge non-DB files (non-destructive) ==")
-    files_copied, dirs_copied = _merge_nonconflicting(LEGACY, CANONICAL)
-    print(f"  merged {files_copied} files, {dirs_copied} new directories")
-
-    print("\n== post-migration ==")
-    for _, canonical_name in PRIMARY_DB_PAIRS:
-        dst = CANONICAL / canonical_name
-        print(f"  {dst}: strategies={_strategy_count(dst)}")
-
-    if args.cleanup:
-        if not replaced:
-            print("\n--cleanup requested but no DB was replaced; refusing to delete ~/.juddex.")
-            print("  (Run without --cleanup first, or delete manually if you've verified the state.)")
-            return 0
-        print("\n== step 3: removing legacy home ==")
-        try:
-            shutil.rmtree(LEGACY)
-            print(f"  removed {LEGACY}")
-        except Exception as exc:
-            print(f"  FAILED to remove {LEGACY}: {exc}")
-            return 2
-    else:
-        print(f"\n{LEGACY} left in place. Re-run with --cleanup to remove it after verification.")
-
-    print("\nDone. Restart the Forven backend, then reload The Forge.")
-    return 0
+    try:
+        return _cutover(args.cleanup)
+    except (OSError, RuntimeError, sqlite3.Error) as exc:
+        print(f"Cutover failed. Check both profiles before restarting. {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

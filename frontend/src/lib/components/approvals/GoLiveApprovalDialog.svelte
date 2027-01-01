@@ -7,6 +7,7 @@
 	 * about to trade real money (strategy, network, mainnet arming) first.
 	 */
 	import { createEventDispatcher, onMount, tick } from 'svelte';
+	import { effectiveMainnet } from '$lib/settings/effective';
 	import { getApprovalContext, getSettings, type ApprovalRecord, type ApprovalStrategyContext } from '$lib/api/forven';
 
 	export let approval: ApprovalRecord;
@@ -22,30 +23,67 @@
 	let strategyContext: ApprovalStrategyContext | null = null;
 	let testnet: boolean | null = null;
 	let mainnetArmed: boolean | null = null;
+	let settingsError = '';
+	let settingsRead = 0;
+	let mounted = false;
 	let ceilingInput: HTMLInputElement;
 
 	$: strategy = (strategyContext?.strategy ?? null) as Record<string, unknown> | null;
 	$: strategyLabel = String(strategy?.display_name || strategy?.name || approval.target_id || 'this strategy');
 	$: ceilingOk = ceilingUsd !== null && Number.isFinite(ceilingUsd) && ceilingUsd > 0;
 	$: phraseOk = typed.trim().toUpperCase() === GO_LIVE_PHRASE;
-	$: networkLabel = testnet === null ? 'Checking…' : testnet ? 'Testnet (no real money)' : 'Mainnet (real money)';
-	$: armedLabel = mainnetArmed === null ? 'Checking…' : mainnetArmed ? 'Armed: orders will be placed' : 'Not armed: mainnet orders are refused';
+	$: networkLabel = testnet === null ? (settingsError ? 'Unavailable' : 'Checking…') : testnet ? 'Testnet (no real money)' : 'Mainnet (real money)';
+	$: armedLabel = mainnetArmed ? 'Armed: orders will be placed' : 'Not armed: mainnet orders are refused';
 
-	onMount(async () => {
-		await tick();
-		ceilingInput?.focus();
-		const [contextResult, settingsResult] = await Promise.allSettled([
-			getApprovalContext(approval.id),
-			getSettings(),
-		]);
-		if (contextResult.status === 'fulfilled') strategyContext = contextResult.value.strategy_context ?? null;
-		if (settingsResult.status === 'fulfilled') {
-			const settings = settingsResult.value as unknown as Record<string, unknown>;
-			// Prefer the network orders actually resolve to; fall back to the toggle.
-			const report = settings.risk_effective as { on_mainnet?: boolean } | undefined;
-			testnet = typeof report?.on_mainnet === 'boolean' ? !report.on_mainnet : Boolean(settings.hyperliquid_testnet);
-			mainnetArmed = Boolean(settings.mainnet_armed);
+	function clearSettings(): void {
+		settingsRead++;
+		testnet = null;
+		mainnetArmed = null;
+		strategyContext = null;
+		typed = '';
+	}
+
+	function disconnected(): void {
+		clearSettings();
+		settingsError = 'Forven disconnected. Verify the exchange settings before confirming.';
+	}
+
+	async function readSettings(): Promise<void> {
+		clearSettings();
+		const request = settingsRead;
+		settingsError = '';
+		void getApprovalContext(approval.id).then((context) => {
+			if (mounted && request === settingsRead && !settingsError) strategyContext = context.strategy_context ?? null;
+		}).catch(() => {});
+		try {
+			const settings = await getSettings();
+			if (!mounted || request !== settingsRead) return;
+			const mainnet = effectiveMainnet(settings);
+			if (typeof mainnet !== 'boolean' || (mainnet && typeof settings.mainnet_armed !== 'boolean')) {
+				throw new Error('Exchange settings are incomplete.');
+			}
+			testnet = !mainnet;
+			mainnetArmed = settings.mainnet_armed === true;
+		} catch (error) {
+			if (!mounted || request !== settingsRead) return;
+			strategyContext = null;
+			typed = '';
+			settingsError = error instanceof Error ? error.message : 'Exchange settings could not be read.';
 		}
+	}
+
+	onMount(() => {
+		mounted = true;
+		void tick().then(() => { if (mounted) ceilingInput?.focus(); });
+		void readSettings();
+		window.addEventListener('forven:disconnected', disconnected);
+		window.addEventListener('forven:reconnected', readSettings);
+		return () => {
+			mounted = false;
+			settingsRead++;
+			window.removeEventListener('forven:disconnected', disconnected);
+			window.removeEventListener('forven:reconnected', readSettings);
+		};
 	});
 
 	function fmt(value: unknown, digits = 2): string {
@@ -58,7 +96,7 @@
 	}
 
 	function confirm() {
-		if (busy || !ceilingOk || !phraseOk) return;
+		if (busy || testnet === null || !ceilingOk || !phraseOk) return;
 		dispatch('confirm', { ceilingUsd: Number(ceilingUsd) });
 	}
 </script>
@@ -87,6 +125,12 @@
 				<div class="grid grid-cols-[minmax(0,1fr)_auto] gap-3"><span class="text-sc-ink3">Mainnet switch</span><span class="text-right font-plex-mono text-sc-ink">{armedLabel}</span></div>
 			{/if}
 		</div>
+		{#if settingsError}
+			<div class="text-[12px] text-red-300" role="alert">
+				Could not verify the exchange settings. {settingsError}
+				<button type="button" class="underline" disabled={busy} on:click={readSettings}>Retry exchange settings</button>
+			</div>
+		{/if}
 		{#if approval.target_id}
 			<a class="text-[12px] text-sc-ink2 underline hover:text-sc-ink" href={`/lab/strategy/${encodeURIComponent(approval.target_id)}`} target="_blank" rel="noopener">Open the strategy's full results in a new tab</a>
 		{/if}
@@ -122,7 +166,7 @@
 			<button
 				type="button"
 				class="rounded-md border border-[#e5574f]/60 bg-[#e5574f]/15 px-3 py-1.5 text-[12.5px] font-medium text-[#f6b4ae] hover:bg-[#e5574f]/25 disabled:opacity-50"
-				disabled={busy || !ceilingOk || !phraseOk}
+				disabled={busy || testnet === null || !ceilingOk || !phraseOk}
 				on:click={confirm}
 				data-testid="go-live-confirm"
 			>{busy ? 'Working…' : 'Approve and go live'}</button>

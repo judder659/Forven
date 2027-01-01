@@ -4,6 +4,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 
+from forven.evidence_quality import PAPER_EXIT_OK_SQL
 from forven.db import get_db, init_runtime_db
 from forven.agent_billing import BillingHold, agent_text
 from forven.workspace import append_workspace
@@ -19,7 +20,8 @@ def _build_prompt(now: datetime) -> str | None:
     lookback_start = (now - timedelta(days=1)).isoformat()
     with get_db() as conn:
         closed_trades = conn.execute(
-            "SELECT strategy_id, asset, pnl_pct FROM trades WHERE status = 'CLOSED' AND closed_at >= ?",
+            "SELECT strategy_id, asset, pnl_pct FROM trades WHERE status = 'CLOSED' AND closed_at >= ? "
+            f"AND ({PAPER_EXIT_OK_SQL})",
             (lookback_start,)
         ).fetchall()
 

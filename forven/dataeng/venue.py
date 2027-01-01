@@ -233,7 +233,7 @@ def collect_hl_funding_snapshot() -> dict:
     """
     import pandas as pd
 
-    from forven.data import _write_lake_parquet
+    from forven.data import _write_lake_parquet, data_root
     from forven.market_data import post_hyperliquid_info
 
     raw = post_hyperliquid_info({"type": "metaAndAssetCtxs"})
@@ -244,7 +244,19 @@ def collect_hl_funding_snapshot() -> dict:
     if not isinstance(universe, list) or not isinstance(ctxs, list):
         raise RuntimeError("metaAndAssetCtxs missing universe/ctxs")
 
-    stamp = pd.Timestamp.now(tz="UTC").floor("h")
+    received = pd.Timestamp.now(tz="UTC")
+    try:
+        from forven.venue_observations import capture
+        received_ms = received.value // 1_000_000
+        rows = capture(universe, ctxs, received_ms)
+        if rows:
+            observed = pd.Timestamp(received_ms, unit="ms", tz="UTC")
+            path = data_root() / "venue_context" / "hyperliquid" / observed.strftime("%Y-%m-%d") / f"{received_ms}.parquet"
+            _write_lake_parquet(pd.DataFrame(rows).assign(timestamp=observed), path, symbol="ALL", timeframe="1h",
+                                source="hyperliquid", market="perp")
+    except Exception:
+        log.warning("Venue context recording unavailable", exc_info=True)
+    stamp = received.floor("h")
     summary = {"assets": 0, "rows_added": 0, "failed": 0}
     for asset_meta, ctx in zip(universe, ctxs):
         try:

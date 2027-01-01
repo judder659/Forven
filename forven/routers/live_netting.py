@@ -117,9 +117,8 @@ def retire_offsetting_live_legs(body: LiveNettingRetireBody) -> dict:
 def update_shared_pool_settings(body: SharedPoolSettingsBody) -> dict:
     """Tune shared-capital pool sizing basis and risk caps safely within bounds."""
     from forven import shared_pool
-    from forven.db import kv_get, kv_set
+    from forven.db import kv_get, kv_set, kv_write_scope
 
-    cfg = dict(kv_get("forven:settings", {}) or {})
     bounds = {
         "sizing_share_pct": ("live_pool_sizing_share_pct", 1.0, 50.0),
         "sizing_anchor_usd": ("live_pool_sizing_anchor_usd", 0.0, 250.0),
@@ -135,12 +134,15 @@ def update_shared_pool_settings(body: SharedPoolSettingsBody) -> dict:
         if val is not None:
             if val < lo or val > hi:
                 raise HTTPException(status_code=400, detail=f"{field} must be between {lo:g} and {hi:g}")
-            cfg[kv_key] = round(float(val), 4)
-            updates[kv_key] = cfg[kv_key]
-    if "live_pool_max_total_risk_pct" in updates:
-        cfg["live_max_total_open_risk_pct"] = updates["live_pool_max_total_risk_pct"]
+            updates[kv_key] = round(float(val), 4)
     if updates:
-        kv_set("forven:settings", cfg)
+        # Wallet routing and pool limits share one settings record.
+        with kv_write_scope():
+            cfg = dict(kv_get("forven:settings", {}) or {})
+            cfg.update(updates)
+            if "live_pool_max_total_risk_pct" in updates:
+                cfg["live_max_total_open_risk_pct"] = updates["live_pool_max_total_risk_pct"]
+            kv_set("forven:settings", cfg)
     return {"updated": updates, **live_netting.status()}
 
 

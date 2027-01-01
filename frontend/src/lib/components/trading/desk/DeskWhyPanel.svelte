@@ -7,7 +7,7 @@
 	import { describeRefusal, humanRegime } from '$lib/utils/tradingDesk/describe';
 	import { ago, cap1, fmtDateTime, fmtDay, fmtNum, fmtPct, fmtTime, fmtUsd, lastBarClose, num, parseTs } from '$lib/utils/tradingDesk/format';
 	import { accountPolicy, blockingGates } from '$lib/utils/tradingDesk/gates';
-	import type { DeskRow } from '$lib/utils/tradingDesk/rows';
+	import { paperSameBarWaitAt, type DeskRow } from '$lib/utils/tradingDesk/rows';
 	import StrategyAllocation from '$lib/components/portfolio/StrategyAllocation.svelte';
 	import ExecutionCheckPanel from '$lib/components/strategy/ExecutionCheckPanel.svelte';
 	import type { ExecutionCheck } from '$lib/api/executionCheck';
@@ -34,7 +34,7 @@
 	$: sessionBlocked = row.session.status === 'blocked' && Boolean(row.session.blocked_reason);
 	// A fix clears the check at once; the session's own flag waits for the scanner's next pass.
 	let fixedFor: string | null = null;
-	$: checkKey = JSON.stringify([row.sid, row.session.status, row.session.blocked_reason, row.session.paper_revalidation?.updated_at]);
+	$: checkKey = JSON.stringify([row.sid, row.session.status, row.session.blocked_reason, row.session.paper_revalidation?.updated_at, row.session.paper_revalidation?.action]);
 	$: if (fixedFor && fixedFor !== checkKey) fixedFor = null;
 	function onChecked(event: CustomEvent<ExecutionCheck>): void {
 		if (event.detail.strategy_id === row.sid && event.detail.executable) fixedFor = checkKey;
@@ -78,7 +78,12 @@
 		const threshold = num(fleet?.stale_after_seconds);
 		const verified = scanAt !== null && scanAt <= now && threshold !== null && threshold > 0;
 		const overdue = row.state === 'stale' || (verified && now - scanAt > threshold * 1000);
-		list.push({
+		const waitCheckedAt = paperSameBarWaitAt(mode, row, fleet, now);
+		list.push(waitCheckedAt !== null ? {
+			tone: row.state === 'blocked' ? 'info' : 'ok',
+			title: 'Waiting for the next candle at last check',
+			body: `Last evaluated ${fmtDateTime(scanAt)}. Scanner confirmed the wait ${fmtDateTime(waitCheckedAt)}.${row.state === 'blocked' ? ' The entry hold still applies.' : ''}`,
+		} : {
 			tone: !verified ? 'caution' : overdue ? 'fail' : 'ok',
 			title: !verified ? 'Scanner schedule unverified' : overdue ? 'Scanner check overdue' : 'Evaluated on schedule',
 			body: scanAt === null ? 'No scanner check recorded yet.' : `Last scanner check ${ago(scanAt, now)}.${verified ? ` Marked stale after ${Math.round(threshold / 60)} minutes without a check.` : ''}`,

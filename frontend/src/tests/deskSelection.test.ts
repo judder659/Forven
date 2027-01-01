@@ -1,9 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { get, type Writable } from 'svelte/store';
+import { tick } from 'svelte';
 import { page } from '$app/stores';
+import { forvenDashboard } from '$lib/stores/forven';
+import { forvenLivePrices, forvenWsConnected } from '$lib/stores/forvenWebSocket';
 import { getFleet, getJournal, type Journal } from '$lib/api/desk';
-import { adjustPaperStopLoss, closePaperPosition, getForvenDashboard, getForvenRisk, getPaperSessions, type PaperTradingSession, type ForvenDashboardResponse } from '$lib/api';
+import type { LiveFleet, LiveFleetStrategy } from '$lib/api/dashboard';
+import { adjustPaperStopLoss, closePaperPosition, getForvenDashboard, getForvenRisk, getPaperSessions, openManualPaperPosition, type PaperTradingSession, type ForvenDashboardResponse } from '$lib/api';
+import { fmtDateTime } from '$lib/utils/tradingDesk/format';
+import { buildRows, paperSameBarWaitAt } from '$lib/utils/tradingDesk/rows';
 import { load as legacyDesk } from '../routes/trading/+page';
 import TradingDesk from '$lib/components/trading/desk/TradingDesk.svelte';
 
@@ -24,7 +30,11 @@ vi.mock('$lib/api', () => ({
 	getPaperSessions: vi.fn(),
 	adjustPaperStopLoss: vi.fn(),
 	closePaperPosition: vi.fn(),
-	getForvenDashboard: vi.fn(async () => ({ account: { network: 'testnet', account_scope: 'a'.repeat(64) } })),
+	openManualPaperPosition: vi.fn(),
+	getForvenDashboard: vi.fn(async () => ({
+		account: { network: 'testnet', account_scope: 'a'.repeat(64) },
+		prices: { BTC: 100 }, prices_as_of: Date.now() / 1000,
+	})),
 	getForvenRisk: vi.fn(async () => ({})),
 	getPaperSessionChart: async () => ({ bars: [], markers: [] })
 }));
@@ -50,6 +60,85 @@ const a = { id: 'session-a', account_scope: 'a'.repeat(64), strategy_id: 'S00001
 const b = { ...a, id: 'session-b', strategy_id: 'S00002', strategy_name: 'Beta' };
 const selected = () => screen.queryAllByTestId('desk-rail-item').filter(el => el.getAttribute('aria-pressed') === 'true');
 
+describe('verified paper scanner wait', () => {
+	const now = Date.parse('2026-12-01T19:50:00Z');
+	const evaluation = '2026-12-01T16:01:00Z';
+	const checked = '2026-12-01T19:48:00Z';
+	const session: PaperTradingSession = { ...a, timeframe: '4h', position: null };
+	const strategy: LiveFleetStrategy = {
+		strategy_id: session.strategy_id!, name: 'Alpha', display_name: null, symbol: 'BTC/USDT',
+		timeframe: '4h', live_since: null, state: 'watching', open_trade_ids: [],
+		trades: { closed: 0, wins: 0, losses: 0, failed: 0, win_rate: null, net_pnl_usd: 0, last_trade_at: null },
+		blocked_entries: { window_days: 30, count: 0, last_at: null, last_reason: null, top_reason: null, top_count: 0 },
+		last_scan: { at: evaluation, same_bar_wait_checked_at: checked, signal_type: 'evaluate', matched: false, executed: false, reason: 'no_signal' },
+	};
+	const fleet: LiveFleet = {
+		mode: 'paper', generated_at: new Date(now).toISOString(), stale_after_seconds: 1800, strategies: [strategy],
+		live_bots_armed: 0, capacity: null, realized: {} as LiveFleet['realized'], recent_fills: [],
+	};
+
+	afterEach(() => {
+		cleanup();
+		vi.useRealTimers();
+	});
+
+	it('shows the wait in the paper rail and preserves the older actual evaluation in Why', async () => {
+		vi.useFakeTimers({ toFake: ['Date'] });
+		vi.setSystemTime(now);
+		route.set({ url: new URL('http://localhost/paper-trades?select=S00001'), state: {} });
+		sessions.mockResolvedValue([session]);
+		vi.mocked(getFleet).mockResolvedValueOnce(fleet);
+		render(TradingDesk, { props: { mode: 'paper' } });
+		const row = await screen.findByTestId('desk-rail-item');
+		await waitFor(() => expect(row).toHaveTextContent('Awaiting candle at last check'));
+		await fireEvent.click(within(screen.getByRole('tablist', { name: 'Strategy panel' })).getByRole('tab', { name: 'Strategy' }));
+		const why = await screen.findByTestId('desk-why');
+		expect(why).toHaveTextContent('Waiting for the next candle at last check');
+		expect(why).toHaveTextContent(`Last evaluated ${fmtDateTime(evaluation)}`);
+		expect(why).toHaveTextContent(`Scanner confirmed the wait ${fmtDateTime(checked)}`);
+		expect(why).not.toHaveTextContent('Scanner check overdue');
+	});
+
+	it('ignores out-of-scope, obsolete, and invalid wait evidence', () => {
+		const [row] = buildRows({ mode: 'paper', fleet, sessions: [session], stats: new Map(), prices: {}, now });
+		expect(paperSameBarWaitAt('paper', row, fleet, now)).toBe(Date.parse(checked));
+		expect(paperSameBarWaitAt('live', row, fleet, now)).toBeNull();
+		expect(paperSameBarWaitAt('paper', row, { ...fleet, mode: 'live' }, now)).toBeNull();
+		expect(paperSameBarWaitAt('paper', row, null, now)).toBeNull();
+		expect(paperSameBarWaitAt('paper', row, fleet, now + 1800_000)).toBeNull();
+		expect(paperSameBarWaitAt('paper', row, fleet, now - 180_000)).toBeNull();
+		for (const state of ['blocked', 'stale', 'exit_blocked'] as const) {
+			expect(paperSameBarWaitAt('paper', { ...row, state }, fleet, now)).toBeNull();
+		}
+		const priorHold = { ...row, fleet: { ...strategy, state: 'blocked' as const }, state: 'blocked' as const };
+		expect(paperSameBarWaitAt('paper', priorHold, fleet, now)).toBe(Date.parse(checked));
+		expect(paperSameBarWaitAt('paper', { ...row, session: { ...session, status: 'blocked' } }, fleet, now)).toBeNull();
+		const withPosition = { ...row, fleet: { ...strategy, open_trade_ids: ['trade-1'] } };
+		expect(paperSameBarWaitAt('paper', withPosition, fleet, now)).toBeNull();
+		for (const timestamp of [undefined, 'invalid', evaluation]) {
+			const last_scan = { ...strategy.last_scan!, same_bar_wait_checked_at: timestamp };
+			expect(paperSameBarWaitAt('paper', { ...row, fleet: { ...strategy, last_scan } }, fleet, now)).toBeNull();
+		}
+	});
+});
+
+it('keeps a newer shared dashboard heartbeat when an earlier desk read settles', async () => {
+	route.set({ url: new URL('http://localhost/live-trades'), state: {} });
+	sessions.mockResolvedValue([b]);
+	const dashboard = vi.mocked(getForvenDashboard);
+	let finish!: (response: ForvenDashboardResponse) => void;
+	dashboard.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+	render(TradingDesk, { props: { mode: 'live' } });
+	await waitFor(() => expect(finish).toBeTypeOf('function'));
+	const heartbeat = { account: { network: 'testnet', accountValue: 200 } };
+	forvenDashboard.set(heartbeat);
+	finish({ account: { network: 'testnet', accountValue: 100 } });
+	await tick();
+	expect(await screen.findByText('Testnet · simulated orders')).toBeVisible();
+	expect(get(forvenDashboard)).toBe(heartbeat);
+	cleanup();
+});
+
 describe.each(['paper', 'live'] as const)('%s desk selection', mode => {
 	const key = 'forven.' + mode + '.selectedSessionId';
 	function navigate(query: string) {
@@ -64,6 +153,84 @@ describe.each(['paper', 'live'] as const)('%s desk selection', mode => {
 	});
 	afterEach(cleanup);
 
+	it('does not show an order ticket for a session from the other desk', async () => {
+		sessions.mockResolvedValue([{ ...a, compat_kind: mode === 'live' ? 'paper' : 'deployed' }]);
+		render(TradingDesk, { props: { mode } });
+		await screen.findByText(/wrong trading desk/i);
+		expect(screen.queryByTestId('desk-ticket-review')).toBeNull();
+	});
+
+	it('does not announce a confirmed stop when a successful response still has the old stop', async () => {
+		const position = { position_review: 'c'.repeat(64), id: 'one', symbol: a.symbol, side: 'long' as const,
+			entry_time: '2026-01-01T00:00:00Z', size: 2, entry_price: 95, current_price: 100,
+			stop_loss_price: 97, unrealized_pnl: 10, unrealized_pnl_pct: 1 };
+		const initial = { ...a, current_price: 100, position };
+		sessions.mockResolvedValue([initial]);
+		vi.mocked(adjustPaperStopLoss).mockResolvedValueOnce(initial);
+		render(TradingDesk, { props: { mode } });
+		const card = within(await screen.findByTestId('desk-position-card'));
+		await fireEvent.click(card.getByText('Edit exits'));
+		await fireEvent.input(card.getByLabelText('Stop'), { target: { value: '98' } });
+		await fireEvent.click(card.getByText('Move'));
+		await fireEvent.click(screen.getByTestId('desk-confirm-go'));
+		await waitFor(() => expect(sessions).toHaveBeenCalledTimes(2));
+		expect(screen.queryByText(/Stop set to/)).toBeNull();
+		expect(screen.getByRole('alert')).toHaveTextContent(/not be confirmed/);
+		vi.mocked(adjustPaperStopLoss).mockClear();
+	});
+
+	it('keeps the last position read-only until a fresh read resolves an incomplete close receipt', async () => {
+		const position = { id: 'one', position_review: 'b'.repeat(64), symbol: a.symbol, side: 'long' as const,
+			entry_time: '2026-01-01T00:00:00Z', size: 2, entry_price: 95, current_price: 100,
+			unrealized_pnl: 10, unrealized_pnl_pct: 1 };
+		const initial = { ...a, position };
+		let finish!: (rows: PaperTradingSession[]) => void;
+		sessions.mockResolvedValueOnce([initial]).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+		vi.mocked(closePaperPosition).mockResolvedValueOnce(a);
+		render(TradingDesk, { props: { mode } });
+		const card = within(await screen.findByTestId('desk-position-card'));
+		await fireEvent.click(card.getByRole('button', { name: 'Close' }));
+		await fireEvent.click(screen.getByTestId('desk-confirm-go'));
+		await waitFor(() => expect(sessions).toHaveBeenCalledTimes(2));
+		expect(screen.getByRole('alert')).toHaveTextContent(/not be confirmed/);
+		expect(screen.queryByText('No open position')).toBeNull();
+		expect(card.getByRole('button', { name: 'Close' })).toBeDisabled();
+		finish([initial]);
+		await waitFor(() => expect(card.getByRole('button', { name: 'Close' })).toBeEnabled());
+	});
+
+	it('lets slow session reads finish during worker events and refreshes risk on halt events', async () => {
+		vi.useFakeTimers();
+		try {
+			const status = vi.mocked(getForvenDashboard);
+			status.mockClear();
+			let finish!: (rows: PaperTradingSession[]) => void;
+			sessions.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+			render(TradingDesk, { props: { mode } });
+			await vi.advanceTimersByTimeAsync(0);
+			for (const detail of [{ type: 'event', event: 'task_status_changed' }, { type: 'task_completed' }]) {
+				window.dispatchEvent(new CustomEvent('forven:event', { detail }));
+				await vi.advanceTimersByTimeAsync(1_000);
+			}
+			finish([a]);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(sessions).toHaveBeenCalledOnce();
+			expect(selected()[0]).toHaveTextContent(a.strategy_id!);
+			window.dispatchEvent(new CustomEvent('forven:event', { detail: { type: 'kill_switch_activated' } }));
+			window.dispatchEvent(new CustomEvent('forven:event', { detail: { type: 'risk_alert' } }));
+			await vi.advanceTimersByTimeAsync(1_000);
+			expect(status).toHaveBeenCalledTimes(2);
+			expect(sessions).toHaveBeenCalledTimes(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	async function showStrategies() {
+		const blotter = within(await screen.findByTestId('desk-blotter'));
+		await fireEvent.click(blotter.getByRole('tab', { name: /^Strategies/ }));
+	}
+
 	it('keeps the chart in a loading state when sessions arrive before strategy scores', async () => {
 		navigate('');
 		let finish!: () => void;
@@ -73,6 +240,7 @@ describe.each(['paper', 'live'] as const)('%s desk selection', mode => {
 			throw new Error('Scores unavailable');
 		});
 		render(TradingDesk, { props: { mode } });
+		await showStrategies();
 		await screen.findByTestId('desk-rail-item');
 		expect(screen.getByText('Loading strategy scores…')).toBeVisible();
 		expect(screen.queryByText(/No deployed strategies|No paper strategies yet/)).toBeNull();
@@ -99,6 +267,7 @@ describe.each(['paper', 'live'] as const)('%s desk selection', mode => {
 		navigate('?keep=1#chart');
 		sessions.mockResolvedValue([a, b]);
 		const first = render(TradingDesk, { props: { mode } });
+		await showStrategies();
 		await waitFor(() => expect(selected()[0]).toHaveTextContent(b.strategy_id!));
 		const choose = (id: string) => fireEvent.click(screen.getAllByTestId('desk-rail-item')
 			.find(row => row.textContent?.includes(id))!);
@@ -420,15 +589,36 @@ describe.each(['paper', 'live'] as const)('%s desk selection', mode => {
 		navigate('');
 		sessions.mockResolvedValue([a]);
 		render(TradingDesk, { props: { mode } });
+		await showStrategies();
 		await waitFor(() => expect(selected()[0]).toHaveTextContent(a.strategy_id!));
 	});
 
-	it('retains ordinary entry with a saved session', async () => {
+	it('opens on Positions and keeps the saved session selected under Strategies', async () => {
 		navigate('');
 		sessions.mockResolvedValue([a, b]);
 		render(TradingDesk, { props: { mode } });
+		await screen.findByTestId('desk-chart');
+		const blotter = within(screen.getByTestId('desk-blotter'));
+		expect(blotter.getByRole('tab', { selected: true })).toHaveAccessibleName(/^Positions/);
+		await showStrategies();
 		await waitFor(() => expect(selected()[0]).toHaveTextContent(b.strategy_id!));
 	});
+});
+
+it('keeps a demoted live position visible outside the simulated position controls', async () => {
+	route.set({ url: new URL('http://localhost/paper-trades?select=S00001'), state: {} });
+	const position = { position_review: 'c'.repeat(64), id: 'live-1', symbol: a.symbol, side: 'long' as const,
+		execution_type: 'live', entry_time: '2026-01-01T00:00:00Z', size: 2, entry_price: 95, current_price: 100,
+		stop_loss_price: 97, unrealized_pnl: 10, unrealized_pnl_pct: 1 };
+	sessions.mockReset().mockResolvedValue([{ ...a, compat_kind: 'paper', position, positions: [position] }]);
+	const view = render(TradingDesk, { props: { mode: 'paper' } });
+	const warning = await screen.findByTestId('live-remainder');
+	expect(warning).toHaveTextContent(/live position/i);
+	expect(warning).toHaveTextContent(/S00001.*BTC/);
+	expect(within(warning).getByRole('link')).toHaveAttribute('href', '/all-trades');
+	expect(screen.queryByTestId('desk-position-card')).toBeNull();
+	expect(screen.queryByTestId('desk-ticket-review')).toBeNull();
+	view.unmount();
 });
 
 it.each([
@@ -529,4 +719,109 @@ describe('exchange status refresh', () => {
 		expect(screen.getByTestId('desk-status')).toHaveTextContent('network unknown');
 		expect(screen.getByTestId('desk-ticket-review')).toBeDisabled();
 	});
+});
+
+it.each(['live', 'paper'] as const)('does not restore an expired session mark after reloading the %s desk', async mode => {
+	const connected = forvenWsConnected as Writable<boolean>;
+	route.set({ url: new URL('http://localhost/' + mode + '-trades?select=S00001'), state: {} });
+	sessions.mockResolvedValue([{ ...a, current_price: 101 }]);
+	vi.mocked(getForvenDashboard).mockResolvedValueOnce({
+		prices: { BTC: 101 }, prices_as_of: (Date.now() - 180_000) / 1000,
+	});
+	connected.set(true);
+	try {
+		const view = render(TradingDesk, { props: { mode } });
+		const quote = await view.findByTestId('desk-price');
+		expect(quote).toHaveTextContent('—');
+		expect(view.getByTestId('desk-ticket-review')).toBeDisabled();
+		forvenLivePrices.set({ BTC: 105 });
+		await tick();
+		expect(quote).toHaveTextContent('$105.00');
+		forvenLivePrices.set({});
+		await tick();
+		expect(quote).toHaveTextContent('—');
+	} finally {
+		cleanup();
+		forvenLivePrices.set({});
+		connected.set(false);
+	}
+});
+
+it('retains the recorded leg warning as socket marks arrive and expire', async () => {
+	const connected = forvenWsConnected as Writable<boolean>;
+	route.set({ url: new URL('http://localhost/live-trades?select=S00001'), state: {} });
+	sessions.mockResolvedValue([{ ...a, current_price: 101, position: {
+		id: 'recorded', symbol: a.symbol, side: 'long', size: 1, entry_price: 100, current_price: 101,
+		entry_time: '2026-01-01T00:00:00Z', unrealized_pnl: 1, unrealized_pnl_pct: 1,
+	} }]);
+	let finish!: (response: ForvenDashboardResponse) => void;
+	vi.mocked(getForvenDashboard).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+	connected.set(true);
+	try {
+		const view = render(TradingDesk, { props: { mode: 'live', observerNetwork: 'mainnet' } });
+		const card = await view.findByTestId('desk-position-card');
+		expect(card).toHaveTextContent('Recorded leg only');
+		expect(card).toHaveTextContent('Mark unavailable');
+		expect(card).not.toHaveTextContent('+$1.00');
+		expect(within(card).queryByRole('button')).toBeNull();
+
+		forvenLivePrices.set({ BTC: 105 });
+		await tick();
+		expect(card).toHaveTextContent('+$5.00');
+		expect(card).toHaveTextContent('Recorded leg only');
+
+		forvenLivePrices.set({});
+		finish({
+			account: { network: 'mainnet', source: 'exchange' },
+			prices: { BTC: 106 }, prices_as_of: Date.now() / 1000,
+		});
+		await view.findByTestId('desk-account');
+		expect(card).toHaveTextContent('Recorded leg only');
+		expect(card).toHaveTextContent('Open P&L unavailable');
+		expect(card).not.toHaveTextContent('+$6.00');
+		expect(within(card).queryByRole('button')).toBeNull();
+	} finally {
+		cleanup();
+		forvenLivePrices.set({});
+		connected.set(false);
+	}
+});
+
+it('uses the verified HTTP mark during a socket outage without substituting the session snapshot', async () => {
+	route.set({ url: new URL('http://localhost/paper-trades?select=S00001'), state: {} });
+	sessions.mockResolvedValue([{ ...a, current_price: 101 }]);
+	vi.mocked(getForvenDashboard).mockResolvedValueOnce({
+		prices: { BTC: 106 }, prices_as_of: Date.now() / 1000,
+	});
+	try {
+		const view = render(TradingDesk, { props: { mode: 'paper' } });
+		const quote = await view.findByTestId('desk-price');
+		await waitFor(() => expect(quote).toHaveTextContent('$106.00'));
+	} finally {
+		cleanup();
+	}
+});
+
+it('invalidates a manual entry review when the quote disappears', async () => {
+	const connected = forvenWsConnected as Writable<boolean>;
+	route.set({ url: new URL('http://localhost/paper-trades?select=S00001'), state: {} });
+	sessions.mockResolvedValue([a]);
+	connected.set(true);
+	forvenLivePrices.set({ BTC: 105 });
+	try {
+		const view = render(TradingDesk, { props: { mode: 'paper' } });
+		const preview = await view.findByTestId('desk-ticket-review');
+		expect(preview).toBeEnabled();
+		await fireEvent.click(preview);
+		expect(view.getByTestId('desk-confirm')).toBeInTheDocument();
+		forvenLivePrices.set({});
+		await tick();
+		expect(view.queryByTestId('desk-confirm')).toBeNull();
+		expect(preview).toBeDisabled();
+		expect(openManualPaperPosition).not.toHaveBeenCalled();
+	} finally {
+		cleanup();
+		forvenLivePrices.set({});
+		connected.set(false);
+	}
 });

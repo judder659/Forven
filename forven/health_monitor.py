@@ -19,6 +19,7 @@ from typing import Any, cast
 
 from forven import health_alerts
 from forven.async_utils import spawn
+from forven.scheduler_status import scheduler_status_failed
 from forven.system_mode_policy import autonomous_runtime_allowed
 
 log = logging.getLogger("forven.health_monitor")
@@ -546,8 +547,8 @@ def check_scanner_execution() -> ComponentStatus:
             if cadences:
                 expected = min(cadences)
             for job in execution_jobs:
-                if str(job.get("last_status") or "").strip().lower() == "error":
-                    failed_run = str(job.get("last_error") or "failed").strip()[:160]
+                if scheduler_status_failed(job.get("last_status")):
+                    failed_run = str(job.get("last_error") or "").strip()[:160] or "failed"
                     break
         except Exception:
             pass
@@ -1090,32 +1091,10 @@ def _dispatch_alerts(
 # ---------------------------------------------------------------------------
 
 def _kill_lab_worker_processes() -> int:
-    """Kill lab worker processes so the watchdog can restart them."""
-    killed = 0
-    try:
-        import psutil
-        for proc in psutil.process_iter(["pid", "cmdline"]):
-            try:
-                cmdline = proc.info.get("cmdline") or []
-                cmdline_str = " ".join(cmdline).lower()
-                if "lab" in cmdline_str and "worker" in cmdline_str and "python" in cmdline_str:
-                    log.warning("Health monitor killing lab worker PID %d", proc.pid)
-                    proc.kill()
-                    killed += 1
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
-    except Exception as exc:
-        log.warning("Failed to enumerate/kill lab worker processes: %s", exc)
+    """Leave unrelated processes and worker lock ownership intact."""
+    from forven.lab_dormancy import stop_profile_lab_workers
 
-    # Clear PID lock file
-    try:
-        from forven.config import FORVEN_HOME
-        pid_file = FORVEN_HOME / "lab" / "lab_worker.pid"
-        if pid_file.exists():
-            pid_file.unlink(missing_ok=True)
-    except Exception:
-        pass
-    return killed
+    return stop_profile_lab_workers()
 
 
 async def _attempt_recovery(state: HealthState, name: str, status: ComponentStatus) -> None:
@@ -1749,6 +1728,23 @@ class HealthMonitor:
                         self.state.record_alert(alert)
                 except Exception as exc:
                     log.warning("SQLite health check failed: %s", exc)
+
+                # The venue lookup has an hourly cache and never touches a signer.
+                try:
+                    from forven.wallet_expiry import check_wallet_expiry
+
+                    await asyncio.to_thread(check_wallet_expiry)
+                except Exception as exc:
+                    log.warning("API wallet expiry check failed (%s)", type(exc).__name__)
+
+                # Preserve hourly exchange evidence before older history is grouped.
+                # Independent of trading, reconciliation and paper scheduling.
+                try:
+                    from forven.receipt_sync import sync_due
+
+                    await asyncio.to_thread(sync_due)
+                except Exception as exc:
+                    log.warning("Exchange receipt collection failed (%s)", type(exc).__name__)
 
             except Exception as exc:
                 log.error("Data check loop error: %s", exc, exc_info=True)

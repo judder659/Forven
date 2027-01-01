@@ -36,6 +36,8 @@ export interface SettingsStudyCapability extends SettingsStudy {
 }
 
 export interface MissionCapability extends MissionScope {
+	coordination_shadow?: boolean;
+	coordination_policy?: boolean;
 	phase2_enabled?: boolean;
 	settings_study?: SettingsStudyCapability | null;
 	claim: string;
@@ -61,7 +63,7 @@ export type MissionDraft = DraftInput & (
 
 interface SavedScope {
 	schema_version?: number;
-	subject?: MissionSubject;
+	subject?: MissionSubject | 'portfolio';
 	study?: SettingsStudy | null;
 	market: string | null;
 	timeframe: string | null;
@@ -282,6 +284,9 @@ export interface MissionReservation {
 }
 
 export interface ResearchMission extends SavedScope {
+	initiator?: 'assisted' | 'autonomous';
+	proposal_id?: string;
+	proposal_version?: number;
 	id: string;
 	strategy_id: string | null;
 	strategy_missing_reason?: string | null;

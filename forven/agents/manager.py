@@ -9,7 +9,10 @@ from pathlib import Path
 
 from forven.config import LEGACY_WORKSPACE_DIR, WORKSPACE_DIR
 from forven.ai import normalize_provider_and_model
-from forven.db import agent_is_retired, ensure_db_initialized, get_agents, get_db, get_db_immediate, normalize_agent_visibility
+from forven.db import (
+    TASK_APPROVAL_MATCH_SQL, agent_is_retired, ensure_db_initialized, get_agents, get_db,
+    get_db_immediate, normalize_agent_visibility,
+)
 from forven.roster import (
     DEPRECATED_AGENT_IDS, LEGACY_AGENT_ALIASES, LIVE_AGENTS, RETIRED_OWNER_SUCCESSORS, SCOPED_AGENTS,
     is_experiment_review, retired_builtin_identity,
@@ -132,16 +135,12 @@ def _expire_task_approvals(
 ) -> int:
     """Close only undecided task requests while their original rows are still available."""
     return conn.execute(
-        """UPDATE approvals SET status='expired', error=?, decided_at=?, updated_at=?
+        f"""UPDATE approvals SET status='expired', error=?, decided_at=?, updated_at=?
            WHERE status IN ('pending','pending_approval','in_progress')
-             AND (target_type='task' OR approval_type='task_approval')
              AND EXISTS (
                SELECT 1 FROM agent_tasks t WHERE t.agent_id=?
                  AND (?=0 OR LOWER(TRIM(t.type))='execution')
-                 AND (approvals.target_id=t.id OR approvals.target_id=t.display_id
-                   OR CASE WHEN json_valid(approvals.payload) THEN
-                     json_extract(approvals.payload,'$.task_id')=t.id
-                     OR json_extract(approvals.payload,'$.task_display_id')=t.display_id END)
+                 AND {TASK_APPROVAL_MATCH_SQL}
              )""",
         ("The original task or owner was retired.", now, now, agent_id, int(execution_only)),
     ).rowcount

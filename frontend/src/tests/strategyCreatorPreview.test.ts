@@ -343,5 +343,5 @@ it('opens the precise saved result from Creator', async () => {
 	await fireEvent.click(button('Run Backtest')); await settle();
 	await fireEvent.click(button('Full report →')); await settle();
 	const strategy = api.submitBacktest.mock.calls[0][0].strategy_id;
-	expect(goto).toHaveBeenCalledWith(`/lab/strategy/${encodeURIComponent(strategy)}?resultId=result%20123&returnTo=/strategy-creator`);
+	expect(goto).toHaveBeenCalledWith(`/lab/strategy/${encodeURIComponent(strategy)}?returnTo=%2Fstrategy-creator&resultId=result%20123`);
 });

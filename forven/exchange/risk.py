@@ -271,9 +271,6 @@ def _apply_mainnet_setting_locks(settings: dict) -> dict:
     if not bool(locked.get("live_portfolio_budget_enabled", True)):
         log.warning("live_portfolio_budget_enabled=False ignored on mainnet")
     locked = mainnet_limits(settings, strict=False)
-    concurrent = _coerce_position_limit(locked.get("max_concurrent_positions"))
-    if concurrent is None or concurrent > MAINNET_MAX_CONCURRENT_POSITIONS:
-        locked["max_concurrent_positions"] = MAINNET_MAX_CONCURRENT_POSITIONS
     return locked
 
 
@@ -1467,8 +1464,7 @@ def _recheck_entry_once(
             if not client_id or bound.testnet:
                 raise ValueError("submission_identity_missing")
             if bound.pool_revision or "pool_open_corr_sizing" in sd:
-                from forven.portfolio.models import identity
-                from forven.shared_pool import reviewed_sizing
+                from forven.shared_pool import reviewed_sizing, sizing_plan_matches, structural_plan_revision
 
                 # The scanner checked the share at reservation and after leverage.
                 # Quote collection, queuing and an HTTP refusal can all outlive it.
@@ -1484,8 +1480,13 @@ def _recheck_entry_once(
                     routed_equity=plan.get("routed_equity_usd"), authorized_slice=plan["authorized_slice_usd"],
                     preflight=(bound.attempt, bound.terms), submitted_client=client_id if retry else None,
                 )
-                if (identity(current_plan) != bound.pool_revision
-                        or current_plan != {**plan, "generation": current_plan["generation"]}):
+                expected_plan = {**plan, "generation": current_plan["generation"]}
+                matches, changed = sizing_plan_matches(current_plan, expected_plan)
+                if structural_plan_revision(current_plan) != bound.pool_revision or not matches:
+                    log.warning(
+                        "[%s] Submission pool sizing drift rejected for %s: changed=%s",
+                        bound.strategy_id, bound.trade_id, changed or ["pool_revision"],
+                    )
                     raise ValueError("pool_sizing_changed")
                 if time.monotonic() >= bound.expires_at:
                     raise ValueError("decision_expired")

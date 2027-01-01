@@ -119,6 +119,33 @@ describe('SettingsNotifications section', () => {
 		expect(target.textContent).toContain('backend down');
 	});
 
+	it('keeps a saved switch when the initial preference read arrives late', async () => {
+		let finish!: () => void;
+		apiMocks.getNotificationPreferences.mockReturnValueOnce(new Promise(resolve => {
+			finish = () => resolve(defaultNotificationPrefs());
+		}));
+		render({ discord_bot_token_configured: true });
+		await flush();
+		const [paperPopup] = rowSwitches('paper_trade_closed');
+		paperPopup.click();
+		await flush();
+		expect(paperPopup.getAttribute('aria-checked')).toBe('true');
+		finish();
+		await flush();
+		expect(paperPopup.getAttribute('aria-checked')).toBe('true');
+	});
+
+	it('does not report a switch saved when the response omits the changed preference', async () => {
+		apiMocks.updateNotificationPreferences.mockResolvedValueOnce({});
+		render({ discord_bot_token_configured: true });
+		await flush();
+		const [livePopup] = rowSwitches('live_trade_opened');
+		livePopup.click();
+		await flush();
+		expect(livePopup.getAttribute('aria-checked')).toBe('true');
+		expect(target.textContent).toContain('did not confirm');
+	});
+
 	it('says when Discord is not connected', async () => {
 		render({ discord_bot_token_configured: false });
 		await flush();

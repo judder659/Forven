@@ -15,6 +15,7 @@ from filelock import FileLock
 
 from forven.config import FORVEN_DB, FORVEN_HOME
 from forven.db import _assert_db_access_allowed, backup_db
+from forven.storage_archive import MAX_UPGRADE_BACKUP_SECONDS as MAX_UPGRADE_BACKUP_SECONDS
 from forven.storage_archive.codec import ArchiveError as RemoteBackupError
 
 log = logging.getLogger("forven.backups")

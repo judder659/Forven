@@ -70,7 +70,7 @@ def test_nested_backtest_loads_only_the_same_verified_custom_module(
     assert registry.single_custom_source("candidate_type") is None
     sys.modules.pop("forven.strategies.custom.candidate_under_validation")
     priorities: list[str] = []
-    monkeypatch.setattr(backtest, "_lower_worker_priority", priorities.append)
+    monkeypatch.setattr("forven.cpu_priority.lower_process_priority", priorities.append)
     backtest._init_strategy_worker(source)
     cls = backtest._resolve_worker_strategy_class("candidate_type", "candidate_type")
     assert cls is not None and cls.__module__ == "forven.strategies.custom.candidate_under_validation"
@@ -87,7 +87,7 @@ def test_full_discovery_does_not_restrict_normal_workers(
     library("regular_candidate", "regular_type")
     library("another_candidate", "another_type")
     monkeypatch.setattr(registry, "_ensure_active_db_strategy_modules", lambda: None)
-    monkeypatch.setattr(backtest, "_lower_worker_priority", lambda _role: None)
+    monkeypatch.setattr("forven.cpu_priority.lower_process_priority", lambda _role: None)
     backtest._init_strategy_worker(None)
     registry.discover()
     registry.discover_for_single_module("regular_candidate")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -153,11 +154,20 @@ def load_data_engine_settings() -> DataEngineSettings:
     return DataEngineSettings(**merge_data_engine_settings_payload(payload.get("data_engine_settings")))
 
 
-def save_data_engine_settings(settings: DataEngineSettings | dict[str, Any]) -> DataEngineSettings:
+def save_data_engine_settings(
+    settings: DataEngineSettings | dict[str, Any] | Callable[[DataEngineSettings], None],
+) -> DataEngineSettings:
+    """Replace the engine settings or edit the current model in a short write transaction."""
     from forven import api_core
+    from forven.db import kv_write_scope
 
-    normalized = settings if isinstance(settings, DataEngineSettings) else DataEngineSettings(**settings)
-    payload = api_core._load_settings_payload()
-    payload["data_engine_settings"] = _model_to_dict(normalized)
-    api_core._save_settings_payload(payload)
+    with api_core._SETTINGS_MUTATION_LOCK, kv_write_scope():
+        payload = api_core._load_settings_payload()
+        if callable(settings):
+            normalized = DataEngineSettings(**payload["data_engine_settings"])
+            settings(normalized)
+        else:
+            normalized = settings if isinstance(settings, DataEngineSettings) else DataEngineSettings(**settings)
+        payload["data_engine_settings"] = _model_to_dict(normalized)
+        api_core._save_settings_payload(payload, preserve_network=True)
     return normalized

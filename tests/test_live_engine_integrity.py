@@ -249,6 +249,43 @@ def test_operator_controls_and_material_terms_at_api_confirmation(ready_book: st
         assert db.kv_get(access.APPROVALS) == before
 
 
+@pytest.mark.parametrize("hold", [
+    "missing_home_evidence", "unresolved_home_evidence", "nonpositive_home", "market_changed", "account",
+])
+def test_current_replay_cannot_clear_a_separate_admission_hold(
+    pool: list[str], monkeypatch: pytest.MonkeyPatch, hold: str,
+) -> None:
+    from forven import paper_integrity
+
+    sid = pool[0]
+    assert review.approve(_ready()["review_id"], review.CONFIRM) == len(pool)
+    assert execution_check.execution_check(sid)["executable"] is True
+    if hold == "account":
+        state = db.kv_get("daemon_state")
+        state["exchange_account"]["account_scope"] = "other-testnet-scope"
+        db.kv_set("daemon_state", state)
+    else:
+        db.kv_set(f"forven:multi_coin:{sid}", {"home": "BTC" if hold == "market_changed" else "ETH"})
+        if hold in {"unresolved_home_evidence", "nonpositive_home"}:
+            original = paper_integrity.home_problem
+
+            def home_problem(rows: list[dict], asset: str) -> str | None:
+                problem = "unverified stop" if hold == "unresolved_home_evidence" else None
+                return original([{"asset": asset, "problem": problem, "net": -0.02}], asset)
+
+            monkeypatch.setattr(paper_integrity, "home_problem", home_problem)
+    with db.get_db() as conn:
+        with pytest.raises(ValueError, match="approval_missing_or_account_changed" if hold == "account" else hold):
+            access.permission(conn, sid)
+    check = execution_check.execution_check(sid)
+    assert not check["executable"] and not any(check["actions"].values()) and not check["candidates"]
+    assert not check.get("pool_review") and check["kind"] == "other"
+    if hold == "account":
+        assert "account and admission history" in check["reason"]
+    else:
+        assert "fresh paper period" in check["reason"] and "new admission" in check["reason"]
+
+
 def test_individual_acceptance_cannot_detach_retained_grant(pool: list[str]) -> None:
     view = _ready()
     sid = pool[0]

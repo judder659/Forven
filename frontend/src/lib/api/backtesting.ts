@@ -49,11 +49,12 @@ export async function previewSignals(request: {
 	params?: Record<string, unknown>;
 	definition_json?: Record<string, unknown>;
 	trade_mode?: string;
-}): Promise<SignalPreview> {
+}, signal?: AbortSignal): Promise<SignalPreview> {
 	try {
 		return await fetchApi('/backtests/preview', {
 			method: 'POST',
 			body: JSON.stringify(request),
+			signal,
 			// Signal generation over a long window of fine bars can outlast the default 30s.
 			timeoutMs: LONG_TIMEOUT_MS,
 		});

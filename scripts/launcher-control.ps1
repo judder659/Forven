@@ -88,10 +88,16 @@ try {
                 # Starting one service after Stop Forven must leave other services stopped.
                 throw 'Forven is stopped as a whole. Use Start Forven first.'
             }
-            Remove-Item -LiteralPath $marker -Force
             if ($Service -eq 'all') {
-                foreach ($name in @('backend','frontend')) { Remove-Item -LiteralPath (Join-Path $temp "launcher.$name.stopped") -Force -ErrorAction SilentlyContinue }
+                # Keep the global stop in force until both service overrides clear.
+                foreach ($name in @('backend','frontend')) {
+                    $serviceMarker = Join-Path $temp "launcher.$name.stopped"
+                    if (Test-Path -LiteralPath $serviceMarker) {
+                        Remove-Item -LiteralPath $serviceMarker -Force -ErrorAction Stop
+                    }
+                }
             }
+            Remove-Item -LiteralPath $marker -Force -ErrorAction Stop
         }
         Remove-Item -LiteralPath (Join-Path $temp 'restart.request') -Force -ErrorAction SilentlyContinue
         if (Test-LauncherServiceEnabled -Root $root) {

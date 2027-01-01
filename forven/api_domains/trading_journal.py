@@ -32,7 +32,9 @@ from forven.api_domains.live_fleet import (
     recovered,
     trade_intervals,
 )
+from forven import receipt_estimates
 from forven.db import get_db
+from forven.execution_results import UNRESOLVED_COST_FLAGS
 from forven.portfolio.scanner_reporting import results_table
 from forven.trade_accounting import install_report_clock, reported_trades_sql
 
@@ -253,6 +255,29 @@ def _regime_events(conn: Any, mode: str, since: datetime, strategy_id: str | Non
     ]
 
 
+def _unmeasured_close(row: Any, data: dict[str, Any]) -> dict[str, Any]:
+    """Explain incomplete live closes without treating a ledger estimate as a fill."""
+    if data.get("netting_close_mode") == "carried":
+        return {"net_gap": "carried"}
+    if any(data.get(flag) for flag in UNRESOLVED_COST_FLAGS) or data.get("emergency_ledger_adjustment"):
+        return {"net_gap": "unresolved_fill"}
+    if not data.get("netting"):
+        return {"net_gap": "costs"}
+    if not data.get("exit_exchange_order_id") and not data.get("exit_exchange_order_ids"):
+        gap = "exit_order"
+    elif not data.get("netting_account") or not data.get("netting_close_account"):
+        gap = "account"
+    else:
+        gap = "netted_costs"
+    # Explicit fill prices only. Legacy pnl_usd can reflect a mark, and
+    # entry_price/exit_price can be signal prices on recovered positions.
+    entry, exit_price, size = (_num(row[key]) for key in ("fill_entry_price", "fill_exit_price", "size"))
+    side = {"long": 1, "short": -1}.get(str(row["direction"]).lower())
+    if not side or not entry or not exit_price or not size or min(entry, exit_price, size) <= 0:
+        return {"net_gap": "unresolved_fill"}
+    return {"net_gap": gap, "recorded_fill_pnl_usd": _num((exit_price - entry) * size * side)}
+
+
 def build_fills(mode: str = "live", *, limit: int = 1000) -> dict[str, Any]:
     """Compact trade rows for the desk's fills, performance and expectation views.
 
@@ -275,7 +300,7 @@ def build_fills(mode: str = "live", *, limit: int = 1000) -> dict[str, Any]:
         install_report_clock(conn)
         reports = reported_trades_sql(
             "id, COALESCE(strategy_id, strategy) AS sid, asset, direction, status, "
-            "entry_price, exit_price, signal_entry_price, signal_exit_price, "
+            "entry_price, exit_price, fill_entry_price, fill_exit_price, signal_entry_price, signal_exit_price, "
             "entry_slippage_bps, exit_slippage_bps, opened_at, closed_at, created_at, "
             "failure_reason, book, regime, signal_data",
             f"WHERE {_trade_mode_sql(mode)}{scope}",
@@ -286,6 +311,9 @@ def build_fills(mode: str = "live", *, limit: int = 1000) -> dict[str, Any]:
             "ORDER BY report_utc(COALESCE(opened_at, created_at)) DESC, id DESC",
             params,
         ).fetchall()
+        estimates = receipt_estimates.read(conn, {
+            str(r["asset"]).upper() for r in rows[:limit] if r["state"] == "CLOSED" and r["net"] is None
+        }) if mode == "live" else {}
     fills: list[dict[str, Any]] = []
     for row in rows[:limit]:
         data = _signal_data(row["signal_data"])
@@ -315,6 +343,9 @@ def build_fills(mode: str = "live", *, limit: int = 1000) -> dict[str, Any]:
             "opened_at": row["opened_at"],
             "closed_at": row["closed_at"],
             "gross_pnl_usd": gross,
+            **({"reconstruction": estimates[row["id"]]}
+               if net is None and row["state"] == "CLOSED" and row["id"] in estimates else {}),
+            **(_unmeasured_close(row, data) if mode == "live" and row["state"] == "CLOSED" and net is None else {}),
             "net_pnl_usd": net,
             "measurement_status": row["measurement_status"],
             "costs_usd": gross - net if gross is not None and net is not None else None,

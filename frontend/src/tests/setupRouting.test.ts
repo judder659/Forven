@@ -63,8 +63,9 @@ beforeEach(() => {
 describe('draftFromServer', () => {
 	it('puts the Brain first and reads every chain from the policy', () => {
 		const { agents: rows, draft } = server();
-		expect(rows.map((row) => row.id)).toEqual(['brain', 'risk-manager']);
+		expect(rows.map((row) => row.id)).toEqual(['brain', 'risk-manager', '@skeptic']);
 		expect(draft.agents['risk-manager']).toEqual({ key: 'minimax:MiniMax-M3', fallbacks: ['openai:gpt-6-luna'] });
+		expect(draft.agents['@skeptic']).toEqual({ key: 'openai:gpt-6.2-sol', fallbacks: [] });
 		expect(draft.aux.skill_extraction.key).toBe('');
 		expect(draft.aux.approval.key).toBe('openai:gpt-6-luna');
 		expect(draft.backup.key).toBe('');

@@ -4,7 +4,7 @@
 
 	export let tradingMode: 'paper' | 'hyperliquid' = 'paper';
 	export let hyperliquidConfigured = false;
-	export let hyperliquidTestnet = true;
+	export let hyperliquidTestnet: boolean | null = true;
 	export let connectedProviderIds: string[] = [];
 	export let datasetCount = 0;
 	export let starterJobs: DataJob[] = [];
@@ -84,7 +84,9 @@
 					<div class="min-w-0">
 						<p class="text-[12.5px] font-medium text-sc-ink">Trading mode</p>
 						<p class="text-xs leading-relaxed text-sc-ink2">
-							{#if hyperliquidConfigured}
+							{#if hyperliquidTestnet === null}
+								<strong class="text-amber-300">Network not confirmed. Check Settings → Exchange.</strong>
+							{:else if hyperliquidConfigured}
 								{tradingMode === 'paper' ? 'Paper guide · saved network unchanged' : 'Hyperliquid credentials saved'}
 								<strong class={hyperliquidTestnet ? 'text-emerald-400' : 'text-red-400'}>
 									{hyperliquidTestnet ? 'Testnet · simulated orders' : 'Mainnet · real funds'}

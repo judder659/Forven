@@ -151,7 +151,10 @@ def project(conn: sqlite3.Connection, exp: sqlite3.Row, *, issue: str | None = N
         issue = "Only complete comparisons with a Phase 2 declaration have review evidence."
     if row and (row["model"], row["route"]) != (terms["model"], terms["provider"]):
         # Retain the original allowance for stop and reconciliation. Never substitute a route.
-        terms = dict(review_route.LOCAL_TERMS if row["route"] == ledger.SKEPTIC_ROUTE[0] else protocol.TERMS)
+        terms = dict({
+            ledger.SKEPTIC_ROUTE[0]: review_route.LOCAL_TERMS,
+            review_route.OAUTH_TERMS["provider"]: review_route.OAUTH_TERMS,
+        }.get(row["route"], protocol.TERMS))
         available = "The original review route is unavailable."
     fresh = snapshot is not None and not issue
     writable = fresh and not available

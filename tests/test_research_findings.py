@@ -453,3 +453,65 @@ def test_no_inferred_study_from_a_phase_one_result(
     assert queries.detail(mission["id"])["state"] == "completed"
     assert not client.get(PREVIEW).json()["items"]
     assert client.get(ROOT).json()["items"] == []
+
+
+def test_unreadable_source_policy_excludes_registered_history_everywhere(
+    client: TestClient, favorable_lake: None, recorded: str,
+) -> None:
+    start(source="local", strategy_id=recorded)
+    assert worker.process_one()
+    item, = _save(client)
+    url = ROOT + "/" + item["id"]
+    assert client.get(url).status_code == 200
+    prior = f"/api/research/missions/{item['mission_id']}/experiments/{item['experiment_id']}/prior-evidence"
+    for value in (["book"], "book", None, {}, ["paper", 3]):
+        db.kv_set("forven:settings", {"research_settings": {"allowed_external_source_types": value}})
+        assert client.get(PREVIEW).json()["unavailable"] == 1
+        assert client.get(ROOT).json()["items"] == []
+        assert client.get(url).status_code == 404
+        assert client.get(url + "/comparison").status_code == 404
+        assert client.get(prior).status_code == 404
+    db.kv_set("forven:settings", {})
+    assert client.get(url).json() == item
+
+
+@pytest.mark.parametrize("field", ["created_at", "cached_at"])
+def test_future_benchmark_source_cannot_start_a_comparison(
+    client: TestClient, favorable_lake: None, recorded: str, field: str,
+) -> None:
+    with db.get_db_immediate() as conn:
+        conn.execute(f"UPDATE hypothesis_artifacts SET {field}='2999-01-01T00:00:00Z'")
+    start(source="local", strategy_id=recorded)
+    assert worker.process_one()
+    assert scalar("SELECT COUNT(*) FROM research_experiments WHERE frozen_at IS NOT NULL") == 0
+    assert scalar("SELECT COUNT(*) FROM research_evidence WHERE kind='preview_started'") == 0
+    assert client.get(PREVIEW).json()["items"] == []
+
+
+def test_preview_and_save_recheck_first_source_after_last_study(
+    client: TestClient, favorable_lake: None, lake_root: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _compare()
+    start(source="local")
+    assert worker.process_one()
+    path = lake_root / "ohlcv/BTC-USDT/4h.parquet"
+    page = client.get(PREVIEW).json()
+    assert [item["source"] for item in page["items"]] == ["local", "synthetic"]
+    verify = findings.verify_source
+
+    def change(conn: sqlite3.Connection, exp: sqlite3.Row, **kwargs: object) -> tuple:
+        result = verify(conn, exp, **kwargs)
+        if result[0]["subject"] == "setting" and bool(kwargs.get("source")) == during_write:
+            path.rename(path.with_suffix(".withdrawn"))
+        return result
+
+    monkeypatch.setattr(findings, "verify_source", change)
+    for during_write in (False, True):
+        response = (client.post(IMPORT, json={"preview_digest": page["preview_digest"]})
+                    if during_write else client.get(PREVIEW))
+        assert response.status_code == 409
+        assert all(item["id"] not in response.text for item in page["items"])
+        path.with_suffix(".withdrawn").rename(path)
+    assert scalar("SELECT COUNT(*) FROM research_finding_imports") == 0
+    assert scalar("SELECT COUNT(*) FROM research_findings") == 0
+    assert scalar("SELECT COUNT(*) FROM research_finding_evidence") == 0

@@ -91,6 +91,7 @@ beforeEach(() => {
 	testForvenAuthProviderMock.mockResolvedValue({ ok: true, status: 'ok', message: 'Connected' });
 	updateSettingsSectionMock.mockResolvedValue({ status: 'ok' });
 	listWalletsMock.mockResolvedValue({
+		testnet: true,
 		master: { address: '0x1111111111111111111111111111111111111111', perp_usd: 1000, spot_usd: 0 },
 		registered: [],
 		book_wallets: [],
@@ -164,14 +165,119 @@ describe('Wallet setup', () => {
 	it.each([null, { address: wallet, perp_usd: null, spot_usd: null },
 		{ address: '0x' + '2'.repeat(40), perp_usd: 10, spot_usd: 0 },
 	])('does not present missing or mismatched balances as a verified connection (%j)', async master => {
-		listWalletsMock.mockResolvedValue({ master, discovery_error: null });
-		mountWizard({ settings: { hyperliquid_has_key: true, hyperliquid_wallet: wallet } });
+		listWalletsMock.mockResolvedValue({ master, discovery_error: null, testnet: true });
+		mountWizard({ settings: { hyperliquid_has_key: true, hyperliquid_wallet: wallet, hyperliquid_testnet: true } });
 		await step(1);
 		expect(target.textContent).toContain('Hyperliquid credentials saved');
 		button('Test connection').click();
 		await flush();
 		expect(target.textContent).toContain('Wallet read not verified');
 		expect(target.textContent).not.toContain('Connected to Hyperliquid');
+	});
+
+	it.each([
+		{ hyperliquid_testnet: true, risk_effective: { on_mainnet: null } },
+		{ hyperliquid_testnet: false, risk_effective: { on_mainnet: null } },
+		{ hyperliquid_testnet: null, risk_effective: { on_mainnet: true } },
+		{ hyperliquid_testnet: true, risk_effective: { on_mainnet: true } },
+		{ hyperliquid_testnet: false, risk_effective: { on_mainnet: false } },
+	])('keeps an unconfirmed saved wallet distinct from Testnet and Mainnet (%j)', async settings => {
+		mountWizard({ settings: { ...settings, trading_mode: 'live', hyperliquid_has_key: true, hyperliquid_wallet: wallet } });
+		await step(1);
+		if (settings.risk_effective.on_mainnet === null) {
+			expect(target.textContent).toContain('Network not confirmed');
+			expect(button('Test connection')).toBeUndefined();
+			expect(button('Update keys')).toBeUndefined();
+			expect(target.querySelector('a[href*="/join/"]')).toBeNull();
+		} else {
+			const card = target.querySelector('[data-testid="hyperliquid-connected-card"]')!;
+			expect(card.textContent).toContain('Network not confirmed');
+			expect(button('Test connection').disabled).toBe(true);
+		}
+		button('Start with Paper').click();
+		await flush();
+		expect(target.textContent).toContain('Network not confirmed');
+		expect(target.textContent).not.toContain('Testnet is configured');
+		await step(4);
+		expect(target.textContent).toContain('Network not confirmed');
+		expect(target.textContent).not.toContain('Testnet · simulated orders');
+		expect(target.textContent).not.toContain('Mainnet · real funds');
+		expect(updateSettingsSectionMock).not.toHaveBeenCalled();
+		expect(listWalletsMock).not.toHaveBeenCalled();
+	});
+
+	it('keeps an unconfirmed external wallet out of setup and lets the operator finish in Paper', async () => {
+		mountWizard({ settings: { trading_mode: 'live', hyperliquid_testnet: true, risk_effective: { on_mainnet: null } } });
+		await step(1);
+		button('Connect Hyperliquid').click();
+		await flush();
+		expect(target.textContent).toContain('Network not confirmed');
+		expect(target.querySelector('[data-testid="hyperliquid-guided-form"]')).toBeNull();
+		expect(target.querySelector('[data-testid="trading-mode-hyperliquid"]')?.textContent).not.toMatch(/Testnet|Mainnet/);
+		button('Start with Paper').click();
+		await flush();
+		expect(button('Continue with Paper Trading').disabled).toBe(false);
+		await step(4);
+		field('[data-testid="wizard-finish-btn"]').click();
+		await flush();
+		expect(updateSettingsSectionMock).toHaveBeenCalledExactlyOnceWith('ui', { setup_wizard_completed_at: expect.any(String) });
+		expect(listWalletsMock).not.toHaveBeenCalled();
+		expect(target.querySelector('[data-testid="wizard-step-ready"]')).toBeNull();
+	});
+
+	it('does not switch a saved Mainnet wallet to Testnet when Mainnet is disabled', async () => {
+		mountWizard({ settings: { hyperliquid_has_key: true, hyperliquid_wallet: wallet, hyperliquid_testnet: false, mainnet_armed: false } });
+		await step(1);
+		button('Update keys').click();
+		await flush();
+		expect(button('Testnet (Recommended)').getAttribute('aria-pressed')).toBe('false');
+		expect(button('Mainnet')).toBeUndefined();
+		target.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		expect(updateSettingsSectionMock).not.toHaveBeenCalled();
+		expect(listWalletsMock).not.toHaveBeenCalled();
+	});
+
+	it('requires an explicit network before updating credentials on an unconfirmed wallet', async () => {
+		mountWizard({ settings: { hyperliquid_has_key: true, hyperliquid_wallet: wallet, hyperliquid_testnet: null, mainnet_armed: true } });
+		await step(1);
+		button('Update keys').click();
+		await flush();
+		expect(button('Testnet (Recommended)').getAttribute('aria-pressed')).toBe('false');
+		expect(button('Mainnet').getAttribute('aria-pressed')).toBe('false');
+		const submit = () => target.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+		submit();
+		await flush();
+		expect(updateSettingsSectionMock).not.toHaveBeenCalled();
+		expect(listWalletsMock).not.toHaveBeenCalled();
+		button('Testnet (Recommended)').click();
+		await flush();
+		submit();
+		await flush();
+		expect(updateSettingsSectionMock).toHaveBeenCalledWith('hyperliquid', { actual_wallet_address: wallet, use_testnet: true });
+	});
+
+	it.each([
+		{ saved: true, reported: false },
+		{ saved: false, reported: true },
+		{ saved: true, reported: undefined },
+		{ saved: true, reported: 'true' },
+	])('rejects a balance from a conflicting or unknown network (%j)', async ({ saved, reported }) => {
+		const master = { address: wallet, perp_usd: 10 };
+		listWalletsMock.mockResolvedValueOnce({ master, testnet: reported }).mockResolvedValueOnce({ master, testnet: saved });
+		mountWizard({ settings: { hyperliquid_has_key: true, hyperliquid_wallet: wallet, hyperliquid_testnet: saved } });
+		await step(1);
+		button('Test connection').click();
+		await flush();
+		expect(target.textContent).toContain('Wallet read not verified');
+		expect(target.textContent).not.toContain('Connected to Hyperliquid');
+		await step(4);
+		expect(target.textContent).toContain('Network not confirmed');
+		await step(1);
+		button('Test connection').click();
+		await flush();
+		expect(target.textContent).toContain(saved ? 'Connected to Hyperliquid (Testnet)' : 'Connected to Hyperliquid (Mainnet)');
+		expect(updateSettingsSectionMock).not.toHaveBeenCalled();
 	});
 
 	it('keeps a Mainnet warning when exploring Paper on an existing installation', async () => {
@@ -236,6 +342,7 @@ describe('Wallet setup', () => {
 	});
 
 	it('requires explicit Mainnet confirmation even on keyboard submit', async () => {
+		listWalletsMock.mockResolvedValueOnce({ master: { address: wallet, perp_usd: 10 }, testnet: false });
 		mountWizard({ settings: { mainnet_armed: true } });
 		await step(1);
 		button('Connect Hyperliquid').click();
@@ -343,6 +450,31 @@ describe('Wizard data and pace', () => {
 		expect(target.textContent).not.toContain('Catalog busy');
 		expect(target.textContent).not.toContain('Ready for backtesting');
 		expect(target.textContent).toContain('Check coverage');
+	});
+
+	it('offers the full starter pack when existing markets lack the requested timeframes', async () => {
+		getCatalogMock.mockResolvedValue({
+			total: 3,
+			rows: ['BTC-USDT', 'ETH-USDT', 'SOL-USDT'].map((symbol) => ({ symbol, timeframe: '15m', venue: 'canonical', rows: 500 })),
+		});
+		mountWizard();
+		wizardStep.set(3);
+		await flush();
+		expect(target.textContent).toContain('3 local price series');
+		expect(target.querySelector('[data-testid="download-starter-btn"]')).not.toBeNull();
+	});
+
+	it('keeps the catalog and starter controls available if recent jobs fail to load', async () => {
+		listJobsMock.mockRejectedValueOnce(new Error('Job history busy'));
+		mountWizard();
+		wizardStep.set(3);
+		await flush();
+		expect(target.textContent).toContain('Recent download status is unavailable');
+		expect(target.querySelector('[data-testid="download-starter-btn"]')).not.toBeNull();
+		const retry = [...target.querySelectorAll('button')].find((control) => control.textContent?.includes('Retry job status'))!;
+		retry.click();
+		await flush();
+		expect(target.textContent).not.toContain('Recent download status is unavailable');
 	});
 
 	it('does not revive a download poller after the operator leaves the data step', async () => {

@@ -198,8 +198,14 @@ function utcTime(value: unknown): number | null {
 function comparisonWindow(metrics: Record<string, unknown>, totalPercent: number | null) {
 	const first = asMetricRecord(metrics.in_sample);
 	const last = asMetricRecord(metrics.out_of_sample);
-	const split = Object.keys(first).length > 0 && Object.keys(last).length > 0;
-	const parts = split ? [first, last] : [metrics];
+	const paired = Object.keys(first).length > 0 && Object.keys(last).length > 0;
+	// Whole-window reports keep an empty training section, sometimes with
+	// warmup dates. A real split still counts a quiet first period.
+	const whole = paired && metrics.scored_window === 'whole'
+		&& first.total_trades === 0 && first.total_return_pct === 0
+		&& (!metrics.start_date || metrics.start_date === last.start_date);
+	const split = paired && !whole;
+	const parts = whole ? [last] : split ? [first, last] : [metrics];
 	const start = utcTime(parts[0].start_date);
 	const end = utcTime(parts[parts.length - 1].end_date);
 	const valid = start !== null && end !== null && end > start;
@@ -212,8 +218,8 @@ function comparisonWindow(metrics: Record<string, unknown>, totalPercent: number
 	};
 	const durations = parts.map(span);
 	const months = durations.every(m => m !== null) ? durations.reduce((sum, m) => sum + m, 0) : null;
-	const totalKnown = !split || parts.every(part => parseMetric(part.total_return_pct) !== null);
-	const reliable = months !== null && months >= 3 && (split || metrics.annualized_return_reliable !== false);
+	const totalKnown = !paired || parts.every(part => parseMetric(part.total_return_pct) !== null);
+	const reliable = months !== null && months >= 3 && (split || parts[0].annualized_return_reliable !== false);
 	const rate = reliable && totalKnown && totalPercent !== null && totalPercent >= -100
 		? Math.expm1(Math.log1p(totalPercent / 100) * (12 / months)) * 100 : null;
 	return {

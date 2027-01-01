@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from decimal import Decimal
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from forven import scanner
 from forven.db import get_db, get_db_best_effort, kv_set
-from forven.portfolio import book, observation
+from forven.portfolio import book, execution, observation
 from forven.portfolio.execution import (
     Execution,
     Fill,
@@ -86,6 +88,90 @@ def test_instrumentation_whitelists_only_valid_quotes() -> None:
         **first,
         "submitted_ms": 123,
     }
+
+
+@pytest.fixture
+def book_clock(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    clock = SimpleNamespace(ms=1_800_000_000_000)
+
+    def now_ns() -> int:
+        return clock.ms * 1_000_000
+
+    clock.time_ns = clock.monotonic_ns = now_ns
+    monkeypatch.setattr(execution, "time", clock)
+    monkeypatch.setattr(execution, "_recent", OrderedDict())
+    return clock
+
+
+@pytest.mark.parametrize("advance", ["event", "monotonic"])
+def test_order_quote_expires_after_two_seconds_on_either_clock(
+    book_clock: SimpleNamespace, advance: str,
+) -> None:
+    received = book_clock.ms
+    with arrival() as observed:
+        record_book({"px": 99, "sz": 1}, {"px": 101, "sz": 1}, received, asset="BTC")
+        book_clock.ms += 2_000
+        assert execution.require_arrival(observed, "BTC", received + 2_000).bid == 99
+        if advance == "monotonic":
+            book_clock.ms += 1
+        now = received + (2_001 if advance == "event" else 2_000)
+        with pytest.raises(ValueError, match="arrival_quote_unavailable"):
+            execution.require_arrival(observed, "BTC", now)
+
+
+@pytest.mark.parametrize(
+    "replacement", ["stale", "missing", "future", "invalid", "empty"]
+)
+def test_second_book_cannot_reuse_first_verification(
+    book_clock: SimpleNamespace, replacement: str
+) -> None:
+    ask = {"px": 101, "sz": 1}
+    with arrival() as observed:
+        record_book({"px": 99, "sz": 1}, ask, book_clock.ms, asset="BTC")
+        first = observed["arrival_quote"]
+        book_clock.ms += execution.MAX_BOOK_AGE_MS // 2
+        assert execution.require_arrival(observed, "BTC", book_clock.ms).bid == 99
+
+        at = {
+            "stale": book_clock.ms - execution.MAX_BOOK_AGE_MS - 1,
+            "missing": None,
+            "future": book_clock.ms + 1,
+        }.get(replacement, book_clock.ms)
+        bid = {"px": 100, "sz": 0 if replacement == "empty" else 1}
+        if replacement == "invalid":
+            bid.pop("px")
+        record_book(bid, ask, at, asset="BTC")
+        with pytest.raises(ValueError, match="arrival_quote_unavailable"):
+            execution.require_arrival(observed, "BTC", book_clock.ms)
+        assert observed.get("arrival_quote") != first
+        assert execution.latest_quote("mainnet", "BTC", book_clock.ms) == first
+
+        record_book({"px": 100, "sz": 1}, ask, book_clock.ms, asset="BTC")
+        assert execution.require_arrival(observed, "BTC", book_clock.ms).bid == 100
+        assert observed["arrival_quote"]["bid"] == "100"
+
+
+def test_book_replacement_is_scoped_to_request_and_asset(
+    book_clock: SimpleNamespace,
+) -> None:
+    bid, ask = {"px": 99, "sz": 1}, {"px": 101, "sz": 1}
+    stale = book_clock.ms - execution.MAX_BOOK_AGE_MS - 1
+    with arrival() as outer:
+        record_book(bid, ask, book_clock.ms, asset="BTC")
+        first = outer["arrival_quote"]
+        with arrival() as inner:
+            record_book(bid, ask, book_clock.ms, asset="BTC")
+            record_book(bid, ask, stale, asset="BTC")
+        with pytest.raises(ValueError, match="arrival_quote_unavailable"):
+            execution.require_arrival(inner, "BTC", book_clock.ms)
+        record_book(bid, ask, stale, asset="ETH")
+        assert outer["arrival_quote"] == first
+        record_book({"px": 100, "sz": 1}, ask, book_clock.ms, asset="ETH")
+        assert execution.latest_quote("mainnet", "ETH", book_clock.ms)["bid"] == "100"
+        assert outer["arrival_quote"] == first
+        assert execution.require_arrival(outer, "BTC", book_clock.ms).bid == 99
+        with pytest.raises(ValueError, match="arrival_quote_unavailable"):
+            execution.require_arrival(outer, "ETH", book_clock.ms)
 
 
 def state(at: int) -> dict:
@@ -249,8 +335,6 @@ def test_first_decision_and_arrival_books_are_distinct_and_never_backfilled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import time
-    from collections import OrderedDict
-    from forven.portfolio import execution
 
     now = time.time_ns() // 1_000_000
     source = state(now / 1000)

@@ -12,6 +12,16 @@ import pytest
 from forven import db, market_data, migrations
 
 
+def test_worker_waits_through_the_archive_deadline(forven_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven.storage_archive import MAX_UPGRADE_BACKUP_SECONDS
+
+    locks = Mock(wraps=db.FileLock)
+    monkeypatch.setattr(db, "FileLock", locks)
+    db.init_runtime_db(worker=True)
+    migration_lock = next(call for call in locks.call_args_list if str(call.args[0]).endswith(".migration.lock"))
+    assert migration_lock.kwargs["timeout"] > MAX_UPGRADE_BACKUP_SECONDS
+
+
 def test_warm_start_does_not_compete_with_an_active_writer(
     forven_db: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

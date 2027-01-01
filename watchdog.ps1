@@ -161,6 +161,48 @@ function Stop-BackendProcesses {
     Stop-LauncherOwnedProcesses -Root $RepoRoot -Roles @('backend') -RequiredIds $ListenerPids
 }
 
+function Assert-WatchdogBackendDependencies {
+    param([string]$Python)
+    & $Python -m forven.preflight 2>&1 | ForEach-Object { Write-Log ("preflight: " + $_) }
+    if ($LASTEXITCODE -ne 0) { throw "Python dependencies require maintenance. See docs/UPGRADE.md." }
+}
+
+function Ensure-WatchdogFrontend {
+    $listeners = @(Get-ListeningPids -Port $FrontendPort)
+    Assert-LauncherProcessIds -Root $RepoRoot -Roles @('frontend') -ProcessIds $listeners
+    if ($listeners.Count) { return }
+
+    Assert-LauncherApiConfiguration -Python $python
+    $node = Get-Command node.exe -ErrorAction Stop
+    $vite = Join-Path $RepoRoot 'frontend/node_modules/vite/bin/vite.js'
+    $frontendLog = Join-Path $logRoot "unified_frontend.log"
+    $frontendErr = Join-Path $logRoot "unified_frontend.err.log"
+    $frontendDir = Join-Path $RepoRoot "frontend"
+    Move-LogAside -Path $frontendLog -Keep $LogRetainCount
+    Move-LogAside -Path $frontendErr -Keep $LogRetainCount
+    $proc = Start-Process -FilePath $node.Source `
+        -ArgumentList @(('"'+$vite+'"'),"dev","--config","vite.config.ts","--host",$FrontendHost,"--port",$FrontendPort.ToString(),"--strictPort") `
+        -WorkingDirectory $frontendDir -RedirectStandardOutput $frontendLog -RedirectStandardError $frontendErr `
+        -WindowStyle Hidden -PassThru
+    Write-Log ("Frontend startup requested for PID " + $proc.Id)
+    return $proc
+}
+
+function Wait-WatchdogFrontend {
+    param($Process)
+    $deadline = (Get-Date).AddSeconds(90)
+    do {
+        if (Test-HttpHealthy -Url "http://${ProbeHost}:${FrontendPort}/") {
+            $listeners = @(Get-ListeningPids -Port $FrontendPort)
+            Assert-LauncherProcessIds -Root $RepoRoot -Roles @('frontend') -ProcessIds $listeners
+            if ($listeners.Count) { return }
+        }
+        if ($null -ne $Process -and $Process.HasExited) { break }
+        Start-Sleep -Seconds 2
+    } while ((Get-Date) -lt $deadline)
+    throw "Dashboard did not recover. Check the frontend logs."
+}
+
 function Find-Python {
     $venvPy = Join-Path (Join-Path $RepoRoot ".venv") "Scripts\python.exe"
     if (Test-Path $venvPy) { return $venvPy }
@@ -631,7 +673,7 @@ try {
     $bootstrapping = @(Get-LauncherOwnedProcesses -Root $RepoRoot | Where-Object {
         $_.Role -eq 'supervisor' -and $_.Created -and
         ((Get-Date) - [datetime]$_.Created).TotalSeconds -ge 0 -and
-        ((Get-Date) - [datetime]$_.Created).TotalSeconds -lt 600
+        ((Get-Date) - [datetime]$_.Created).TotalSeconds -lt $script:ForvenStartupGraceSeconds
     })
     if ($bootstrapping.Count) {
         Write-Log "Forven bootstrap is active; leaving service startup to its supervisor."
@@ -672,8 +714,7 @@ try {
     if ((Test-Path $restartSentinel) -and (Test-LauncherServiceEnabled -Root $RepoRoot -Service backend)) {
         try {
             Remove-Item -Path $restartSentinel -Force -ErrorAction Stop
-            & $python -m forven.preflight 2>&1 | ForEach-Object { Write-Log ("preflight: " + $_) }
-            if ($LASTEXITCODE -ne 0) { throw "Python dependencies require maintenance. See docs/UPGRADE.md." }
+            Assert-WatchdogBackendDependencies -Python $python
             Assert-LauncherApiConfiguration -Python $python
             if (Test-LauncherServiceEnabled -Root $RepoRoot -Service frontend) {
                 & $python -m forven.frontend_deps check | Out-Null
@@ -683,8 +724,11 @@ try {
                     Stop-LauncherOwnedProcesses -Root $RepoRoot -Roles @('frontend') -RequiredIds @(Get-ListeningPids -Port $FrontendPort)
                     Start-Sleep -Seconds 2
                     & $python -m forven.frontend_deps activate 2>&1 | ForEach-Object { Write-Log ("activate: " + $_) }
-                    if ($LASTEXITCODE -ne 0) { throw "Dashboard activation failed." }
-                    # The regular frontend check below restores Vite.
+                    $activated = $LASTEXITCODE -eq 0
+                    $frontend = Ensure-WatchdogFrontend
+                    if (-not $activated) { throw "Dashboard activation failed. Attempted to restore the dashboard with its previous packages." }
+                    Wait-WatchdogFrontend -Process $frontend
+                    if ($null -ne $frontend) { $restarted += "frontend" }
                 }
             }
             $backendRestartForced = $true
@@ -748,19 +792,23 @@ try {
     # Allow bounded startup time while its process is alive, otherwise each
     # watchdog cycle kills a multi-GB backup and starts it over indefinitely.
     $backendStarting = $false
+    $startupAge = 0
     if (-not $backendRestartForced -and $backendListeners.Count -eq 0) {
         foreach ($startupPid in @(Get-BackendProcessIds)) {
             try {
                 $startupProcess = Get-Process -Id $startupPid -ErrorAction Stop
                 $startupAge = ((Get-Date) - $startupProcess.StartTime).TotalSeconds
-                if ($startupAge -ge 0 -and $startupAge -lt 600) { $backendStarting = $true }
+                if ($startupAge -ge 0 -and $startupAge -lt $script:ForvenStartupGraceSeconds) {
+                    $backendStarting = $true
+                    break
+                }
             } catch {}
         }
     }
     $backendNeedsRestart = $backendRestartForced -or $backendListeners.Count -eq 0
     if ($backendStarting) {
         $backendNeedsRestart = $false
-        Write-Log "Backend process is starting (up to 10 minutes allowed for migration backup); deferring restart."
+        Write-Log "Backend startup has been in progress for $([int]$startupAge)s. Waiting for the database and service startup checks."
     }
     if (-not $backendNeedsRestart -and -not $backendStarting) {
         if ($backendHealthy) {
@@ -802,6 +850,8 @@ try {
     }
 
     if ($backendNeedsRestart) {
+        Assert-WatchdogBackendDependencies -Python $python
+        Assert-LauncherApiConfiguration -Python $python
         Remove-Item -Path $probeFailFile -Force -ErrorAction SilentlyContinue
         Remove-Item -Path $schedulerStallFile -Force -ErrorAction SilentlyContinue
         $msg = if ($backendRestartForced) {
@@ -818,9 +868,9 @@ try {
         } else {
             "Backend hung (" + $probeFailures + " consecutive failed probes with a live listener) - restarting"
         }
-        Assert-LauncherApiConfiguration -Python $python
         Write-Log $msg
         Stop-BackendProcesses -ListenerPids $backendListeners
+        Write-Log "Preparing the database before starting the backend."
         Initialize-LauncherDatabase -Python $python
         $backendLog = Join-Path $logRoot "unified_backend.log"
         $backendErr = Join-Path $logRoot "unified_backend.err.log"
@@ -984,30 +1034,10 @@ if (-not $labWorkerAlive -and $regimeLabEnabled) {
 }
 
 if (Test-LauncherServiceEnabled -Root $RepoRoot -Service frontend) {
-# --- Check Frontend ---
-[array]$frontendListeners = @(Get-ListeningPids -Port $FrontendPort)
-if ($frontendListeners.Count -eq 0) {
-    # The API may already be running. A standalone dashboard restart still
-    # has to validate the effective bind and both keys before opening Vite.
-    Assert-LauncherApiConfiguration -Python $python
-    $node = Get-Command node.exe -ErrorAction Stop
-    $vite = Join-Path $RepoRoot 'frontend/node_modules/vite/bin/vite.js'
-    if ($node) {
-        $frontendLog = Join-Path $logRoot "unified_frontend.log"
-        $frontendErr = Join-Path $logRoot "unified_frontend.err.log"
-        $frontendDir = Join-Path $RepoRoot "frontend"
-        Move-LogAside -Path $frontendLog -Keep $LogRetainCount
-        Move-LogAside -Path $frontendErr -Keep $LogRetainCount
-        $proc = Start-Process -FilePath $node.Source `
-            -ArgumentList @(('"'+$vite+'"'),"dev","--config","vite.config.ts","--host",$FrontendHost,"--port",$FrontendPort.ToString(),"--strictPort") `
-            -WorkingDirectory $frontendDir -RedirectStandardOutput $frontendLog -RedirectStandardError $frontendErr `
-            -WindowStyle Hidden -PassThru
-        Write-Log ("Frontend started as PID " + $proc.Id)
+    if ($null -ne (Ensure-WatchdogFrontend)) {
         $restarted += "frontend"
     }
 }
-
-} # Frontend desired state
 
 # --- Check Pipeline Progress (detect frozen-but-alive) ---
 # $labWorkerAlive already set above; refresh $labProcs if worker was just started

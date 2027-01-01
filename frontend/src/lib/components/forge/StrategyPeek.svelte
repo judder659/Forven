@@ -107,7 +107,7 @@
 	tabindex="-1"
 	role="dialog"
 	aria-label={`Details for ${title}`}
-	class="fixed bottom-0 right-0 top-0 z-40 flex w-[min(460px,100vw)] flex-col border-l border-sc-line2 bg-sc-panel shadow-[-24px_0_48px_rgba(0,0,0,0.45)] outline-none"
+	class="peek fixed bottom-0 right-0 top-0 z-40 flex w-[min(500px,100vw)] flex-col border-l border-sc-line2 shadow-[-24px_0_48px_rgba(0,0,0,0.45)] outline-none"
 	data-testid="forge-peek"
 >
 	<header class="grid gap-2 border-b border-sc-line px-4 pb-3 pt-3.5">
@@ -131,10 +131,10 @@
 		</div>
 	</header>
 
-	<div class="min-h-0 flex-1 overflow-y-auto">
+	<div class="content min-h-0 flex-1 overflow-y-auto">
 		{#if bucket === 'trash'}
 			<section class="grid gap-1.5 border-b border-sc-line px-4 py-3">
-				<h3 class="m-0 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Why it was archived</h3>
+				<h3>Why it was archived</h3>
 				{#if cause}
 					<div class="flex flex-wrap items-center gap-2">
 						<span class={`rounded-full border px-2 py-px text-[12px] font-medium ${CAUSES[cause.key].merit ? TONE_PILL.fail : TONE_PILL.caution}`}>{cause.label}</span>
@@ -157,7 +157,7 @@
 			</section>
 		{:else}
 			<section class="grid gap-1.5 border-b border-sc-line px-4 py-3">
-				<h3 class="m-0 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Where it stands</h3>
+				<h3>Where it stands</h3>
 				{#if !entry && explainLoading}
 					<div class="grid gap-1.5" aria-busy="true">
 						<span class="h-4 w-40 animate-pulse rounded bg-sc-raise/70"></span>
@@ -193,7 +193,7 @@
 
 			{#if entry && entry.blockers.length > 0}
 				<section class="grid gap-1.5 border-b border-sc-line px-4 py-3">
-					<h3 class="m-0 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">What's in the way</h3>
+					<h3>What's in the way</h3>
 					<ul class="m-0 grid list-none gap-1.5 p-0">
 						{#each entry.blockers as blocker, i (i)}
 							<li class="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-2">
@@ -210,7 +210,7 @@
 
 			{#if steps.length > 0}
 				<section class="grid gap-1.5 border-b border-sc-line px-4 py-3">
-					<h3 class="m-0 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Paper → live checklist</h3>
+					<h3>Paper → live checklist</h3>
 					<ul class="m-0 grid list-none gap-1.5 p-0">
 						{#each steps as step (step.name)}
 							{@const extra = stepExtra(step.extra)}
@@ -233,7 +233,7 @@
 
 			{#if forward}
 				<section class="grid gap-1.5 border-b border-sc-line px-4 py-3">
-					<h3 class="m-0 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">{forward.book === 'live' ? 'Live results (wallet $)' : forward.multiCoin ? `Paper results, all ${forward.multiCoin.coins.length} coins (paper book)` : 'Paper results (paper book)'}</h3>
+					<h3>{forward.book === 'live' ? 'Live results (wallet $)' : forward.multiCoin ? `Paper results, all ${forward.multiCoin.coins.length} coins (paper book)` : 'Paper results (paper book)'}</h3>
 					<div class="grid grid-cols-4 gap-2">
 						<div><span class="block text-[10.5px] text-sc-ink3">Realized</span><b class={`font-plex-mono text-[13px] font-medium ${signClass(forward.pnlUsd)}`}>{forward.coverage || fmtUsd(forward.pnlUsd, forward.book === 'live' ? 2 : 0)}</b></div>
 						<div><span class="block text-[10.5px] text-sc-ink3">Closed</span><b class="font-plex-mono text-[13px] font-medium text-sc-ink">{forward.closed}</b></div>
@@ -251,7 +251,7 @@
 
 			{#if entry && (tests.length > 0 || gauntlet || entry.evidence?.last_backtest_at || entry.last_rejection)}
 				<section class="grid gap-1.5 border-b border-sc-line px-4 py-3">
-					<h3 class="m-0 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Evidence</h3>
+					<h3>Evidence</h3>
 					<dl class="m-0 grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 text-[12px]">
 						{#if entry.evidence?.last_backtest_at}
 							<dt class="text-sc-ink3">Last backtest</dt><dd class="m-0 text-right text-sc-ink2">{ago(entry.evidence.last_backtest_at, now)}</dd>
@@ -286,9 +286,9 @@
 		{/if}
 
 		<section class="grid gap-2 px-4 py-3">
-			<h3 class="m-0 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Backtest (full window)</h3>
+			<h3>Backtest (full window)</h3>
 			{#if row.has_backtest_results || row.sharpe_ratio !== null}
-				<div class="grid grid-cols-2 gap-x-4 gap-y-1.5">
+				<div class="backtest grid grid-cols-2 gap-x-4 gap-y-1.5">
 					{#each metrics as metric (metric.label)}
 						<div class="flex items-baseline justify-between gap-2 border-b border-sc-line/60 pb-1 text-[12px]">
 							<span class="text-sc-ink3">{metric.label}</span>
@@ -305,3 +305,28 @@
 		</section>
 	</div>
 </div>
+
+<style>
+	.peek {
+		--panel: #101824; --line: #253146;
+		background: #0b1018; color: #e9f1fe; border-color: var(--line); font-size: 14px;
+		overflow-wrap: anywhere; font-variant-numeric: tabular-nums; overflow-y: auto;
+	}
+	header { padding: 16px 18px; background: var(--panel); border-color: var(--line); gap: 10px; flex-shrink: 0; }
+	h2 { font-size: 20px; letter-spacing: -.4px; }
+	h3 { margin: 0 0 3px; font-weight: 550; font-size: 14px; }
+	header button[aria-label="Close details"] { font-size: 21px; border: 1px solid var(--line); border-radius: 7px; }
+	header button:first-child { color: #07182c; background: #92c5ff; font-size: 13px; font-weight: 550; padding: 8px 12px; border-radius: 8px; }
+	header button:first-child:hover { background: #b4d8ff; }
+	.content { padding: 14px; min-height: 140px; }
+	.content section { gap: 8px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); padding: 14px; }
+	.content section + section { margin-top: 10px; }
+	.peek .text-sc-ink3 { color: #a4b5cc; }
+	.peek .text-\[11px\] { font-size: 12px; }
+	.content .text-\[12px\] { font-size: 13px; }
+	.peek button:focus-visible { outline: 2px solid #8dbfff; outline-offset: 2px; }
+	@media (max-width: 460px) {
+		.content { padding: 10px; }
+		.backtest { grid-template-columns: 1fr; }
+	}
+</style>

@@ -17,11 +17,11 @@
 	let open: Record<string, boolean> = {};
 
 	$: saved = $agentsConfig.enabledKeys;
-	$: if (pending === null && !$agentsConfig.loading) pending = new Set(saved);
 	$: current = pending ?? saved;
 	$: added = [...current].filter((key) => !saved.has(key));
 	$: removed = [...saved].filter((key) => !current.has(key));
 	$: dirty = added.length + removed.length > 0;
+	$: canSave = dirty && !saving && !refreshing && !$agentsConfig.loading && !$agentsConfig.error;
 	$: onDirtyChange?.(dirty);
 	$: usage = routing ? modelUsage(routing.draft, routing.agents) : new Map<string, string[]>();
 	$: words = search.toLowerCase().trim().split(/\s+/).filter(Boolean);
@@ -52,11 +52,15 @@
 		routing = { agents: snapshot.agents, draft: snapshot.draft };
 	});
 
+	function setPending(next: Set<string>) {
+		pending = !saving && next.size === saved.size && [...next].every(key => saved.has(key)) ? null : next;
+	}
+
 	function toggle(key: string) {
 		const next = new Set(current);
 		if (next.has(key)) next.delete(key);
 		else next.add(key);
-		pending = next;
+		setPending(next);
 	}
 
 	function setGroup(options: ForvenAgentModelOption[], on: boolean) {
@@ -65,15 +69,17 @@
 			if (on) next.add(option.key);
 			else next.delete(option.key);
 		}
-		pending = next;
+		setPending(next);
 	}
 
 	async function save() {
-		if (!dirty) return;
+		if (!canSave || !pending) return;
+		const submitted = pending;
 		saving = true;
 		try {
-			await updateSettingsSection('agent-model-keys', { agent_model_keys: [...current] });
-			agentsConfig.setEnabledKeys(new Set(current));
+			await updateSettingsSection('agent-model-keys', { agent_model_keys: [...submitted] });
+			agentsConfig.setEnabledKeys(submitted);
+			if (pending === submitted) pending = null;
 			addToast('Shortlist saved.', 'success');
 		} catch (error) {
 			addToast(error instanceof Error ? error.message : 'Could not save the shortlist.', 'error');
@@ -105,20 +111,24 @@
 		</div>
 		<div class="flex flex-wrap items-center gap-2">
 			<input type="search" class="w-60 rounded-md border border-sc-line2 bg-sc-bg px-2.5 py-1 text-[12px] text-sc-ink outline-none placeholder:text-sc-ink4 focus:border-sc-ink4" placeholder="Find a model or provider…" bind:value={search} aria-label="Find a model" />
-			<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:border-sc-ink hover:text-sc-ink disabled:opacity-40" disabled={refreshing} title="Ask every connected provider for its current model list" on:click={refresh}>{refreshing ? 'Refreshing…' : 'Refresh model lists'}</button>
+			<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:border-sc-ink hover:text-sc-ink disabled:opacity-40" disabled={refreshing || saving} title="Ask every connected provider for its current model list" on:click={refresh}>{refreshing ? 'Refreshing…' : 'Refresh model lists'}</button>
 		</div>
 	</section>
 
-	{#if stranded.length > 0}
+	{#if $agentsConfig.error}
+		<p role="alert" class="m-0 rounded-md border border-sc-line bg-sc-panel px-3.5 py-2 text-[12px] text-[#f2956f]">Could not verify the current shortlist. {$agentsConfig.error}</p>
+	{/if}
+
+	{#if stranded.length > 0 && !$agentsConfig.error}
 		<p class="m-0 flex flex-wrap items-center justify-between gap-2 rounded-md border border-sc-line bg-sc-panel px-3.5 py-2 text-[12px] text-sc-ink3">
 			<span>{stranded.length} shortlisted model{stranded.length === 1 ? '' : 's'} belong{stranded.length === 1 ? 's' : ''} to providers that are not connected, so no picker shows {stranded.length === 1 ? 'it' : 'them'}.</span>
-			<button type="button" class="rounded border border-sc-line2 px-2 py-0.5 text-[11.5px] text-sc-ink2 hover:text-sc-ink" on:click={() => { const next = new Set(current); for (const key of stranded) next.delete(key); pending = next; }}>Remove them</button>
+			<button type="button" class="rounded border border-sc-line2 px-2 py-0.5 text-[11.5px] text-sc-ink2 hover:text-sc-ink" on:click={() => setPending(new Set([...current].filter(key => !stranded.includes(key))))}>Remove them</button>
 		</p>
 	{/if}
 
 	{#if $agentsConfig.loading && groups.length === 0}
 		<div class="grid gap-2">{#each [0, 1, 2] as i (i)}<div class="h-10 animate-pulse rounded-md bg-sc-raise/60"></div>{/each}</div>
-	{:else if groups.length === 0}
+	{:else if groups.length === 0 && !$agentsConfig.error}
 		<p class="m-0 rounded-md border border-sc-line bg-sc-panel px-3.5 py-5 text-center text-[12.5px] text-sc-ink2">Connect a provider first; its models show up here.</p>
 	{:else}
 		{#each groups as group (group.provider)}
@@ -167,8 +177,8 @@
 		<div class="sticky bottom-0 z-10 flex flex-wrap items-center justify-between gap-2 rounded-md border border-sc-line2 bg-sc-panel2 px-3.5 py-2.5 shadow-2xl" data-testid="setup-shortlist-save">
 			<span class="text-[12.5px] text-sc-ink">{added.length ? `${added.length} to add` : ''}{added.length && removed.length ? ' · ' : ''}{removed.length ? `${removed.length} to remove` : ''}</span>
 			<div class="flex gap-2">
-				<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:text-sc-ink disabled:opacity-40" disabled={saving} on:click={() => (pending = new Set(saved))}>Discard</button>
-				<button type="button" class="rounded-md bg-sc-ink px-3 py-1 text-[12px] font-medium text-black hover:bg-white disabled:opacity-40" disabled={saving} on:click={save}>{saving ? 'Saving…' : 'Save shortlist'}</button>
+				<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:text-sc-ink disabled:opacity-40" disabled={saving} on:click={() => (pending = null)}>Discard</button>
+				<button type="button" class="rounded-md bg-sc-ink px-3 py-1 text-[12px] font-medium text-black hover:bg-white disabled:opacity-40" disabled={!canSave} on:click={save}>{saving ? 'Saving…' : 'Save shortlist'}</button>
 			</div>
 		</div>
 	{/if}

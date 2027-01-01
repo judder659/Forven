@@ -3,8 +3,9 @@
 	import { discoveriesHref, label, missionHref, sourceLabel, timestamp } from '../missions/display';
 
 	export let item: ResearchFinding;
-	export let view: 'history' | 'preview' | 'detail';
+	export let view: 'history' | 'preview' | 'detail' | 'related';
 	export let missionId: string | null;
+	export let through = '';
 </script>
 
 <article class="grid min-w-0 gap-2 p-4" data-testid="comparison-record">
@@ -12,6 +13,9 @@
 		<span class="rounded-full border border-sc-line2 bg-sc-raise px-2 py-0.5 text-sc-ink">{label(item.conclusion)}</span>
 		<span>{item.subject === 'setting' ? 'Settings replay' : 'Strategy'} · {sourceLabel(item.source)}</span>
 		<span>Measured {timestamp(item.measured_at)} · Version {item.version}</span>
+		{#if item.correction_reason}
+			<span class="text-[#e7b24a]">Flagged for correction · {label(item.correction_reason)}</span>
+		{/if}
 		{#if view === 'preview'}<span class="text-sc-accent">{item.previous_id ? 'Updated version' : 'New result'}</span>{/if}
 	</div>
 	<h3 class="max-w-[85ch] text-[14px] font-semibold text-sc-ink">
@@ -19,7 +23,7 @@
 		<span>{item.claim}</span>
 	</h3>
 	<p class="max-w-[96ch]">{item.summary}</p>
-	{#if view === 'detail'}
+	{#if view === 'detail' || view === 'related'}
 		<dl class="my-1 grid min-w-0 gap-x-4 gap-y-1 text-sc-ink2 sm:grid-cols-[auto_minmax(0,1fr)]">
 			<dt class="text-sc-ink3">Control</dt><dd>{item.control}</dd>
 			<dt class="text-sc-ink3">Scope</dt><dd>{item.scope}</dd>
@@ -60,11 +64,14 @@
 		<p class="text-xs text-sc-ink3">{item.scope}</p>
 	{/if}
 	<div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
-		{#if view === 'history'}
-			<a class="py-1 text-sc-accent underline" href={discoveriesHref(missionId, item.id)}>View details</a>
+		{#if view === 'history' || view === 'related'}
+			<a class="py-1 text-sc-accent underline"
+				href={discoveriesHref(missionId, item.id) + (through ? '&savedThrough=' + encodeURIComponent(through) : '')}>
+				{view === 'related' ? 'View related result' : 'View details'}
+			</a>
 		{/if}
 		<a class="py-1 text-sc-accent underline" href={missionHref(item.mission_id)}>Open mission</a>
-		{#if view !== 'detail'}
+		{#if view === 'history' || view === 'preview'}
 			<span class="text-sc-ink3">Revision {item.revision} · {item.evidence_ids.length} evidence records</span>
 		{/if}
 	</div>

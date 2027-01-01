@@ -67,7 +67,7 @@ function toLeg(position: PaperPosition, primary: boolean): Leg | null {
  * once; the backend's manual controls act on `position` (else the first of
  * `positions`), so that leg comes first and is marked primary.
  */
-export function legsOf(session: PaperTradingSession | null | undefined): Leg[] {
+export function legsOf(session: PaperTradingSession | null | undefined, mode?: DeskMode): Leg[] {
 	if (!session) return [];
 	const raw: PaperPosition[] = [];
 	if (session.position) raw.push(session.position);
@@ -76,6 +76,9 @@ export function legsOf(session: PaperTradingSession | null | undefined): Leg[] {
 	}
 	const legs: Leg[] = [];
 	for (const position of raw) {
+		// Demotion can leave an open exchange position on a paper strategy.
+		// Preserve the backend's primary identity when excluding it from the simulation.
+		if (mode === 'paper' && position.execution_type === 'live') continue;
 		// A malformed first leg cannot transfer action ownership to another asset.
 		const leg = toLeg(position, position === raw[0]);
 		if (leg) legs.push(leg);

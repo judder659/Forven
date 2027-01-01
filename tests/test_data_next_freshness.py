@@ -922,6 +922,33 @@ def test_venues_shape(client, env):
     assert okx["status"] == "healthy" and okx["last_success_at"].endswith("Z")
 
 
+@pytest.mark.parametrize(("enabled", "last_status", "expected"), [
+    (1, "failed", "degraded"), (1, " TIMEOUT ", "degraded"), (1, "ERROR", "degraded"),
+    (1, " OK ", "healthy"), (0, "error", "unknown"),
+])
+def test_venue_health_uses_enabled_scheduler_outcomes(forven_db, monkeypatch, enabled, last_status, expected):
+    from forven.api_domains import data_sla
+    from forven.db import get_db
+
+    empty = {"last_success_at": None, "last_failure_at": None, "consecutive_failures": 0, "last_error": None}
+    monkeypatch.setattr(data_sla.collector, "load_venue_health", lambda: {})
+    monkeypatch.setattr(data_sla, "_telemetry", lambda: {})
+    monkeypatch.setattr(data_sla, "_binance_vision", lambda: dict(empty))
+    monkeypatch.setattr(data_sla, "_liquidation_status", lambda: dict(empty))
+    monkeypatch.setattr(data_sla, "_binance_breaker_open", lambda: False)
+    with get_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO scheduler_jobs (id, name, enabled, schedule_type, schedule_expr, command, "
+            "last_run_at, last_status, last_error) VALUES ('forven-data-hl-venue-collect', 'Collect', ?, "
+            "'interval', '300000', 'collect', '2026-12-31T13:00:00Z', ?, ?)",
+            (enabled, last_status, "0 eligible of 18 scanned" if expected == "healthy" else "Gathering failed"),
+        )
+
+    venue = next(item for item in data_sla.get_venues()["venues"] if item["venue"] == "hyperliquid")
+    assert venue["status"] == expected
+    assert venue["last_error"] == ("Gathering failed" if expected == "degraded" else None)
+
+
 def test_refresh_endpoint_queues_one_user_job(client, env):
     btc = _live_setup(env)
     key = {"symbol": "BTC-USDT", "timeframe": "1h", "stream": "ohlcv", "venue": "canonical"}
@@ -1099,3 +1126,63 @@ def test_upgrade_keeps_operator_job_settings(forven_db):
         collector = conn.execute("SELECT enabled FROM scheduler_jobs WHERE id = 'forven-data-sla-collector'").fetchone()
     assert (custom["enabled"], custom["schedule_expr"]) == (0, "987654")
     assert collector is not None
+
+
+def test_rectified_series_never_stays_in_breach_from_stale_verdict(tmp_path):
+    """If the file on disk was updated after the collector verdict was cached,
+    catalog_index.build_row recomputes SLA from the fresh file instead of
+    copying the stale Breach verdict."""
+    from forven.dataeng import catalog_index, lake
+
+    now = pd.Timestamp("2026-12-30T18:00:00Z")
+    stale_ms = int((now - pd.Timedelta(days=10)).timestamp() * 1000)
+    fresh_ms = int((now - pd.Timedelta(hours=1)).timestamp() * 1000)
+    p = tmp_path / "BTC-USDT" / "1h.parquet"
+
+    stale_file = lake.SeriesFile(
+        stream="ohlcv", venue="canonical", symbol="BTC-USDT", timeframe="1h",
+        path=p, tail_path=None, rows=100, first_ms=stale_ms - 100 * 3_600_000,
+        last_ms=stale_ms, size_bytes=1024, mtime=1.0, source="binance", market="perp",
+    )
+    fresh_file = lake.SeriesFile(
+        stream="ohlcv", venue="canonical", symbol="BTC-USDT", timeframe="1h",
+        path=p, tail_path=None, rows=340, first_ms=stale_ms - 100 * 3_600_000,
+        last_ms=fresh_ms, size_bytes=4096, mtime=2.0, source="binance", market="perp",
+    )
+    policy = sla.policy_from_settings({})
+    stale_verdict = collector.SeriesRow(
+        stream="ohlcv", venue="canonical", symbol="BTC-USDT", timeframe="1h",
+        tier="live",
+        sla=sla.assess(stale_ms, "1h", "live", now=now, policy=policy),
+        file=stale_file,
+    )
+    assert stale_verdict.state == "breach"
+
+    row = catalog_index.build_row(
+        fresh_file,
+        consumers=catalog_index.SeriesConsumerInfo("live", [], [], [], False),
+        policy=policy,
+        frozen={},
+        quality_row=None,
+        registry={},
+        asset_memo={},
+        now=now,
+        verdict=stale_verdict,
+    )
+    assert row["sla"]["state"] == "fresh"
+
+
+def test_note_series_rectified_clears_backoff_and_auto_freeze(env):
+    sid = collector.series_id("ohlcv", "canonical", "BTC-USDT", "1h")
+    manual_sid = collector.series_id("ohlcv", "canonical", "ETH-USDT", "1h")
+
+    collector._save_series_state({sid: {"strikes": 3, "retry_at": "2099-01-01T00:00:00Z", "last_error": "no data"}})
+    collector.set_frozen([sid], frozen=True, reason="no newer data after 3 attempts", manual=False)
+    collector.set_frozen([manual_sid], frozen=True, reason="frozen by user", manual=True)
+
+    collector.note_series_rectified(sid)
+    collector.note_series_rectified(manual_sid)
+
+    assert sid not in collector._load_series_state()
+    assert sid not in collector.load_frozen()
+    assert manual_sid in collector.load_frozen()  # manual freeze is preserved

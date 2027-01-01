@@ -1765,6 +1765,25 @@ def _stop_account(testnet: bool) -> str | None:
         return None
 
 
+def manual_netted_evidence(result: dict, account: str | None, testnet: bool) -> dict:
+    """Keep the filled IOC evidence on manual closes, including nested receipts."""
+    from forven.execution_results import netted_close_metadata
+
+    if not result.get("netting") or not account or _stop_account(testnet) != account:
+        return {}
+    evidence = netted_close_metadata(result, account)
+    legs = result.get("maker_close_legs")
+    if legs:
+        if (not isinstance(legs, list) or len(legs) != 1 or not isinstance(legs[0], dict)
+                or legs[0].get("phase") != "ioc" or not legs[0].get("oid")):
+            evidence["netting_ambiguous_order"] = True
+        else:
+            oid = str(legs[0]["oid"])
+            if evidence.setdefault("exit_exchange_order_id", oid) != oid:
+                evidence["netting_ambiguous_order"] = True
+    return evidence
+
+
 def _stop_account_changed(stop: dict | None, testnet: bool, account: str | None) -> bool:
     if not stop or not stop.get("oid"):
         return False

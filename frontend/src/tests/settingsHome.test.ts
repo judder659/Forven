@@ -98,6 +98,29 @@ describe('SettingsHome', () => {
 	});
 
 	it.each([
+		{ savedTestnet: true, mainnet: true, armed: true, status: 'Mainnet · armed', note: 'Mainnet can use real funds.' },
+		{ savedTestnet: true, mainnet: true, armed: false, status: 'Mainnet', note: 'New Mainnet entries are blocked until armed' },
+		{ savedTestnet: true, mainnet: true, armed: 'false', status: 'Mainnet', note: 'Arming status unknown' },
+		{ savedTestnet: false, mainnet: false, armed: true, status: 'Testnet · simulated', note: 'simulated funds' },
+		{ savedTestnet: true, mainnet: 'false', armed: true, status: 'Unknown', note: 'Check the network' },
+		{ savedTestnet: true, mainnet: undefined, armed: false, status: 'Unknown', note: 'Check the network' },
+	])('shows $status for effective mainnet=$mainnet and arming=$armed', async ({ savedTestnet, mainnet, armed, status, note }) => {
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		const settings = {
+			exchange: 'hyperliquid', trading_mode: 'paper', hyperliquid_testnet: savedTestnet, mainnet_armed: armed,
+			risk_effective: mainnet === undefined ? undefined : { on_mainnet: mainnet },
+		};
+		instance = mount(SettingsHome, { target, props: { settings } });
+		await flush();
+		const tile = target.querySelector('[data-testid="home-network"]');
+		expect(tile?.textContent?.trim()).toBe(status);
+		expect(tile?.closest('button')?.textContent).toContain(note);
+		expect(settings.hyperliquid_testnet).toBe(savedTestnet);
+		if (savedTestnet) expect(target.textContent).toContain('0 issues');
+	});
+
+	it.each([
 		[undefined, 'Unknown'],
 		[false, 'Not tripped'],
 		[true, 'TRIPPED'],

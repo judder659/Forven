@@ -1,5 +1,8 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy, onMount, tick } from 'svelte';
+	import { parseUtc, shortDateTime } from '$lib/utils/forge/time';
+	import { ApiError } from '$lib/api/core';
+	import AgentIcon from '../agents/AgentIcon.svelte';
 	import { createRealtimeRefresh, type RealtimeRefreshController } from '$lib/utils/realtime';
 	import { dialogFocus } from '$lib/utils/dialogFocus';
 	import { beforeNavigate } from '$app/navigation';
@@ -24,6 +27,8 @@
 	let draft = '';
 	let saving = false;
 	let originalBody = '';
+	let query = '';
+	let editor: HTMLTextAreaElement;
 	let originalRevision: string | undefined;
 	let historyError = false;
 	let requestRevision = 0;
@@ -36,8 +41,7 @@
 		if (navigation.willUnload || saving || !confirm('Discard your unsaved working notes and leave?')) navigation.cancel();
 	});
 
-	// In-page confirm dialog (replaces window.confirm so the prompt is themed
-	// and testable rather than a native browser modal).
+	// Saving, clearing and restoring all replace the full note.
 	let confirmMessage = '';
 	let confirmResolve: ((ok: boolean) => void) | null = null;
 
@@ -55,30 +59,39 @@
 		if (resolve) resolve(ok);
 	}
 
-	$: charCount = Array.from(draft).length;
+	$: charCount = editing ? Array.from(draft).length : state?.char_count ?? 0;
 	$: cap = state?.cap ?? 2000;
 	$: pct = cap === 0 ? 0 : Math.min(100, (charCount / cap) * 100);
 	$: overCap = charCount > cap;
-	$: barClass =
-		pct >= 80
-			? 'bg-[#e5574f]'
-			: pct >= 60
-				? 'bg-[#e7b24a]'
-				: 'bg-[#3cc48f]';
 
-	const PRIMARY =
-		'rounded-md bg-sc-ink px-3 py-1.5 text-[12px] font-medium text-sc-bg hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40';
-	const BUTTON =
-		'rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 transition-colors hover:border-sc-ink hover:text-sc-ink disabled:cursor-not-allowed disabled:opacity-50';
-	const BADGE = 'rounded border px-1.5 py-px font-plex-cond text-[10.5px] font-medium uppercase tracking-[0.06em]';
-	const EXCERPT = 'min-w-0 rounded border border-sc-line bg-sc-bg p-1.5';
-	const EXCERPT_LABEL = 'mb-1 block font-plex-cond text-[10.5px] uppercase tracking-[0.08em] text-sc-ink3';
-	const EXCERPT_PRE = 'm-0 whitespace-pre-wrap break-words font-plex-mono text-[11.5px] text-sc-ink';
+	// Capture the matched text for highlighting while keeping every character
+	// of the notes literal. Search only the excerpts returned by this profile.
+	$: needle = query.trim();
+	$: matcher = needle ? new RegExp('(' + needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'iu') : null;
+	$: current = matcher ? (state?.body ?? '').split(matcher) : [state?.body ?? ''];
+	$: visible = history.filter(row => !matcher || [
+		row.mutated_by, row.before_excerpt, row.after_excerpt, changeLabel(row)
+	].some(value => value && matcher.test(value)));
 
-	function mutationClass(type: string | null | undefined): string {
-		if (type === 'add') return `${BADGE} border-[#3cc48f]/40 bg-[#3cc48f]/10 text-[#3cc48f]`;
-		if (type === 'remove') return `${BADGE} border-[#e5574f]/40 bg-[#e5574f]/10 text-[#f2956f]`;
-		return `${BADGE} border-sc-line2 bg-sc-raise text-sc-ink2`;
+	function changeLabel(row: BrainMemoryHistoryRow): string {
+		if (row.mutation_type === 'add') return 'Added';
+		if (row.mutation_type === 'remove') return 'Removed';
+		return row.after_excerpt === '' ? 'Cleared' : 'Replaced';
+	}
+
+	function hideIfDenied(error: unknown) {
+		if (!(error instanceof ApiError && [401, 403].includes(error.status))) return false;
+		history = [];
+		state = null;
+		query = '';
+		editing = false;
+		draft = '';
+		originalBody = '';
+		originalRevision = undefined;
+		saveError = '';
+		toast = '';
+		resolveConfirm(false);
+		return true;
 	}
 
 	function showToast(message: string) {
@@ -95,6 +108,11 @@
 		try {
 			const [notes, changes] = await Promise.allSettled([getBrainMemory(), getBrainMemoryHistory(20)]);
 			if (request !== requestRevision || disposed) return;
+			if ((notes.status === 'rejected' && hideIfDenied(notes.reason)) ||
+				(changes.status === 'rejected' && hideIfDenied(changes.reason))) {
+				error = 'Sign in to read working notes.';
+				return;
+			}
 			historyError = changes.status === 'rejected';
 			if (changes.status === 'fulfilled') history = changes.value.history;
 			if (notes.status === 'rejected') throw notes.reason;
@@ -113,10 +131,13 @@
 		saveError = '';
 	}
 
-	function startEdit() {
+	async function startEdit() {
 		reviewLatest();
+		query = '';
 		draft = originalBody;
 		editing = true;
+		await tick();
+		editor?.focus();
 	}
 
 	function cancelEdit() {
@@ -142,13 +163,14 @@
 		await commit(body, `Replace the current working notes with your draft? (${charCount} of ${cap} characters)`, 'Working notes saved.');
 	}
 
-	async function commit(body: string, prompt: string, success: string) {
-		if (!state || error || saving || confirmResolve || conflict || disposed) return;
+	async function commit(body: string, prompt: string, success: string, restoring = false) {
+		if (!state?.revision || error || saving || confirmResolve || conflict || disposed || Array.from(body).length > cap) return;
 		const revision = state.revision;
 		const previous = state.body;
 		const fromDraft = editing;
 		const confirmed = await askConfirm(prompt);
 		if (!confirmed || error || disposed || fromDraft !== editing || (fromDraft && body !== draft)) return;
+		if (Array.from(body).length > cap || (restoring && historyError)) return;
 		if (revision !== state?.revision || previous !== state?.body) {
 			saveError = 'The notes changed during confirmation. Review the current version and try again.';
 			return;
@@ -165,6 +187,11 @@
 			showToast(success);
 			await refresh();
 		} catch (e) {
+			if (disposed) return;
+			if (hideIfDenied(e)) {
+				error = 'Sign in to edit working notes.';
+				return;
+			}
 			const msg = e instanceof Error ? e.message : String(e);
 			saveError = msg.includes('memory_cap_exceeded') ? `Shorten the draft to ${cap} characters before saving.` : `Could not save. ${msg}`;
 			if (!disposed) await refresh();
@@ -175,8 +202,8 @@
 
 	function formatTimestamp(value: string | null | undefined): string {
 		if (!value) return '—';
-		const dt = new Date(value);
-		return Number.isNaN(dt.getTime()) ? value : dt.toLocaleString();
+		const stamp = parseUtc(value);
+		return stamp === null ? value : new Date(stamp).toLocaleString();
 	}
 
 	onMount(() => {
@@ -197,156 +224,229 @@
 	});
 </script>
 
-<div class="flex flex-col gap-4 [overflow-wrap:anywhere]">
-	<p class="m-0 rounded-md border border-sc-line bg-sc-panel px-3 py-2 text-xs leading-relaxed text-sc-ink2">
-		Working Notes carry the current focus and blockers into each Brain cycle. Manage longer-term memory in
-		<a href="/agents" class="underline">Agents</a>. History stores short excerpts. Only complete notes can be restored.
-	</p>
-	{#if saveError && !editing}<p role="alert" class="text-sm text-red-400">{saveError}</p>{/if}
+{#snippet highlight(parts: string[])}
+	{#each parts as part, index}{#if index % 2}<mark>{part}</mark>{:else}{part}{/if}{/each}
+{/snippet}
+
+<div class="notes">
 	{#if loading}
-		<div class="text-[13px] text-sc-ink3">Loading memory…</div>
+		<p role="status">Reading working notes…</p>
 	{/if}
 	{#if error}
-		<div class="rounded-md border border-[#e5574f]/40 bg-[#e5574f]/10 px-3 py-2 text-[12.5px] text-[#f2956f]" role="alert">
-			<strong class="font-medium">{state ? 'Working notes may be out of date.' : 'Could not load working notes.'}</strong>
-			{error}
-			<button class="ml-2 underline transition-colors hover:text-sc-ink" type="button" on:click={() => refresh(false)}>retry</button>
+		<div class="notice" role="alert">
+			{#if state}Working notes may be out of date.{/if} {error}
+			<button type="button" class="link" on:click={() => refresh()}>Retry</button>
 		</div>
 	{/if}
-	{#if state}
-		{#if historyError}
-			<div class="text-xs text-[#e7b24a]" role="status">
-				Change history is unavailable. <button type="button" class="underline" on:click={() => void refresh()}>Retry history</button>
-			</div>
-		{/if}
-		<div class="flex flex-wrap gap-x-6 gap-y-1 text-[12.5px] text-sc-ink2">
-			<span>Updated by <strong class="font-medium text-sc-ink">{state.updated_by ?? '—'}</strong></span>
-			<span>at {formatTimestamp(state.updated_at)}</span>
-			<span class="font-plex-mono text-[12px]">{state.char_count} / {state.cap} chars</span>
-		</div>
 
-		{#if editing}
-			{#if conflict}
-				<section class="grid gap-2 rounded-md border border-[#e7b24a]/40 p-3 text-[13px]" role="alert">
-					<p class="m-0 text-[#e7b24a]">Working notes changed while you were editing. Review the latest version below and merge any changes into your draft.</p>
-					<pre class={EXCERPT_PRE}>{state.body || 'The notes were cleared.'}</pre>
-					<button type="button" class={BUTTON} on:click={reviewLatest}>I reviewed the latest notes</button>
-				</section>
+	{#if state}
+		<div class="tools">
+			<p>Brain reads these notes at the start of each cycle. <a href="/agents?agent=brain">Agent memory →</a></p>
+			{#if !editing}
+				<label class="search">
+					<svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+						<circle cx="10" cy="10" r="7" /><path d="m15 15 6 6" />
+					</svg>
+					<input type="search" placeholder="Search notes and changes" aria-label="Search notes and changes" bind:value={query} />
+				</label>
 			{/if}
-			<div class="flex flex-col gap-2 rounded-md border border-sc-line bg-sc-panel p-3.5">
-				<textarea
-					class="w-full resize-y rounded-md border border-sc-line2 bg-sc-bg p-3 font-plex-mono text-[13px] text-sc-ink outline-none placeholder:text-sc-ink4 focus:border-sc-ink4 disabled:opacity-60"
-					bind:value={draft}
-					rows="14"
-					aria-label="Working notes draft"
-					placeholder="Brain operational notes…"
-					disabled={saving}
-				></textarea>
-				<div class="flex items-center gap-3">
-					<div class="h-1.5 flex-1 overflow-hidden rounded-full bg-sc-raise">
-						<div class="h-full transition-[width] duration-100 {barClass}" style="width: {Math.min(100, pct)}%"></div>
+		</div>
+		<div class="workspace">
+			<section class="panel current" aria-label="Current working notes">
+				<header>
+					<div class="min-w-0">
+						<h2>{editing ? 'Edit notes' : 'Current notes'}</h2>
+						{#if state.updated_at || state.updated_by}
+							<p>Updated{state.updated_by ? ' by ' + state.updated_by : ''}{#if state.updated_at}{' · '}<time title={formatTimestamp(state.updated_at)}>{shortDateTime(state.updated_at)}</time>{/if}</p>
+						{/if}
 					</div>
-					<span
-						class="min-w-[80px] text-right font-plex-mono text-[12px] {overCap ? 'font-semibold text-[#f2956f]' : 'text-sc-ink2'}"
-					>
-						{charCount} / {cap}
-					</span>
-				</div>
-				{#if saveError}
-					<div class="rounded-md border border-[#e5574f]/40 bg-[#e5574f]/10 px-3 py-1.5 text-[12.5px] text-[#f2956f]" role="alert">{saveError}</div>
-				{/if}
-				<div class="mt-1 flex flex-wrap gap-2">
-					<button
-						type="button"
-						class={PRIMARY}
-						on:click={save}
-						disabled={saving || overCap || conflict || Boolean(error)}
-					>
-						{saving ? 'Saving…' : 'Save'}
-					</button>
-					<button type="button" class={BUTTON} on:click={cancelEdit} disabled={saving}>Cancel</button>
-				</div>
-			</div>
-		{:else}
-			<div class="flex flex-col gap-2">
-				{#if state.body}
-					<pre class="m-0 whitespace-pre-wrap break-words rounded-md border border-sc-line bg-sc-panel p-3.5 font-plex-mono text-[13px] leading-relaxed text-sc-ink">{state.body}</pre>
+					{#if !editing}
+						<div class="actions">
+							<button type="button" class="outline-btn" title="Refresh" aria-label="Refresh" disabled={saving} on:click={() => refresh()}><AgentIcon name="refresh" /></button>
+							<button type="button" class="primary" on:click={startEdit} disabled={saving || !!error || !state.revision}>Edit</button>
+						</div>
+					{:else if dirty}
+						<span>Unsaved changes</span>
+					{/if}
+				</header>
+
+				{#if editing}
+					{#if conflict}
+						<div class="notice" role="alert">
+							<p>Working notes changed while you were editing. Review the latest version and merge any changes into your draft.</p>
+							<p class="copy">{state.body || 'The notes were cleared.'}</p>
+							<button type="button" class="link" on:click={reviewLatest}>I reviewed the latest notes</button>
+						</div>
+					{/if}
+					<textarea
+						bind:this={editor}
+						bind:value={draft}
+						rows="13"
+						aria-label="Working notes draft"
+						aria-invalid={overCap}
+						placeholder="What should Brain keep in mind next cycle?"
+						disabled={saving}
+					></textarea>
+				{:else if state.body}
+					{#if needle}
+						<p role="status">{(current.length - 1) / 2} {current.length === 3 ? 'match' : 'matches'} in current notes</p>
+					{/if}
+					<div class="copy" data-testid="current-notes">{@render highlight(current)}</div>
 				{:else}
-					<p class="m-0 text-[13px] text-sc-ink3">Brain memory is empty.</p>
+					<p class="empty">No working notes yet. Choose Edit to add a focus or blocker for the next cycle.</p>
 				{/if}
-				<div class="mt-1 flex flex-wrap gap-2">
-					<button type="button" class={PRIMARY} on:click={startEdit} disabled={saving || !!error}>Edit</button>
-					{#if state.body}
-						<button type="button" class="terminal-button-danger" disabled={saving || !!error || !state.revision}
+
+				{#if saveError}
+					<p class="notice" role="alert">{saveError}</p>
+				{/if}
+				{#if !state.revision}
+					<p class="notice" role="status">Refresh to get the latest revision before editing.</p>
+				{/if}
+				<footer>
+					<div class="capacity" class:over={overCap}>
+						<div class="track" aria-hidden="true"><div style:width={pct + '%'}></div></div>
+						<span>{charCount} / {cap} characters</span>
+						{#if overCap}<span role="alert">Remove {charCount - cap} more {charCount - cap === 1 ? 'character' : 'characters'}.</span>{/if}
+					</div>
+					{#if editing}
+						<div class="actions">
+							<button type="button" class="outline-btn" on:click={cancelEdit} disabled={saving}>Cancel</button>
+							<button type="button" class="primary" on:click={save} disabled={saving || overCap || conflict || !!error || !state.revision}>{saving ? 'Saving…' : 'Save'}</button>
+						</div>
+					{:else if state.body}
+						<button type="button" class="link clear" disabled={saving || !!error || !state.revision}
 							on:click={() => commit('', 'Clear all working notes? Only a short excerpt may remain in the history.', 'Working notes cleared.')}>Clear notes</button>
 					{/if}
-					<button type="button" class={BUTTON} on:click={() => refresh(false)}>Refresh</button>
-				</div>
-			</div>
-		{/if}
+				</footer>
+			</section>
 
-		<section>
-			<h2 class="m-0 mb-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Recent changes</h2>
-			{#if history.length === 0 && !historyError}
-				<p class="m-0 text-[13px] text-sc-ink3">No changes recorded yet.</p>
-			{:else}
-				<ul class="m-0 flex list-none flex-col gap-2 p-0">
-					{#each history as row (row.id)}
-						<li class="rounded-md border border-sc-line bg-sc-panel px-3 py-2.5">
-							<div class="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-sc-ink2">
-								<span class={mutationClass(row.mutation_type)}>
-									{row.mutation_type}
-								</span>
-								<span class="text-sc-ink">{row.mutated_by ?? '—'}</span>
-								<span class="text-sc-ink3">{formatTimestamp(row.mutated_at)}</span>
-								{#if !editing && canRestore(row.before_excerpt) && row.before_excerpt !== state.body}
-									<button type="button" class="ml-auto underline" disabled={saving || historyError || !!error || !state.revision}
-										on:click={() => commit(row.before_excerpt ?? '', `Restore the previous notes from change #${row.id}? This replaces the current notes.`, 'Working notes restored.')}>Revert to before</button>
-								{/if}
-							</div>
-							<div class="grid grid-cols-1 gap-2 md:grid-cols-2">
-								<div class={EXCERPT}>
-									<span class={EXCERPT_LABEL}>before</span>
-									<pre class={EXCERPT_PRE}>{row.before_excerpt ?? ''}</pre>
-								</div>
-								<div class={EXCERPT}>
-									<span class={EXCERPT_LABEL}>after</span>
-									<pre class={EXCERPT_PRE}>{row.after_excerpt ?? ''}</pre>
-								</div>
-							</div>
-						</li>
-					{/each}
-				</ul>
-			{/if}
-		</section>
+			<section class="panel history" aria-label="Recent changes">
+				<header>
+					<h2>Recent changes</h2>
+					<span class="count">{needle ? visible.length + ' of ' : ''}{history.length}</span>
+				</header>
+				<p>Up to 20 changes. Only complete notes can be restored from these excerpts.</p>
+				{#if historyError}
+					<div class="notice" role="status">
+						Change history is unavailable. {history.length ? 'Showing the last loaded excerpts.' : ''}
+						<button type="button" class="link" on:click={() => refresh()}>Retry history</button>
+					</div>
+				{/if}
+				{#if visible.length}
+					<ul>
+						{#each visible as row (row.id)}
+							{@const before = row.before_excerpt ?? ''}
+							{@const after = row.after_excerpt ?? ''}
+							{@const preview = matcher?.test(before) && !matcher.test(after) ? before : after || before}
+							<li>
+								<details>
+									<summary>
+										<span class="event" data-type={row.mutation_type}>{changeLabel(row)}</span>
+										<time title={formatTimestamp(row.mutated_at)}>{shortDateTime(row.mutated_at)}</time>
+										<span class="arrow"><AgentIcon name="chevron" size={15} /></span>
+										<span class="author">{row.mutated_by ?? 'Unknown author'} · #{row.id}</span>
+										{#if preview}<span class="preview">{@render highlight(matcher ? preview.split(matcher) : [preview])}</span>{/if}
+									</summary>
+									<div class="compare">
+										<h3>Before</h3>
+										<p class="copy">{@render highlight(matcher ? before.split(matcher) : [before])}{#if !before}<i>{row.before_excerpt == null ? 'Unavailable' : 'Empty'}</i>{/if}</p>
+										<h3>After</h3>
+										<p class="copy">{@render highlight(matcher ? after.split(matcher) : [after])}{#if !after}<i>{row.after_excerpt == null ? 'Unavailable' : 'Empty'}</i>{/if}</p>
+										{#if !editing && canRestore(row.before_excerpt) && before !== state.body && Array.from(before).length <= cap}
+											<button type="button" class="link" disabled={saving || historyError || !!error || !state.revision}
+												on:click={() => commit(before, 'Restore the previous notes from change #' + row.id + '? ' + (before ? 'This replaces the current notes.' : 'This clears the current notes.'), 'Working notes restored.', true)}>Revert to before</button>
+										{/if}
+									</div>
+								</details>
+							</li>
+						{/each}
+					</ul>
+				{:else if needle && history.length}
+					<p class="empty">No matching changes. <button type="button" class="link" on:click={() => query = ''}>Clear search</button></p>
+				{:else if !historyError}
+					<p class="empty">No changes recorded yet.</p>
+				{/if}
+			</section>
+		</div>
 	{/if}
 
 	{#if confirmMessage}
-		<button
-			type="button"
-			class="fixed inset-0 z-[1001] cursor-pointer border-0 bg-black/70 p-0"
-			aria-label="Cancel"
-			on:click={() => resolveConfirm(false)}
-		></button>
-		<div
-			class="fixed left-1/2 top-1/2 z-[1002] w-[calc(100%-2rem)] max-w-[420px] -translate-x-1/2 -translate-y-1/2 rounded-md border border-sc-line2 bg-sc-panel p-5 shadow-2xl"
-			use:dialogFocus
-			role="dialog"
-			aria-modal="true"
-			aria-label="Confirm"
-			tabindex="-1"
-		>
-			<p class="m-0 mb-4 text-[14px] leading-normal text-sc-ink">{confirmMessage}</p>
-			<div class="flex justify-end gap-2">
-				<button type="button" class={PRIMARY} on:click={() => resolveConfirm(true)}>
-					Confirm
-				</button>
-				<button type="button" class={BUTTON} on:click={() => resolveConfirm(false)}>Cancel</button>
+		<button type="button" class="backdrop" aria-label="Dismiss confirmation" tabindex="-1" on:click={() => resolveConfirm(false)}></button>
+		<div class="panel confirm" use:dialogFocus role="dialog" aria-modal="true" aria-label="Confirm" tabindex="-1"
+			on:keydown={e => { if (e.key === 'Escape') resolveConfirm(false); }}>
+			<p>{confirmMessage}</p>
+			<div class="actions">
+				<button type="button" class="outline-btn" on:click={() => resolveConfirm(false)}>Cancel</button>
+				<button type="button" class="primary" on:click={() => resolveConfirm(true)}>Confirm</button>
 			</div>
 		</div>
 	{/if}
-
-	{#if toast}
-		<div class="fixed bottom-4 left-4 right-4 z-[1000] rounded-md border border-sc-line2 bg-sc-panel px-4 py-3 text-[13px] text-sc-ink shadow-2xl sm:bottom-6 sm:left-auto sm:right-6 sm:max-w-[380px]" role="status">{toast}</div>
-	{/if}
+	{#if toast}<div class="panel toast" role="status">{toast}</div>{/if}
 </div>
+
+<style>
+	.notes { container-type: inline-size; min-width: 0; color: #a4b5cc; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+	.workspace { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(325px, 1fr); align-items: start; gap: 16px; }
+	.panel { padding: clamp(14px, 2cqw, 20px); min-width: 0; border-radius: 14px; border: 1px solid #253146; background: #101824; }
+	.tools, header, footer, .actions, .capacity, .search { display: flex; gap: 8px 12px; align-items: center; flex-wrap: wrap; }
+	.tools, header, footer { justify-content: space-between; }
+	.tools { margin-bottom: 16px; }
+	.tools p { flex: 1 1 380px; }
+	.search { flex: 1 1 245px; max-width: 355px; flex-wrap: nowrap; gap: 8px; background: #101824; padding: 8px 12px; border: 1px solid #2c3b53; border-radius: 8px; }
+	.search:focus-within, textarea:focus { border-color: #8dbfff; }
+	input { width: 100%; min-width: 0; background: transparent; color: #e9f1fe; outline: none; }
+	textarea { resize: vertical; width: 100%; min-height: 150px; padding: 13px; background: #0b111b; color: #e9f1fe; border-radius: 10px; border: 1px solid #30445d; font-size: 14px; line-height: 1.7; outline: none; }
+	.actions { gap: 8px; }
+	.primary, .outline-btn { display: inline-flex; justify-content: center; align-items: center; min-height: 35px; border-radius: 8px; font-size: 13px; font-weight: 550; border: 1px solid #31435c; padding: 6px 11px; color: #d6e6fb; }
+	.primary { background: #8dbfff; border-color: transparent; color: #091523; padding-inline: 17px; }
+	.primary:hover:enabled { background: #b1d4ff; }
+	.outline-btn:hover:enabled { background: #1c2a40; }
+	button:disabled { opacity: .55; cursor: not-allowed; }
+	a, .link { color: #8dbfff; }
+	a:hover, .link:hover:enabled { text-decoration: underline; }
+	.clear { color: #b8c9e1; }
+	.clear:hover:enabled { color: #ffadb4; }
+	h2 { margin: 0; color: #e9f1fe; font-size: 16px; font-weight: 600; }
+	.current header { margin-bottom: 16px; border-bottom: 1px solid #253146; padding-bottom: 14px; }
+	.copy { white-space: pre-wrap; color: #dce7f6; font-size: 14px; line-height: 1.75; }
+	.current > .copy { margin: 8px 0 0; max-width: 90ch; }
+	mark { color: #f1f7ff; background: #2c5385; border-radius: 2px; }
+	footer { margin-top: 18px; border-top: 1px solid #253146; padding-top: 14px; }
+	.capacity { font-size: 12px; font-variant-numeric: tabular-nums; }
+	.track { width: 92px; height: 5px; background: #24354c; border-radius: 8px; }
+	.track div { background: #8dbfff; height: 100%; border-radius: inherit; }
+	.over { color: #ff9da5; }
+	.over .track div { background: currentColor; }
+	.count { border-radius: 6px; background: #1d2d42; padding: 1px 7px; font-size: 12px; }
+	.history > p { margin-top: 4px; }
+	.history ul { margin: 14px 0 0; padding: 0; list-style: none; max-height: min(66vh, 720px); overflow-y: auto; }
+	li { border-top: 1px solid #253146; }
+	summary { cursor: pointer; display: grid; align-items: center; grid-template-columns: 1fr auto auto; gap: 3px 10px; padding: 13px 3px; }
+	summary::-webkit-details-marker { display: none; }
+	summary:hover .event { color: #8dbfff; }
+	.event { font-size: 14px; font-weight: 550; color: #e1ecfa; }
+	.event[data-type=add] { color: #67dec0; }
+	.event[data-type=remove] { color: #ffc48b; }
+	.author, summary time { font-size: 12px; }
+	.author, .preview { grid-column: 1/-1; }
+	.preview { display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; margin-top: 3px; color: #c3d2e7; }
+	details[open] .preview { display: none; }
+	details[open] .arrow { transform: rotate(90deg); }
+	.compare { display: grid; gap: 5px; background: #0b131f; padding: 12px; border-radius: 8px; margin: 0 0 12px; }
+	.compare h3 { font-weight: 500; font-size: 12px; }
+	.compare .copy { font-size: 13px; margin-bottom: 6px; }
+	.compare button { justify-self: start; }
+	.empty { text-align: center; padding: 28px 10px; }
+	.notice { border-left: 2px solid #ebb777; padding: 6px 12px; margin: 8px 0 14px; color: #ffcf92; }
+	.notice .copy { margin: 10px 0; }
+	.backdrop { position: fixed; inset: 0; z-index: 1001; background: #000a; width: 100%; }
+	.confirm, .toast { position: fixed; box-shadow: 0 10px 45px #0006; font-size: 14px; color: #e9f1fe; width: min(420px, calc(100vw - 32px)); }
+	.confirm { z-index: 1002; top: 50%; left: 50%; transform: translate(-50%, -50%); }
+	.confirm .actions { margin-top: 18px; justify-content: flex-end; }
+	.toast { right: 16px; bottom: 16px; z-index: 1000; }
+	@container (max-width: 835px) {
+		.workspace { grid-template-columns: minmax(0, 1fr); }
+		.history ul { max-height: none; }
+		.search { max-width: none; }
+	}
+</style>

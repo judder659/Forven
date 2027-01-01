@@ -18,7 +18,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
-from forven.db import _now, _parse_json_value, get_db, next_container_id
+from forven.db import _now, _parse_json_value, get_db, get_db_immediate, next_container_id
 
 logger = logging.getLogger(__name__)
 
@@ -126,21 +126,6 @@ def _strategy_row_to_dict(row) -> dict[str, Any]:
     return strategy
 
 
-def _data_gap_dedupe_key(
-    *,
-    category: str,
-    missing_dataset: str,
-    missing_fields: list[str],
-) -> str:
-    normalized_fields = sorted({str(item).strip() for item in missing_fields if str(item).strip()})
-    payload = {
-        "category": category.strip().lower(),
-        "missing_dataset": missing_dataset.strip().lower(),
-        "missing_fields": normalized_fields,
-    }
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
-
-
 def _fetch_hypothesis(conn, hypothesis_id: str) -> dict[str, Any] | None:
     normalized = str(hypothesis_id or "").strip()
     row = conn.execute(
@@ -156,13 +141,6 @@ def _fetch_hypothesis(conn, hypothesis_id: str) -> dict[str, Any] | None:
     if not row:
         return None
     return _hypothesis_row_to_dict(row)
-
-
-def _fetch_data_gap(conn, gap_id: str) -> dict[str, Any] | None:
-    row = conn.execute("SELECT * FROM data_gaps WHERE id = ?", (gap_id,)).fetchone()
-    if not row:
-        return None
-    return _data_gap_row_to_dict(row)
 
 
 def _require_existing_hypothesis(conn, hypothesis_id: str | None) -> str | None:
@@ -263,6 +241,8 @@ def create_hypothesis(
     derived_from_hypothesis_id: str | None = None,
     feasibility: dict[str, Any] | None = None,
     connection: sqlite3.Connection | None = None,
+    discovery_study: dict | None = None,
+    discovery_design: dict | None = None,
 ) -> dict[str, Any]:
     now_iso = _now()
     declared_feasibility = normalize_feasibility(feasibility)
@@ -322,6 +302,10 @@ def create_hypothesis(
             ),
         )
         row = _fetch_hypothesis(conn, str(payload["id"]))
+        if row:
+            from forven.experiment_lineage import declare
+
+            declare(conn, row, discovery_study, discovery_design)
     return row or {}
 
 
@@ -514,6 +498,110 @@ def list_hypothesis_artifacts(hypothesis_id: str) -> list[dict[str, Any]]:
     return [_artifact_row_to_dict(row) for row in rows]
 
 
+def _save_gap(
+    conn: sqlite3.Connection,
+    title: str,
+    category: str,
+    missing_dataset: str,
+    missing_fields: list[str] | None,
+    why_it_matters: str | None,
+    priority_score: float,
+    now_iso: str,
+    *,
+    existing_links: dict | None = None,
+    mission_id: str | None = None,
+    hypothesis_id: str | None = None,
+    strategy_id: str | None = None,
+) -> dict[str, Any]:
+    normalized_title = _require_text(title, "title")
+    normalized_category = _require_text(category, "category")
+    normalized_dataset = _require_text(missing_dataset, "missing_dataset")
+    normalized_fields = _normalize_string_list(missing_fields or [], "missing_fields") if missing_fields else []
+    from forven.research_missions import gap_catalog
+
+    kind = gap_catalog.facet(
+        normalized_category, normalized_dataset, json.dumps(normalized_fields), normalized_title
+    ).kind
+    # Coverage may be shared. Run-specific evidence, independent mission
+    # assignments and source specifications belong to their respective owners.
+    owner = mission_id or (
+        ""
+        if kind == "market_data"
+        and not gap_catalog.needs_owner(normalized_title, normalized_dataset, why_it_matters)
+        else strategy_id or hypothesis_id or ""
+    )
+    dedupe_key, previous = gap_catalog.find_report(
+        conn,
+        title=normalized_title,
+        category=normalized_category,
+        dataset=normalized_dataset,
+        fields=normalized_fields,
+        why=_clean_text(why_it_matters),
+        owner=owner,
+        mission_links=existing_links,
+        hypothesis_id=hypothesis_id,
+        strategy_id=strategy_id,
+    )
+    if previous:
+        repeated = previous["id"] in (existing_links or {}) or gap_catalog.has_owner_link(
+            conn, previous["id"], hypothesis_id, strategy_id
+        )
+        if repeated:
+            if not previous["why_it_matters"] and _clean_text(why_it_matters):
+                conn.execute(
+                    "UPDATE data_gaps SET why_it_matters=?,updated_at=? WHERE id=?",
+                    (_clean_text(why_it_matters), now_iso, previous["id"]),
+                )
+                previous = conn.execute("SELECT * FROM data_gaps WHERE id=?", (previous["id"],)).fetchone()
+            if priority_score > previous["priority_score"]:
+                conn.execute(
+                    "UPDATE data_gaps SET priority_score=? WHERE id=?", (priority_score, previous["id"])
+                )
+            return {
+                **_data_gap_row_to_dict(previous),
+                "known_blocker": True,
+                "already_linked": True,
+                "priority_score": max(previous["priority_score"], priority_score),
+                "kind": kind,
+            }
+    gap_id = f"GAP-{uuid4().hex[:12]}"
+    # Investigations and source overrides use updated_at as the scope revision.
+    # A duplicate report changes demand. A first rationale changes the stored inputs.
+    conn.execute(
+        """
+        INSERT INTO data_gaps (
+            id, title, category, missing_dataset, missing_fields, why_it_matters,
+            request_count, priority_score, dedupe_key, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+        ON CONFLICT(dedupe_key) DO UPDATE SET
+            request_count = request_count + 1,
+            updated_at = CASE
+                WHEN data_gaps.why_it_matters IS NULL AND excluded.why_it_matters IS NOT NULL
+                THEN excluded.updated_at
+                ELSE data_gaps.updated_at
+            END,
+            why_it_matters = COALESCE(data_gaps.why_it_matters, excluded.why_it_matters),
+            priority_score = MAX(data_gaps.priority_score, excluded.priority_score)
+        """,
+        (
+            gap_id,
+            normalized_title,
+            normalized_category,
+            normalized_dataset,
+            json.dumps(normalized_fields),
+            _clean_text(why_it_matters),
+            float(priority_score),
+            dedupe_key,
+            now_iso,
+            now_iso,
+        ),
+    )
+    row = conn.execute("SELECT * FROM data_gaps WHERE dedupe_key=?", (dedupe_key,)).fetchone()
+    if row is None:
+        raise RuntimeError("data gap persistence failed")
+    return {**_data_gap_row_to_dict(row), "known_blocker": previous is not None, "kind": kind}
+
+
 def record_data_gap(
     *,
     title: str,
@@ -528,57 +616,26 @@ def record_data_gap(
     priority_score: float = 0.0,
 ) -> dict[str, Any]:
     now_iso = _now()
-    normalized_title = _require_text(title, "title")
-    normalized_category = _require_text(category, "category")
-    normalized_dataset = _require_text(missing_dataset, "missing_dataset")
-    normalized_fields = _normalize_string_list(missing_fields or [], "missing_fields") if missing_fields else []
-    dedupe_key = _data_gap_dedupe_key(
-        category=normalized_category,
-        missing_dataset=normalized_dataset,
-        missing_fields=normalized_fields,
-    )
-
-    with get_db() as conn:
+    with get_db_immediate() as conn:
         hypothesis_fk = _require_existing_hypothesis(conn, linked_hypothesis_id)
         strategy_fk = _require_existing_strategy(conn, linked_strategy_id)
         if hypothesis_fk is None and strategy_fk is None:
             raise ValueError("record_data_gap requires linked_hypothesis_id and/or linked_strategy_id")
-        gap_id = f"GAP-{uuid4().hex[:12]}"
-        conn.execute(
-            """
-            INSERT INTO data_gaps (
-                id, title, category, missing_dataset, missing_fields, why_it_matters,
-                request_count, priority_score, dedupe_key, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-            ON CONFLICT(dedupe_key) DO UPDATE SET
-                request_count = request_count + 1,
-                updated_at = excluded.updated_at,
-                why_it_matters = COALESCE(data_gaps.why_it_matters, excluded.why_it_matters),
-                priority_score = MAX(data_gaps.priority_score, excluded.priority_score)
-            """,
-            (
-                gap_id,
-                normalized_title,
-                normalized_category,
-                normalized_dataset,
-                json.dumps(normalized_fields),
-                _clean_text(why_it_matters),
-                float(priority_score),
-                dedupe_key,
-                now_iso,
-                now_iso,
-            ),
+        gap = _save_gap(
+            conn,
+            title,
+            category,
+            missing_dataset,
+            missing_fields,
+            why_it_matters,
+            priority_score,
+            now_iso,
+            hypothesis_id=hypothesis_fk,
+            strategy_id=strategy_fk,
         )
-        gap = _fetch_data_gap(conn, gap_id)
-        if gap is None:
-            gap = conn.execute("SELECT * FROM data_gaps WHERE dedupe_key = ?", (dedupe_key,)).fetchone()
-            if gap is None:
-                raise RuntimeError("data gap persistence failed")
-            gap = _data_gap_row_to_dict(gap)
-            gap_id = str(gap["id"])
-        else:
-            gap_id = str(gap["id"])
-
+        if gap.get("already_linked"):
+            return gap
+        gap_id = gap["id"]
         conn.execute(
             """
             INSERT INTO data_gap_links (
@@ -597,7 +654,71 @@ def record_data_gap(
             ),
         )
 
-    return gap or {}
+    return gap
+
+
+def record_mission_data_gap(
+    conn: sqlite3.Connection, *, task_id: int, agent_id: str, params: dict, audit_id: int | None = None,
+) -> dict[str, Any]:
+    """Record a gap against the owning mission inside the caller's immediate transaction.
+
+    An operator repairing a failed call must use the recorded arguments and exact
+    pre-write rejection. A task ID or a mission ID supplied by the model is never authority.
+    """
+    if not conn.in_transaction:
+        raise RuntimeError("Mission gap recording requires a writer transaction")
+    mission = conn.execute("""
+        SELECT m.id, m.state, t.status, t.display_id, t.started_at, t.completed_at,
+               CASE WHEN json_valid(t.input_data) THEN json_extract(t.input_data,'$.origin_mode') END AS origin_mode
+        FROM agent_tasks t JOIN brain_research_missions m ON m.task_id=t.id AND m.assigned_agent=t.agent_id
+        WHERE t.id=? AND t.agent_id=? AND t.dismissed_at IS NULL
+          AND CASE WHEN json_valid(t.input_data) THEN json_extract(t.input_data,'$.brain_mission_id') END=m.id
+          AND NOT EXISTS (SELECT 1 FROM kv WHERE key='brain:evidence_parent:' || m.id)
+    """, (task_id, agent_id)).fetchone()
+    if (not mission or mission["origin_mode"] == "skeptic_evidence"
+            or params.get("linked_strategy_id") or params.get("linked_hypothesis_id")):
+        raise ValueError("Provide linked_hypothesis_id or linked_strategy_id outside an active Brain mission.")
+    if audit_id is None:
+        if mission["state"] != "active" or mission["status"] != "running":
+            raise ValueError("This mission is no longer active.")
+    else:
+        failure = "Tool error: record_data_gap requires linked_hypothesis_id and/or linked_strategy_id"
+        call = conn.execute("""
+            SELECT input_json FROM task_audit_log
+            WHERE id=? AND task_id=? AND agent_id=? AND tool_name='record_data_gap' AND output_summary=?
+              AND datetime(created_at) BETWEEN datetime(?) AND datetime(?)
+        """, (audit_id, mission["display_id"], agent_id, failure, mission["started_at"], mission["completed_at"])).fetchone()
+        if (mission["state"] != "blocked" or mission["status"] != "blocked" or not call
+                or json.loads(call[0]) != params):
+            raise ValueError("No matching failed data-gap call on this blocked mission.")
+
+    # Mission-scoped receipts use the same durable store as the evidence chain.
+    # Keep the strategy/hypothesis foreign keys and the parent requirement intact.
+    mid = mission["id"]
+    key = "brain:mission_gaps:" + mid
+    row = conn.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+    links = json.loads(row[0]) if row else {}
+    if not isinstance(links, dict):
+        raise ValueError("Unreadable mission gap history.")
+    now = _now()
+    gap = _save_gap(
+        conn,
+        params.get("title"),
+        params.get("category"),
+        params.get("missing_dataset"),
+        params.get("missing_fields"),
+        params.get("why_it_matters"),
+        0.0,
+        now,
+        existing_links=links,
+        mission_id=mid,
+    )
+    if gap["id"] not in links:
+        links[gap["id"]] = {"task_id": task_id, "agent_id": agent_id, "recorded_at": now, "audit_id": audit_id}
+        conn.execute("""INSERT INTO kv(key,value,updated_at) VALUES (?,?,?)
+                        ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at""",
+                     (key, json.dumps(links), now))
+    return {**gap, "linked_mission_id": mid}
 
 
 def list_hypothesis_strategies(hypothesis_id: str) -> list[dict[str, Any]]:

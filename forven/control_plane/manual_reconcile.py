@@ -29,7 +29,7 @@ def _recovery_stamp(state: dict) -> dict:
     # request. A newer hold or a replacement owner invalidates its conclusions.
     return {
         key: value for key, value in state.items()
-        if key.startswith("recovery_") or key in {"pid", "start_ts", "running", "last_reconcile"}
+        if key.startswith("recovery_") or key in {"pid", "start_ts", "running", "last_reconcile", "last_reconcile_scope"}
     }
 
 
@@ -47,9 +47,11 @@ class ReconcileScope:
         scope = cls(wallet, _recovery_stamp(state))
         if state.get("recovery_status") == "checking":
             raise HTTPException(409, "Startup recovery is checking exchange positions. Wait and refresh Live Trades.")
-        if (state.get("recovery_active") or held) and (
+        exposed = state.get("recovery_position_count") or state.get("recovery_open_order_count")
+        expected = state.get("recovery_account_scope") or state.get("last_reconcile_scope")
+        if (state.get("recovery_active") or held or exposed) and (
             state.get("recovery_network") not in (None, "", scope.network)
-            or state.get("recovery_account_scope") not in (None, "", wallet.scope)
+            or expected not in (None, "", wallet.scope)
         ):
             raise HTTPException(409, "Reconcile the original wallet and network shown in Live Trades first.")
         return scope

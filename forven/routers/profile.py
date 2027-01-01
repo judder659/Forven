@@ -126,10 +126,12 @@ def put_profile(body: ProfileUpdateBody) -> dict[str, Any]:
             current.name = s.name.strip() or None
         if s.timezone is not None:
             current.timezone = s.timezone.strip() or None
-        if s.starting_capital_usd is not None:
-            current.starting_capital_usd = float(s.starting_capital_usd)
-        if s.risk_per_trade_pct is not None:
-            current.risk_per_trade_pct = float(s.risk_per_trade_pct)
+        # These optional numbers have no empty string representation. An
+        # explicit null removes the value, while an omitted field keeps it.
+        if "starting_capital_usd" in s.model_fields_set:
+            current.starting_capital_usd = s.starting_capital_usd
+        if "risk_per_trade_pct" in s.model_fields_set:
+            current.risk_per_trade_pct = s.risk_per_trade_pct
         if s.exchange is not None:
             current.exchange = s.exchange.strip() or None
         if s.asset_universe is not None:

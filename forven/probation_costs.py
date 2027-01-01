@@ -244,6 +244,19 @@ def _reviewable(sd: dict, account: str) -> bool:
     )
 
 
+def legacy_report_entry(sd: dict, account: str) -> bool:
+    """An older entry may be proved by both orders on its recorded closing wallet.
+
+    Only the archive collector can establish that proof. Never relax admission,
+    cost sweeps or reconciliation of a missing exit, carry or shared flatten.
+    """
+    return (
+        "netting_account" not in sd and sd.get("netting_close_mode") in ("reduce", "through_zero")
+        and "exit_exchange_order_ids" not in sd and "entry_exchange_order_ids" not in sd
+        and _reviewable({**sd, "netting_account": account}, account)
+    )
+
+
 def attach(conn: sqlite3.Connection, sid: str, trades: list[dict], *, receipts_only: bool = False) -> None:
     """Annotate the in-memory decision sample. Include dependencies in the writer's hash."""
     shared = [(t, sd) for t in trades if (sd := _meta(t)).get("netting_account")]
@@ -287,6 +300,38 @@ def _cost_source(trade: dict, book: _CostBook, account: str) -> str | None:
     ]])
 
 
+def split_source(source: str, peers: list[dict]) -> str:
+    """Include the additional client identifiers used to verify a split entry."""
+    return _digest(["split_entry_v1", source, [
+        (p["id"], _meta(p).get("entry_exchange_client_order_id")) for p in peers
+    ]])
+
+
+def recovered_source(trade: dict, book: _CostBook, account: str, oid: str) -> str | None:
+    """Bind archive proof to the original book and recheck exclusive order ownership."""
+    from forven.receipt_recovery import eligible
+
+    sd = _meta(trade)
+    if not eligible(sd, account) or not isinstance(oid, str) or not oid.isdecimal():
+        return None
+    ids = {oid, str(sd["entry_exchange_order_id"])}
+    for peer in book.rows:
+        if peer["id"] == trade["id"]:
+            continue
+        other = _meta(peer)
+        for leg in ("entry", "exit"):
+            if str(other.get(f"{leg}_exchange_order_id")) in ids:
+                return None
+            retries = other.get(f"{leg}_exchange_order_ids")
+            if isinstance(retries, list) and ids.intersection(map(str, retries)):
+                return None
+    source = _cost_source(trade, book, account)
+    if not source:
+        return None
+    peers = _overlap(trade, book.candidates(trade), account)
+    return _digest(["wallet_round_trip_v1", oid, split_source(source, peers)])
+
+
 def report_receipt_reader(conn: sqlite3.Connection) -> Callable[[str, str, str], str | None]:
     """Check receipts lazily inside one report's read snapshot, without a venue request."""
     from forven.receipt_archive import report_receipts
@@ -315,15 +360,31 @@ def report_receipt_reader(conn: sqlite3.Connection) -> Callable[[str, str, str],
         if asset not in books:
             books[asset] = _CostBook(_book(conn, asset))
         trade = books[asset].by_id.get(trade_id)
-        if not trade or not _reviewable(_meta(trade), account):
+        if not trade:
             return None
+        sd = _meta(trade)
         source = _cost_source(trade, books[asset], account)
         if not source:
             return None
+        if not _reviewable(sd, account):
+            if legacy_report_entry(sd, account):
+                source = _digest(["archived_entry_orders", source])
+            else:
+                proof = archived.get(trade_id)
+                evidence = proof.get("costs") if isinstance(proof, dict) else None
+                if not isinstance(evidence, dict) or evidence.get("proof") != "wallet_round_trip_v1":
+                    return None
+                source = recovered_source(trade, books[asset], account, evidence.get("exit_oid"))
+                if not source:
+                    return None
+            receipt = None
         # The archive supplements reports only. Never pass these receipts to
         # attach(), the probation ladder or its approval writer.
         if not _valid_receipt(receipt, source):
             receipt = archived.get(trade_id)
+            evidence = receipt.get("costs") if isinstance(receipt, dict) else None
+            if isinstance(evidence, dict) and evidence.get("proof") == "split_entry_v1" and _reviewable(sd, account):
+                source = split_source(source, _overlap(trade, books[asset].candidates(trade), account))
             if not _valid_receipt(receipt, source):
                 return None
         return json.dumps({key: float(receipt["costs"][key]) for key in ("net_usd", "funding_usd", "fees_usd")})

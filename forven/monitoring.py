@@ -7,6 +7,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from statistics import mean, pstdev
 
+from forven.evidence_quality import PAPER_EXIT_OK_SQL
 from forven.db import get_db, kv_get, kv_set, log_activity
 from forven.policy import load_pipeline_config
 from forven.trade_accounting import missing_reference_sql, round_trip_bps
@@ -152,10 +153,10 @@ def run_decay_tracker(
                 continue
 
             trade_rows = conn.execute(
-                """SELECT pnl_pct FROM trades
+                f"""SELECT pnl_pct FROM trades
                    WHERE COALESCE(strategy_id, strategy) = ?
                      AND status = 'CLOSED'
-                     AND pnl_pct IS NOT NULL
+                     AND pnl_pct IS NOT NULL AND ({PAPER_EXIT_OK_SQL})
                      AND LOWER(COALESCE(execution_type, '')) LIKE ?
                      AND datetime(closed_at) >= datetime(?)""",
                 (strategy_id, execution_pattern, cutoff),
@@ -586,11 +587,11 @@ def run_slippage_monitor(
 
     with get_db() as conn:
         candidates = conn.execute(
-            """SELECT id, COALESCE(strategy_id, strategy) as strategy_id, asset, direction,
+            f"""SELECT id, COALESCE(strategy_id, strategy) as strategy_id, asset, direction,
                       signal_entry_price, fill_entry_price,
                       signal_exit_price, fill_exit_price, signal_data
                  FROM trades
-                WHERE datetime(COALESCE(closed_at, opened_at)) >= datetime(?)
+                WHERE datetime(COALESCE(closed_at, opened_at)) >= datetime(?) AND ({PAPER_EXIT_OK_SQL})
                   AND (
                     (signal_entry_price IS NOT NULL AND fill_entry_price IS NOT NULL) OR
                     (signal_exit_price IS NOT NULL AND fill_exit_price IS NOT NULL)
@@ -891,7 +892,7 @@ def run_execution_quality_watchdog(lookback_days: int = 30, min_trades: int = 5)
                  FROM trades
                 WHERE status = 'CLOSED'
                   AND datetime(COALESCE(closed_at, opened_at)) >= datetime(?)
-                  AND execution_type IN ('paper', 'paper_challenger', 'live')""",
+                  AND ({PAPER_EXIT_OK_SQL}) AND execution_type IN ('paper', 'paper_challenger', 'live')""",
             (cutoff,),
         ).fetchall()
         for row in rows:

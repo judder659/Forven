@@ -273,6 +273,24 @@ class TestArena:
         assert {r["name"] for r in arena["rows"]} == {"G", "D", "AI"}
         assert rs.api_list_arenas()[0]["id"] == out["id"]
 
+    def test_arena_history_limit_keeps_older_running_comparisons_visible(self, forven_db):
+        from forven.db import create_bot_replay, finish_bot_replay, get_db
+
+        replays = {}
+        for arena_id, date in (("older-running", "2026-01-01"), ("newer-finished", "2026-01-02")):
+            replays[arena_id] = create_bot_replay(
+                bot_id=None, config={}, arena_id=arena_id, window_start="2025-12-01", window_end="2025-12-31",
+            )
+            with get_db() as conn:
+                conn.execute("UPDATE bot_replays SET created_at=? WHERE id=?", (date, replays[arena_id]))
+        finish_bot_replay(replays["newer-finished"], result={"summary": {}})
+
+        (active,) = rs.api_list_arenas(limit=1)
+        assert active["id"] == "older-running" and active["running"] == 1
+        finish_bot_replay(replays["older-running"], error="Interrupted")
+        (latest,) = rs.api_list_arenas(limit=1)
+        assert latest["id"] == "newer-finished" and latest["running"] == 0
+
 
 class TestTemplateReplays:
     def test_rule_templates_get_a_free_replay(self, forven_db):

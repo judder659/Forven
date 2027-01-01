@@ -110,6 +110,36 @@ def test_unknown_portfolio_is_a_retryable_hold(bound_strategy: dict, monkeypatch
     assert panel["cost_coverage"]["verdict"] == "PASS"
 
 
+@pytest.mark.parametrize("losing_side", ["long", "short"])
+def test_losing_direction_is_archived_without_operator_review(candidate: dict, losing_side: str) -> None:
+    from forven.gauntlet import engine
+
+    _bind_execution(trade_mode="both")
+    sid, wid = candidate["strategy_id"], candidate["id"]
+    other = "short" if losing_side == "long" else "long"
+    sides = {
+        losing_side: {"trades": 23, "total_return_pct": -.04, "profit_factor": .69},
+        other: {"trades": 37, "total_return_pct": .17, "profit_factor": 1.8},
+    }
+    with get_db() as conn:
+        conn.execute("""UPDATE backtest_results SET metrics_json=json_set(metrics_json,'$.by_side',json(?))
+                        WHERE result_id='new'""", (json.dumps(sides),))
+        conn.execute("""UPDATE gauntlet_steps SET status='passed'
+                        WHERE workflow_id=? AND step_key<>'paper_promotion_gate'""", (wid,))
+
+    result = engine.resume_workflow(wid, max_steps=1)["last_outcome"]
+    assert result["reason_code"] == "losing_side_leg"
+    assert result["status"] == "failed_gate" and result["merit"] is True and result["retryable"] is False
+    side = result["gauntlet_status"]["portfolio_fit"]["side_expectancy"]
+    assert side["failing_sides"][0]["side"] == losing_side
+    assert engine.demote_failed_gate_strategies() == 1
+    assert engine.demote_failed_gate_strategies() == 0
+    with get_db() as conn:
+        row = conn.execute("SELECT stage,status_reason FROM strategies WHERE id=?", (sid,)).fetchone()
+        assert row["stage"] == "archived" and not str(row["status_reason"]).startswith("untestable:")
+        assert not conn.execute("SELECT 1 FROM approvals WHERE target_id=?", (sid,)).fetchone()
+
+
 def test_failed_confirmation_read_does_not_grade_the_headline(
     bound_strategy: dict, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

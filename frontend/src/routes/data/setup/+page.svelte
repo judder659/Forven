@@ -73,10 +73,18 @@
 	}
 	onMount(() => void Promise.all(PRESETS.map(estimate)));
 
+	function runnableItems(estimate: DownloadEstimateResponse): DownloadRequestItem[] {
+		return estimate.estimates.filter(row => !row.blocked && (
+			row.new_bars_estimate > 0 || (row.destination === 'canonical' && row.item.streams?.length)
+		)).map(row => row.item);
+	}
+
 	async function start(preset: Preset) {
-		starting = preset.id;
 		const e = estimates[preset.id]?.data;
-		const runnable = e ? e.estimates.filter((x) => !x.blocked && x.new_bars_estimate > 0).map((x) => x.item) : preset.items;
+		if (starting || !e) return;
+		const runnable = runnableItems(e);
+		if (!runnable.length) return;
+		starting = preset.id;
 		const result = await runAction(`Setting up ${preset.name}`, () => startDownloads(runnable), {
 			success: (r) => `Queued ${plural(r.jobs.length, 'download')} for ${preset.name}. Progress is in Jobs; you can leave this page.`,
 		});
@@ -90,21 +98,20 @@
 
 <svelte:head><title>Data · Setup | Forven</title></svelte:head>
 
-<div class="mx-auto max-w-5xl space-y-3 p-4 pb-24">
+<div class="data-flow space-y-4" data-testid="data-setup">
 	<div>
 		<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Set up data</h1>
 		<p class="mt-1 max-w-2xl text-[12px] leading-relaxed text-sc-ink2">
-			Backtests, the gauntlet and paper trading read stored market data. Pick a preset: it downloads in the background, you can keep working,
-			and the collector keeps it current afterwards. {#if stored}You already have {formatCount(stored)} series; estimates count only bars that are not stored yet.{/if}
+			Choose a preset for backtests, validation and paper trading. Downloads run in the background and the collector keeps the data current. {#if stored}You already have {formatCount(stored)} series. Estimates count only bars that are not stored yet.{/if}
 		</p>
 	</div>
 
-	<div class="grid gap-2 lg:grid-cols-3">
+	<div class="grid gap-4 lg:grid-cols-3">
 		{#each PRESETS as preset (preset.id)}
 			{@const est = estimates[preset.id]}
 			<section class="rounded-md flex flex-col border border-sc-line bg-sc-panel" aria-labelledby="dm-preset-{preset.id}" data-testid="preset-{preset.id}">
 				<header class="border-b border-sc-line px-3 py-2">
-					<h2 id="dm-preset-{preset.id}" class="text-[13px] font-bold text-sc-ink">{preset.name}</h2>
+					<h2 id="dm-preset-{preset.id}" class="text-[16px] font-semibold text-sc-ink">{preset.name}</h2>
 					<p class="text-[11px] text-sc-ink2">{preset.summary}</p>
 				</header>
 				<ul class="space-y-0.5 px-3 py-2 text-[11px] text-sc-ink">
@@ -115,7 +122,7 @@
 					{#if est.status === 'ready' && est.data}
 						{@const e = est.data}
 						{@const blocked = e.estimates.filter((x) => x.blocked).length}
-						{@const nothing = e.estimates.every((x) => x.blocked || x.new_bars_estimate === 0)}
+						{@const nothing = runnableItems(e).length === 0}
 						<div class="flex items-baseline justify-between text-[11px]">
 							<span class="text-sc-ink3">Download</span>
 							<span class="font-mono tabular-nums text-sc-ink">{formatBytes(e.total_bytes)} · about {formatDuration(e.total_seconds)}</span>
@@ -131,7 +138,12 @@
 						{#if started[preset.id] != null}
 							<p class="mt-2 text-[11px] text-emerald-400">Queued {plural(started[preset.id], 'download')}. <a href="{DM}/jobs" class="underline">See progress</a></p>
 						{:else if nothing}
-							<p class="mt-2 text-[11px] text-emerald-400">Everything in this preset is already stored.</p>
+							{#if blocked}
+								<p class="mt-2 text-[11px] text-amber-300">No downloads can start for this preset. See the warnings above.</p>
+								<button type="button" class="terminal-button mt-2 text-[12px]" on:click={() => estimate(preset)}>Retry estimate</button>
+							{:else}
+								<p class="mt-2 text-[11px] text-emerald-400">Everything in this preset is already stored.</p>
+							{/if}
 						{:else}
 							<button type="button" class="{preset.id === 'starter' ? 'terminal-button-primary' : 'terminal-button'} mt-2 w-full text-[12px]" disabled={!!starting} on:click={() => start(preset)}>
 								{starting === preset.id ? 'Queueing…' : `Set up ${preset.name}`}</button>

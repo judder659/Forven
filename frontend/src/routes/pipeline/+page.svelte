@@ -1,4 +1,6 @@
 <script lang="ts">
+	import AgentIcon from '$lib/components/agents/AgentIcon.svelte';
+	import '$lib/components/ui/workspace.css';
 	import { onMount, onDestroy } from 'svelte';
 	import {
 		getJobs,
@@ -12,15 +14,20 @@
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
 	import { getCodeReviewLog, type CodeReviewLogEntry } from '$lib/api/lifecycle';
+	import { ApiError } from '$lib/api/core';
+	import { parseUtc } from '$lib/utils/forge/time';
 	import LiveEngineReview from '$lib/components/lifecycle/LiveEngineReview.svelte';
 	import PaperRevalidationQueue from '$lib/components/lifecycle/PaperRevalidationQueue.svelte';
 	import PipelineQueue from '$lib/components/lifecycle/PipelineQueue.svelte';
 	import PipelineExplainBoard from '$lib/components/lifecycle/PipelineExplainBoard.svelte';
 
 	type PipelineTab = 'strategies' | 'pipeline' | 'code-review';
+	const ACTIVE_LIMIT = 20;
 
 	let runningUnavailable = true;
 	let historyUnavailable = true;
+	let runningCapped = false;
+	let accessLost = false;
 	let syncedAt = '';
 	let refreshing = false;
 	let recentJobs: Job[] = [];
@@ -38,6 +45,8 @@
 	let codeReviewLog: CodeReviewLogEntry[] = [];
 	let codeReviewLoading = false;
 	let codeReviewError: string | null = null;
+	let codeReviewVersion = 0;
+	let refreshVersion = 0;
 
 	function selectTab(tab: PipelineTab) {
 		const url = new URL($page.url);
@@ -47,63 +56,88 @@
 
 	async function loadCodeReviewLog() {
 		if (codeReviewLoading) return;
+		const request = ++codeReviewVersion;
 		codeReviewLoading = true;
 		try {
-			codeReviewLog = await getCodeReviewLog();
+			const log = await getCodeReviewLog();
+			if (request !== codeReviewVersion) return;
+			codeReviewLog = log;
 			codeReviewError = null;
 		} catch (e) {
+			if (request !== codeReviewVersion) return;
 			codeReviewLog = [];
 			codeReviewError = e instanceof Error ? e.message : 'Failed to load code review log';
 		} finally {
-			codeReviewLoading = false;
+			if (request === codeReviewVersion) codeReviewLoading = false;
 		}
 	}
 
 	async function refresh() {
 		if (refreshing || activeTab !== 'pipeline') return;
+		const request = ++refreshVersion;
 		refreshing = true;
 		try {
 			const [succeeded, failed, running, queued, dash] = await Promise.allSettled([
 				getJobs('succeeded', 10),
 				getJobs('failed', 10),
-				getJobs('running', 20),
-				getJobs('queued', 20),
+				getJobs('running', ACTIVE_LIMIT),
+				getJobs('queued', ACTIVE_LIMIT),
 				getDashboardOverview(),
 			]);
+			if (request !== refreshVersion) return;
+			const jobReads = [succeeded, failed, running, queued];
+			accessLost = [...jobReads, dash].some(result =>
+				result.status === 'rejected' && result.reason instanceof ApiError && [401, 403].includes(result.reason.status)
+			);
+			if (accessLost) {
+				runningUnavailable = historyUnavailable = true;
+				recentJobs = runningJobs = [];
+				overview = null;
+				syncedAt = '';
+				error = 'Sign in to view current processes.';
+				return;
+			}
 
 			runningUnavailable = running.status !== 'fulfilled' || queued.status !== 'fulfilled';
 			historyUnavailable = succeeded.status !== 'fulfilled' || failed.status !== 'fulfilled';
-			if (succeeded.status === 'fulfilled' && failed.status === 'fulfilled') {
-				const merged = [...succeeded.value, ...failed.value];
-				merged.sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
-				recentJobs = merged.slice(0, 20);
+			// A job can move between buckets while reads settle. Use the latest
+			// status, preferring completion and running at equal timestamps.
+			const jobs = new Map<string, Job>();
+			for (const result of jobReads) {
+				if (result.status !== 'fulfilled') continue;
+				for (const job of result.value) {
+					const prior = jobs.get(job.id);
+					if (!prior || jobTime(job) > jobTime(prior)) jobs.set(job.id, job);
+				}
 			}
-
-			// Merge running + queued backend jobs (exclude any already tracked by processTracker)
-			{
-				const trackedIds = new Set($activeProcesses.map(p => p.id));
-				const backendActive: Job[] = [];
-				if (running.status === 'fulfilled') backendActive.push(...running.value);
-				if (queued.status === 'fulfilled') backendActive.push(...queued.value);
-				if (!runningUnavailable) runningJobs = backendActive.filter(j => !trackedIds.has(j.id));
+			const latest = [...jobs.values()];
+			if (!historyUnavailable) recentJobs = latest.filter(job => job.status === 'succeeded' || job.status === 'failed')
+				.sort((a, b) => jobTime(b) - jobTime(a)).slice(0, 20);
+			if (running.status === 'fulfilled' && queued.status === 'fulfilled') {
+				runningJobs = latest.filter(job => job.status === 'running' || job.status === 'queued');
+				runningCapped = running.value.length >= ACTIVE_LIMIT || queued.value.length >= ACTIVE_LIMIT;
 			}
-			if (dash.status === 'fulfilled') {
-				overview = dash.value;
-			}
+			overview = dash.status === 'fulfilled' ? dash.value : null;
 			const missing = [runningUnavailable && 'active processes', historyUnavailable && 'recent completions', dash.status === 'rejected' && 'autopilot'].filter(Boolean);
 			error = missing.length ? 'Unavailable: ' + missing.join(', ') + (syncedAt ? '. Last full update ' + syncedAt : '') : null;
 			if (!error) syncedAt = new Date().toLocaleTimeString();
 		} catch (e) {
-			error = e instanceof Error ? e.message : 'Failed to load pipeline data';
+			if (request === refreshVersion) error = e instanceof Error ? e.message : 'Failed to load pipeline data';
 		} finally {
-			loading = false;
-			refreshing = false;
+			if (request === refreshVersion) {
+				loading = false;
+				refreshing = false;
+			}
 		}
+	}
+
+	function jobTime(job: Job): number {
+		return parseUtc(job.updated_at ?? job.created_at) ?? 0;
 	}
 
 	const realtimeController = createRealtimeRefresh(refresh, {
 		seeded: true, fallbackMs: 15_000,
-		pollWhenWsOfflineOnly: true,
+		pollWhenWsOfflineOnly: false,
 	});
 
 	// Subscribe and fetch only the visible section. Opening Strategies should
@@ -113,19 +147,29 @@
 			void refresh();
 			realtimeController.start();
 		} else {
+			refreshVersion++;
+			refreshing = false;
 			realtimeController.stop();
-			if (activeTab === 'code-review') void loadCodeReviewLog();
+		}
+		if (activeTab === 'code-review') void loadCodeReviewLog();
+		else {
+			codeReviewVersion++;
+			codeReviewLoading = false;
 		}
 	}
 	onMount(() => { mounted = true; });
 
 	onDestroy(() => {
+		refreshVersion++;
+		codeReviewVersion++;
 		realtimeController.stop();
 	});
 
 	function timeAgo(dateStr: string | null | undefined): string {
 		if (!dateStr) return '-';
-		const ms = Date.now() - new Date(dateStr).getTime();
+		const parsed = parseUtc(dateStr);
+		if (parsed === null) return '-';
+		const ms = Date.now() - parsed;
 		if (ms < 0) return 'now';
 		const seconds = Math.floor(ms / 1000);
 		if (seconds < 60) return `${seconds}s ago`;
@@ -194,26 +238,41 @@
 		return job.strategy_id ? `/lab/strategy/${encodeURIComponent(job.strategy_id)}` : '/lab';
 	}
 
-	$: totalActive = $activeProcesses.length + runningJobs.length;
+	// The tracker can pick up a job between dashboard polls.
+	$: completedIds = new Set(recentJobs.map(job => job.id));
+	$: trackedProcesses = accessLost ? [] : $activeProcesses.filter(proc => !completedIds.has(proc.id));
+	$: trackedIds = new Set(trackedProcesses.map(proc => proc.id));
+	$: backendJobs = runningJobs.filter(job => !trackedIds.has(job.id));
+	$: totalActive = trackedProcesses.length + backendJobs.length;
+	let completionFilter = '';
+	$: completions = recentJobs.filter(job => !completionFilter || job.status === completionFilter);
+	let reviewSearch = '';
+	$: matches = codeReviewLog.filter(entry =>
+		[entry.message, entry.detail?.agent_id, entry.detail?.description].join(' ').toLowerCase().includes(reviewSearch.trim().toLowerCase()));
 </script>
 
-<div class="p-4 sm:p-6 space-y-6 text-sm">
-	<!-- Header -->
-	<div class="flex flex-wrap items-center justify-between gap-2">
-		<div class="flex flex-wrap items-center gap-4">
-			<div>
-				<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Operations</h1>
-				<p class="text-xs text-sc-ink3 mt-1">Review strategy progress, background jobs and agent suggestions. <a href="/lab" class="underline">Open The Forge →</a></p>
-			</div>
-			<div class="rounded-md flex flex-wrap bg-sc-panel2 border border-sc-line p-0.5" role="group" aria-label="Operations sections">
-				<button class="px-3 py-1 text-[12px] {activeTab === 'strategies' ? 'bg-sc-line2 text-sc-ink' : 'text-sc-ink2 hover:text-sc-ink'}" aria-pressed={activeTab === 'strategies'} on:click={() => selectTab('strategies')} data-testid="pipeline-tab-strategies">Strategies</button>
-				<button class="px-3 py-1 text-[12px] {activeTab === 'pipeline' ? 'bg-sc-line2 text-sc-ink' : 'text-sc-ink2 hover:text-sc-ink'}" aria-pressed={activeTab === 'pipeline'} on:click={() => selectTab('pipeline')}>Processes</button>
-				<button class="px-3 py-1 text-[12px] {activeTab === 'code-review' ? 'bg-sc-line2 text-sc-ink' : 'text-sc-ink2 hover:text-sc-ink'}" aria-pressed={activeTab === 'code-review'} on:click={() => selectTab('code-review')}>Code Review</button>
-			</div>
+<svelte:head><title>Operations | Forven</title></svelte:head>
+
+<div class="work-page work-stack operations" data-testid="operations">
+	<header class="work-heading">
+		<div class="work-actions">
+			<h1>Operations</h1>
+			{#if activeTab === 'pipeline'}
+				<span class="work-sub">{loading ? 'Loading…' : error ? 'Partial update' : 'Updated ' + syncedAt}</span>
+			{/if}
 		</div>
-		{#if loading && activeTab === 'pipeline'}
-			<span class="text-xs text-sc-ink3 animate-pulse">Loading...</span>
-		{/if}
+		<div class="work-actions">
+			{#if activeTab === 'pipeline'}
+				<button class="work-button" type="button" aria-label="Refresh processes" title="Refresh processes" disabled={refreshing} on:click={refresh}><AgentIcon name="refresh" /></button>
+				<a class="work-button" href="/agents?tab=schedules"><AgentIcon name="schedules" />Agents → Schedules</a>
+			{/if}
+			<a class="work-button" href="/lab">Open The Forge →</a>
+		</div>
+	</header>
+	<div class="work-tabs" role="group" aria-label="Operations sections">
+		<button aria-pressed={activeTab === 'strategies'} on:click={() => selectTab('strategies')} data-testid="pipeline-tab-strategies"><AgentIcon name="overview" />Strategies</button>
+		<button aria-pressed={activeTab === 'pipeline'} on:click={() => selectTab('pipeline')}><AgentIcon name="tasks" />Processes</button>
+		<button aria-pressed={activeTab === 'code-review'} on:click={() => selectTab('code-review')}><AgentIcon name="brief" />Code Review</button>
 	</div>
 
 	{#if activeTab === 'code-review'}
@@ -221,7 +280,8 @@
 		<div class="space-y-4">
 			<div class="flex flex-wrap items-center justify-between gap-2">
 				<p class="text-xs text-sc-ink2">Agent code suggestions logged for manual review. Implement from your IDE.</p>
-				<button type="button" class="rounded-md text-[12px] border border-sc-line2 px-3 py-1.5 text-sc-ink2 hover:text-sc-ink hover:border-sc-line2 transition-colors" on:click={loadCodeReviewLog} disabled={codeReviewLoading}>{codeReviewError ? 'Retry' : 'Refresh'}</button>
+				<input class="work-select ml-auto" aria-label="Search code suggestions" type="search" placeholder="Search suggestions or agent" bind:value={reviewSearch} />
+				<button type="button" class="work-button" on:click={loadCodeReviewLog} disabled={codeReviewLoading}>{codeReviewError ? 'Retry' : 'Refresh'}</button>
 			</div>
 
 			{#if codeReviewError}
@@ -235,7 +295,7 @@
 				</div>
 			{:else}
 				<div class="space-y-3">
-					{#each codeReviewLog as entry}
+					{#each matches as entry}
 						<article class="rounded-md border border-sc-line bg-sc-panel p-4 space-y-2">
 							<div class="flex flex-wrap items-start justify-between gap-3 [overflow-wrap:anywhere]">
 								<div class="flex-1 min-w-0">
@@ -250,6 +310,8 @@
 								<pre class="rounded-md text-[11px] text-sc-ink2 bg-sc-bg border border-sc-line p-3 max-h-48 overflow-auto whitespace-pre-wrap">{entry.detail.description}</pre>
 							{/if}
 						</article>
+					{:else}
+						<p class="work-card p-5">No matching suggestions. <button class="underline" on:click={() => reviewSearch = ''}>Clear search</button></p>
 					{/each}
 				</div>
 			{/if}
@@ -263,93 +325,17 @@
 	{:else}
 
 	{#if error}
-		<div class="border border-red-900 bg-red-500/5 px-4 py-3 text-xs text-red-400">{error} <button class="underline" on:click={refresh}>Retry</button></div>
+		<div role="alert" class="border border-red-900 bg-red-500/5 px-4 py-3 text-xs text-red-400">{error} <button class="underline" on:click={refresh}>Retry</button></div>
 	{/if}
 
-	<!-- Active Processes — full width -->
-	<section class="rounded-md border border-sc-line bg-sc-panel overflow-hidden">
-		<div class="px-4 py-3 border-b border-sc-line flex justify-between items-center">
-			<h2 class="text-[14px] font-semibold text-sc-ink3">Active Processes</h2>
-			<span class="text-[11px] text-sc-ink3">{runningUnavailable ? 'Status unknown' : totalActive + ' active or queued'}</span>
-		</div>
-		{#if runningUnavailable && totalActive === 0}
-			<p class="p-4 text-sm">Waiting for job status.</p>
-		{:else if totalActive === 0}
-			<div class="px-4 py-8 text-center text-sc-ink3 text-xs">
-				No active processes. Gauntlet runs, scans, and tournaments will appear here when running.
-			</div>
-		{:else}
-			<div class="divide-y divide-sc-line">
-				<!-- Frontend-tracked processes (backtests, scans, tournaments started from UI) -->
-				{#each $activeProcesses as proc (proc.id)}
-					{@const pct = progressPercent(proc)}
-					<a href={proc.href} class="block px-4 py-3 hover:bg-sc-panel2 transition-colors">
-						<div class="flex items-center gap-3">
-							<span class="px-1.5 py-0.5 border font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] {typeBadgeClass(proc.type)}">
-								{proc.type}
-							</span>
-							<span class="text-sc-ink truncate flex-1">{proc.label}</span>
-							<span class="text-[11px] {statusColor(proc.status)} font-bold uppercase animate-pulse">
-								{proc.status}
-							</span>
-							<span class="text-[11px] text-sc-ink3 tabular-nums w-16 text-right">{elapsed(proc.addedAt)}</span>
-						</div>
-						{#if pct !== null}
-							<div class="mt-2 h-1 bg-sc-raise overflow-hidden">
-								<div
-									class="h-full bg-emerald-500 transition-all duration-500"
-									style="width: {pct}%"
-								></div>
-							</div>
-							<div class="mt-1 text-[10px] text-sc-ink3 text-right">{pct}%</div>
-						{/if}
-						{#if proc.type === 'scan'}
-							{@const scanData = asScan(proc.data)}
-							{#if scanData?.progress_json?.best_sharpe}
-								<div class="mt-1 text-[10px] text-sc-ink3">
-									Best Sharpe: <span class="text-sc-ink">{scanData.progress_json.best_sharpe.toFixed(2)}</span>
-									{#if scanData.progress_json?.completed_count != null}
-										&middot; {scanData.progress_json.completed_count}/{scanData.total_combinations} combos
-									{/if}
-								</div>
-							{/if}
-						{/if}
-					</a>
-				{/each}
-				<!-- Backend running/queued jobs not already in processTracker -->
-				{#each runningJobs as job (job.id)}
-					<a href={jobHref(job)} class="block px-4 py-3 hover:bg-sc-panel2 transition-colors">
-						<div class="flex items-center gap-3">
-							<span class="px-1.5 py-0.5 border font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] {typeBadgeClass('job')}">
-								{job.type || 'job'}
-							</span>
-							<span class="text-sc-ink truncate flex-1">
-								{job.strategy_id || job.symbol || job.id}
-							</span>
-							<span class="text-[11px] {statusColor(job.status)} font-bold uppercase {job.status === 'running' ? 'animate-pulse' : ''}">
-								{job.status}
-							</span>
-							<span class="text-[11px] text-sc-ink3 tabular-nums w-16 text-right">{timeAgo(job.created_at)}</span>
-						</div>
-						{#if job.progress}
-							<div class="mt-1 text-[10px] text-sc-ink3 pl-5">{job.progress}</div>
-						{/if}
-					</a>
-				{/each}
-			</div>
-		{/if}
-	</section>
-
-	<!-- Grid: Autopilot + Recent -->
-	<div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
 		<!-- Autopilot Status -->
 		<section class="rounded-md border border-sc-line bg-sc-panel overflow-hidden">
-			<div class="px-4 py-3 border-b border-sc-line">
+			<div class="work-card-heading">
 				<h2 class="text-[14px] font-semibold text-sc-ink3">Autopilot</h2>
 			</div>
 			{#if overview?.autopilot}
 				{@const ap = overview.autopilot}
-				<div class="p-4">
+				<div class="p-4 pt-3">
 					<div class="flex items-center gap-2 mb-4">
 						<span class="w-2 h-2 rounded-full {ap.running ? 'bg-emerald-400' : 'bg-sc-line2'}"></span>
 						<span class="text-xs font-bold uppercase {ap.running ? 'text-emerald-400' : 'text-sc-ink3'}">
@@ -359,7 +345,7 @@
 							<span class="text-[10px] text-red-400 ml-2">({ap.disabled_reason})</span>
 						{/if}
 					</div>
-					<div class="grid grid-cols-2 gap-3">
+					<div class="workers">
 						<div class="border border-sc-line p-3">
 							<div class="text-[10px] uppercase text-sc-ink3 mb-1">Workers</div>
 							<div class="text-xl font-bold text-sc-ink">{ap.active_workers}<span class="text-sc-ink3 text-sm">/{ap.worker_concurrency}</span></div>
@@ -385,7 +371,7 @@
 						</div>
 					</div>
 					{#if ap.last_tick_error}
-						<div class="mt-3 text-[10px] text-red-400 border border-red-900 bg-red-500/5 px-2 py-1.5 truncate" title={ap.last_tick_error}>
+						<div class="mt-3 text-xs text-red-300 rounded-lg border border-red-900 bg-red-500/5 px-3 py-2" title={ap.last_tick_error}>
 							{ap.last_tick_error}
 						</div>
 					{/if}
@@ -397,10 +383,90 @@
 			{/if}
 		</section>
 
+	<div class="processes">
+		<!-- Active Processes -->
+		<section class="rounded-md border border-sc-line bg-sc-panel overflow-hidden">
+			<div class="work-card-heading">
+				<h2 class="text-[14px] font-semibold text-sc-ink3">Active Processes</h2>
+				<span class="text-[11px] text-sc-ink3">{runningUnavailable ? 'Status unknown' : (runningCapped ? 'Showing ' : '') + totalActive + ' active or queued'}</span>
+			</div>
+			{#if runningUnavailable && totalActive === 0}
+				<p class="p-4 text-sm">Waiting for job status.</p>
+			{:else if totalActive === 0}
+				<div class="px-4 py-8 text-center text-sc-ink3 text-xs">
+					No active processes. Gauntlet runs, scans, and tournaments will appear here when running.
+				</div>
+			{:else}
+				<div class="divide-y divide-sc-line">
+					<!-- Frontend-tracked processes (backtests, scans, tournaments started from UI) -->
+					{#each trackedProcesses as proc (proc.id)}
+						{@const pct = progressPercent(proc)}
+						<a href={proc.href} class="block px-4 py-3 hover:bg-sc-panel2 transition-colors">
+							<div class="flex items-center gap-3">
+								<span class="px-1.5 py-0.5 border font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] {typeBadgeClass(proc.type)}">
+									{proc.type}
+								</span>
+								<span class="text-sc-ink truncate flex-1">{proc.label}</span>
+								<span class="text-[11px] {statusColor(proc.status)} font-medium">
+									{proc.status}
+								</span>
+								<span class="text-[11px] text-sc-ink3 tabular-nums w-16 text-right">{elapsed(proc.addedAt)}</span>
+							</div>
+							{#if pct !== null}
+								<div class="mt-2 h-1 bg-sc-raise overflow-hidden">
+									<div
+										class="h-full bg-emerald-500 transition-all duration-500"
+										style="width: {pct}%"
+									></div>
+								</div>
+								<div class="mt-1 text-[10px] text-sc-ink3 text-right">{pct}%</div>
+							{/if}
+							{#if proc.type === 'scan'}
+								{@const scanData = asScan(proc.data)}
+								{#if scanData?.progress_json?.best_sharpe}
+									<div class="mt-1 text-[10px] text-sc-ink3">
+										Best Sharpe: <span class="text-sc-ink">{scanData.progress_json.best_sharpe.toFixed(2)}</span>
+										{#if scanData.progress_json?.completed_count != null}
+											&middot; {scanData.progress_json.completed_count}/{scanData.total_combinations} combos
+										{/if}
+									</div>
+								{/if}
+							{/if}
+						</a>
+					{/each}
+					<!-- Backend running/queued jobs not already in processTracker -->
+					{#each backendJobs as job (job.id)}
+						<a href={jobHref(job)} class="block px-4 py-3 hover:bg-sc-panel2 transition-colors">
+							<div class="flex items-center gap-3">
+								<span class="px-1.5 py-0.5 border font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] {typeBadgeClass('job')}">
+									{job.type || 'job'}
+								</span>
+								<span class="text-sc-ink truncate flex-1">
+									{job.strategy_id || job.symbol || job.id}
+								</span>
+								<span class="text-[11px] {statusColor(job.status)} font-medium">
+									{job.status}
+								</span>
+								<span class="text-[11px] text-sc-ink3 tabular-nums w-16 text-right">{timeAgo(job.created_at)}</span>
+							</div>
+							{#if job.progress}
+								<div class="mt-1 text-[10px] text-sc-ink3 pl-5">{job.progress}</div>
+							{/if}
+						</a>
+					{/each}
+				</div>
+			{/if}
+		</section>
+
 		<!-- Recent Completions -->
 		<section class="rounded-md border border-sc-line bg-sc-panel overflow-hidden">
-			<div class="px-4 py-3 border-b border-sc-line">
+			<div class="work-card-heading">
 				<h2 class="text-[14px] font-semibold text-sc-ink3">Recent Completions</h2>
+				{#if recentJobs.length}
+					<select class="work-select" aria-label="Filter recent jobs" bind:value={completionFilter}>
+						<option value="">All outcomes</option><option value="failed">Failed</option><option value="succeeded">Succeeded</option>
+					</select>
+				{/if}
 			</div>
 			{#if historyUnavailable && recentJobs.length === 0}
 				<p class="p-4 text-sm">Waiting for job history.</p>
@@ -410,18 +476,19 @@
 				</div>
 			{:else}
 				<div class="divide-y divide-sc-line max-h-[400px] overflow-y-auto">
-					{#each recentJobs as job (job.id)}
+					{#each completions as job (job.id)}
 						<div class="px-4 py-2.5 hover:bg-sc-panel2 transition-colors">
-							<div class="flex items-center gap-2">
+							<div class="flex flex-wrap items-center gap-2">
 								{#if job.status === 'succeeded'}
 									<span class="w-1.5 h-1.5 rounded-full bg-emerald-400 flex-shrink-0"></span>
 								{:else}
 									<span class="w-1.5 h-1.5 rounded-full bg-red-400 flex-shrink-0"></span>
 								{/if}
-								<span class="text-[10px] font-bold uppercase text-sc-ink3 w-16">{job.type || 'job'}</span>
+								<span class="text-xs text-sc-ink">{job.type || 'job'}</span>
 								<span class="text-xs text-sc-ink2 truncate flex-1">
 									{job.strategy_id || job.symbol || job.id}
 								</span>
+								<span class="text-xs {statusColor(job.status)}">{job.status}</span>
 								<span class="text-[10px] text-sc-ink3 tabular-nums flex-shrink-0">{timeAgo(job.updated_at)}</span>
 							</div>
 							{#if job.status === 'failed'}
@@ -431,20 +498,31 @@
 								</div>
 							{/if}
 							{#if job.status === 'failed' && job.error}
-								<div class="mt-1 text-[10px] text-red-400/70 truncate pl-5" title={job.error}>{job.error}</div>
+								<details class="mt-2 text-xs text-red-300"><summary class="cursor-pointer">Error details</summary><p class="mt-2 whitespace-pre-wrap">{job.error}</p></details>
 							{/if}
 						</div>
+					{:else}
+						<p class="p-4 work-sub">No matching completions. <button class="underline" on:click={() => completionFilter = ''}>Show all</button></p>
 					{/each}
 				</div>
 			{/if}
 		</section>
 
-		<!-- Scheduled jobs live on Agents → Schedules (filters, editing, toggles). -->
-		<section class="rounded-md border border-sc-line bg-sc-panel px-4 py-3 lg:col-span-2 text-xs text-sc-ink3">
-			Scheduled jobs are on
-			<a href="/agents?tab=schedules" class="text-sc-ink2 underline hover:text-sc-ink">Agents → Schedules</a>,
-			where you can also edit and pause them.
-		</section>
 	</div>
 	{/if}
 </div>
+
+<style>
+	.work-card-heading h2 { font-size: 15px; }
+	.work-card-heading select { min-height: 30px; padding-block: 3px; }
+	.work-card-heading span { color: #a4b5cc; font-size: 12px; }
+	.processes, .workers { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%,435px),1fr)); align-items: start; }
+	.workers { grid-template-columns: repeat(auto-fit,minmax(min(100%,155px),1fr)); gap: 10px; align-items: stretch; }
+	.workers > div { border-radius: 10px; background: #0d1520; }
+	.workers > div > div:first-child { font-size: 13px; text-transform: none; }
+	.processes a > div:first-child { flex-wrap: wrap; gap: 8px; }
+	.processes a > div:first-child > span { border-radius: 6px; }
+	.processes a > div:first-child > span:nth-child(2) { min-width: min(100%,120px); white-space: normal; }
+	.processes a:hover { color: #8dbfff; }
+	.workers .h-1, .processes .h-1 { border-radius: 5px; }
+</style>

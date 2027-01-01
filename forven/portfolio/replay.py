@@ -108,6 +108,7 @@ class Simulator:
 
     def __init__(self, tape: Replay, arm: Arm, *, adverse: bool = False, reservation: Preference | None = None) -> None:
         self.tape = tape
+        self.research_hold: Callable[[EntryIntent], str | None] | None = None
         self.reservation = reservation
         self.released_ms: int | None = None
         self.release_signal: str | None = None
@@ -472,6 +473,8 @@ class Simulator:
                     self.at, self.closed_at.get(leg)
                 )
             self.seen.add(signal.intent_id)
+            if self.research_hold and not path_hold and not signal.gate:
+                path_hold = self.research_hold(signal)
             if path_hold:
                 # Retain the trigger in the receipt ledger, but never submit,
                 # size, or count it as an eligible order for this path.

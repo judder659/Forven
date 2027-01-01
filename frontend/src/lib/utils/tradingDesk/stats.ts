@@ -2,7 +2,7 @@
 import type { FleetBacktestOos, LiveFleetStrategy } from '$lib/api/dashboard';
 import type { DeskFill, DeskMode } from '$lib/api/desk';
 import { coverageNote, measuredNet } from '$lib/utils/netMeasurement';
-import { fmtPct, num, parseTs } from './format';
+import { fmtPct, fmtUsd, num, parseTs } from './format';
 
 export function mean(values: number[]): number | null {
 	return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
@@ -75,6 +75,38 @@ export function closeCoverage(closed: number, measured: number): string {
 	return coverageNote({ measured_count: measured, incomplete_count: closed - measured });
 }
 
+const gapLabels = {
+	carried: 'Residual carried forward without an exit fill',
+	unresolved_fill: 'Fill unconfirmed',
+	exit_order: 'Exit order ID missing',
+	account: 'Wallet confirmation incomplete',
+	netted_costs: 'Shared fills or funding unverified',
+	costs: 'Costs unverified',
+};
+
+export function netGapLabel(fill: DeskFill): string {
+	return fill.net_gap && gapLabels[fill.net_gap] || 'Net unavailable';
+}
+
+/** Separate, disjoint samples. Neither subtotal is a lifetime result. */
+export function closeBreakdown(stats: TradeStats): { amounts: string; reason: string } | null {
+	if (stats.historyGap || !stats.coverage) return null;
+	const gaps = stats.closed.filter(fill => measuredNet(fill) === null);
+	if (!gaps.some(fill => fill.net_gap)) return null;
+	const gross = gaps.flatMap(fill => {
+		const value = fill.recorded_fill_pnl_usd;
+		return typeof value === 'number' && Number.isFinite(value) ? [value] : [];
+	});
+	const parts = [];
+	if (stats.measuredNet !== null) {
+		parts.push(`Net ${fmtUsd(stats.measuredNet, { signed: true })} (${stats.measuredCount}/${stats.n})`);
+	}
+	if (gross.length) {
+		parts.push(`Gross ${fmtUsd(gross.reduce((sum, value) => sum + value, 0), { signed: true })} (${gross.length}/${stats.n})`);
+	}
+	return { amounts: parts.join(' · '), reason: [...new Set(gaps.map(netGapLabel))].join(' · ') };
+}
+
 /** A partial sample cannot support a lifetime result or a performance verdict. */
 function withholdResults(stats: TradeStats, coverage: string): TradeStats {
 	return {
@@ -111,8 +143,25 @@ export function statsFor(fills: DeskFill[]): TradeStats {
 		.filter((fill) => String(fill.status).toUpperCase() === 'CLOSED')
 		.sort((a, b) => (parseTs(a.closed_at) ?? 0) - (parseTs(b.closed_at) ?? 0));
 	const values = closed.map(measuredNet);
+	const measuredCount = values.filter(value => value !== null).length;
+	const coverage = closeCoverage(closed.length, measuredCount);
+	const opens = fills
+		.filter((fill) => String(fill.status).toUpperCase() !== 'FAILED')
+		.map((fill) => parseTs(fill.opened_at))
+		.filter((value): value is number => value !== null);
+	const metrics = closeMetrics(closed, values);
+	const stats = {
+		...metrics, closed, measuredCount, coverage, historyGap: false,
+		measuredNet: measuredCount ? metrics.net : null,
+		failed: fills.filter((fill) => String(fill.status).toUpperCase() === 'FAILED').length,
+		firstOpened: opens.length ? Math.min(...opens) : null,
+	};
+	return coverage ? withholdResults(stats, coverage) : stats;
+}
+
+/** Shared arithmetic only. Evidence and verdicts always use the original fills. */
+function closeMetrics(closed: DeskFill[], values: (number | null)[]) {
 	const nets = values.filter((value): value is number => value !== null);
-	const coverage = closeCoverage(closed.length, nets.length);
 	const gains = nets.filter((v) => v > 0);
 	const losses = nets.filter((v) => v < 0);
 	const grossProfit = gains.reduce((a, b) => a + b, 0);
@@ -131,37 +180,58 @@ export function statsFor(fills: DeskFill[]): TradeStats {
 		.filter((value): value is number => value !== null);
 	const cumulative = [0];
 	for (const value of nets) cumulative.push(cumulative[cumulative.length - 1] + value);
-	const timeline = coverage ? [] : closed.map((fill, index) => ({ time: parseTs(fill.closed_at) ?? 0, cum: cumulative[index + 1] }));
+	const timeline = nets.length !== closed.length ? [] : closed.map((fill, index) => ({ time: parseTs(fill.closed_at) ?? 0, cum: cumulative[index + 1] }));
 	const costs = closed.map((fill) => num(fill.costs_usd));
 	const slices = closed.map((fill) => num(fill.slice_usd) ?? 0).filter((slice) => slice > 0);
-	const opens = fills
-		.filter((fill) => String(fill.status).toUpperCase() !== 'FAILED')
-		.map((fill) => parseTs(fill.opened_at))
-		.filter((value): value is number => value !== null);
-	const stats = {
-		closed,
+	return {
 		n: closed.length,
 		wins: gains.length,
 		losses: losses.length,
 		net: grossProfit + grossLoss,
-		measuredNet: nets.length ? grossProfit + grossLoss : null,
-		measuredCount: nets.length,
-		coverage,
-		historyGap: false,
 		profitFactor: grossLoss < 0 ? grossProfit / Math.abs(grossLoss) : null,
 		avgPctOfCapital: mean(pctOfCapital),
 		avgHoldHours: mean(holds),
 		costs: costs.every((cost) => cost !== null) ? costs.reduce((sum, cost) => sum + cost, 0) : null,
 		best: nets.length ? Math.max(...nets) : null,
 		worst: nets.length ? Math.min(...nets) : null,
-		failed: fills.filter((fill) => String(fill.status).toUpperCase() === 'FAILED').length,
 		cumulative,
 		timeline,
 		sliced: slices.length,
 		sliceSum: slices.reduce((sum, slice) => sum + slice, 0),
-		firstOpened: opens.length ? Math.min(...opens) : null,
 	};
-	return coverage ? withholdResults(stats, coverage) : stats;
+}
+
+/** Live strategy display only. A verified result always supersedes a reconstruction. */
+export function reconstructedStats(stats: TradeStats) {
+	if (!stats.coverage || stats.historyGap) return null;
+	const sample: { fill: DeskFill; time: number; net: number }[] = [];
+	let estimated = 0;
+	for (const fill of stats.closed) {
+		const net = measuredNet(fill);
+		if (net !== null) {
+			sample.push({ fill, time: parseTs(fill.closed_at) ?? 0, net });
+			continue;
+		}
+		const est = fill.reconstruction;
+		if (fill.measurement_status !== 'unavailable' || !est || !Number.isFinite(est.estimated_pnl_usd)
+			|| !(est.exit_time_ms > 0) || !Number.isFinite(new Date(est.exit_time_ms).getTime())) continue;
+		sample.push({
+			fill: { ...fill, closed_at: new Date(est.exit_time_ms).toISOString(), costs_usd: est.fees_usd - est.funding_credit_usd },
+			time: est.exit_time_ms, net: est.estimated_pnl_usd,
+		});
+		estimated++;
+	}
+	if (!estimated) return null;
+	sample.sort((a, b) => a.time - b.time);
+	const missing = stats.n - sample.length;
+	return {
+		estimated, missing,
+		label: [stats.measuredCount && `${stats.measuredCount} verified`, `${estimated} estimated`, missing && `${missing} missing`].filter(Boolean).join(' · '),
+		stats: {
+			...closeMetrics(sample.map(item => item.fill), sample.map(item => item.net)),
+			firstOpened: stats.firstOpened,
+		},
+	};
 }
 
 export type Severity = 'fail' | 'caution' | 'info';

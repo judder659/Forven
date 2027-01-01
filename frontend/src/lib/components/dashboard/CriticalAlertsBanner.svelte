@@ -1,15 +1,16 @@
 <script lang="ts">
 	/**
 	 * Thin banner at the top of the dashboard surfacing critical health alerts
-	 * (GET /api/health/alerts?severity=critical). Renders nothing when there
-	 * are no critical alerts or when the endpoint is unavailable — the banner
-	 * must never add noise or break the dashboard.
+	 * (GET /api/health/alerts?severity=critical). A connection failure leaves
+	 * previously received alerts visible with their status unverified.
 	 *
 	 * The endpoint only returns alerts whose condition still holds, so the
 	 * banner clears by itself on recovery. Dismiss hides the current alerts;
 	 * any new alert brings the banner back.
 	 */
-	import { onDestroy, onMount } from 'svelte';
+	import { onMount } from 'svelte';
+	import { ApiError } from '$lib/api/core';
+	import { createRealtimeRefresh } from '$lib/utils/realtime';
 	import {
 		getCriticalHealthAlerts,
 		type HealthAlertItem,
@@ -22,7 +23,8 @@
 	let fetched: HealthAlertItem[] = [];
 	let dismissed = new Set<string>(readDismissed());
 	let expanded = false;
-	let timer: ReturnType<typeof setInterval> | null = null;
+	let stale = false;
+	let disposed = false;
 
 	$: alerts = fetched.filter((a) => !dismissed.has(alertKey(a)));
 	$: latest = alerts[0] ?? null;
@@ -73,31 +75,34 @@
 	async function load(): Promise<void> {
 		try {
 			const res = await getCriticalHealthAlerts(FETCH_LIMIT);
+			if (disposed) return;
 			fetched = res.alerts;
-		} catch {
-			// Endpoint unavailable — keep last-known alerts; never surface a
-			// fetch error as a fake critical banner.
+			stale = false;
+		} catch (error) {
+			if (disposed) return;
+			if (error instanceof ApiError && [401, 403].includes(error.status)) {
+				fetched = [];
+				expanded = false;
+			}
+			stale = true;
 		}
 	}
 
-	function tick() {
-		if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-		void load();
-	}
-
 	onMount(() => {
-		void load();
-		timer = setInterval(tick, REFRESH_MS);
-	});
-
-	onDestroy(() => {
-		if (timer) clearInterval(timer);
+		const updates = createRealtimeRefresh(load, {
+			fallbackMs: REFRESH_MS, pollWhenWsOfflineOnly: false, wsEvents: [],
+		});
+		updates.start();
+		return () => {
+			disposed = true;
+			updates.stop();
+		};
 	});
 </script>
 
 {#if latest}
 	<div
-		class="flex-shrink-0 border border-red-900 bg-red-500/5 text-xs"
+		class="flex-shrink-0 rounded-xl border border-[#623541] bg-[#241923] text-[13px]"
 		role="alert"
 		data-testid="critical-alerts-banner"
 	>
@@ -108,6 +113,7 @@
 			<span class="font-bold text-red-300" data-testid="critical-alerts-count">
 				{alerts.length} alert{alerts.length === 1 ? '' : 's'}
 			</span>
+			{#if stale}<span class="text-red-200">Current status unavailable</span>{/if}
 			{#if latest.timestamp}
 				<span class="whitespace-nowrap text-red-300">{formatRelative(latest.timestamp)}</span>
 			{/if}

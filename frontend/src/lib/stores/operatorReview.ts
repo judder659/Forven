@@ -9,8 +9,8 @@ export const modes = [
 ] as const;
 
 export function systemModeDescription(mode: SystemMode): string {
-	if (mode === 'manual') return 'Pause scheduled research and queued autonomous work. You can still run tasks yourself. This does not halt trading or close positions.';
-	if (mode === 'semi_auto') return 'Run the pipeline on ideas you submit. Agents will not generate new ideas on their own. Trading controls stay in effect.';
+	if (mode === 'manual') return 'Pause scheduled research, automatic scans and local stop checks. Open positions stay open. Check their protection before switching. You can still run tasks yourself.';
+	if (mode === 'semi_auto') return 'Run scans and process ideas you submit. Agents will not generate new ideas on their own. Eligible live strategies can place orders within their limits.';
 	return 'Allow agents to generate ideas within the daily budget and advance strategies through the pipeline. Live strategies and bots can place orders within their limits.';
 }
 

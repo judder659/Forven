@@ -26,6 +26,7 @@ from uuid import uuid4
 
 from forven import creation_declaration as design
 from forven.db import agent_task_is_mission, get_db, get_db_immediate, kv_read_scope
+from forven.research_missions import commission_record
 
 if TYPE_CHECKING:
     from forven.creation_research import Assignment
@@ -103,7 +104,7 @@ AUTONOMOUS_TASK_DESCRIPTION = "Write one new trading idea and build a strategy f
         "Pick one idea worth testing. Its mechanism must say what market behaviour it exploits, "
         "why that edge exists, and who is on the other side of the trade. Use inputs that exist "
         "with enough history (see the data schema in your context; list_local_datasets shows "
-        "what is stored). When causal `funding_rate` (already supplied) or an aligned `btc_close` "
+        "what is stored). When causal `funding_rate` or an aligned `btc_close` "
         "reference series is available in the frame, you may use them strictly shifted/causal; "
         "arbitrary multi-asset fetches, order book, options, and news remain unavailable.",
         "Use the assigned research question and prior results to avoid known dead ends. Distinguish "
@@ -293,7 +294,7 @@ def _creation_task(conn: sqlite3.Connection, task_id: str | None) -> sqlite3.Row
     task_id = task_id.strip()
     match = "id" if task_id.isdecimal() else "display_id"
     rows = conn.execute(
-        "SELECT id, agent_id, type, status, source, input_data, strategy_id, created_at, started_at "
+        "SELECT id, agent_id, type, status, source, input_data, strategy_id, created_at, started_at, title, description "
         f"FROM agent_tasks WHERE {match}=? LIMIT 2",
         (task_id,),
     ).fetchall()
@@ -371,7 +372,11 @@ def observed_selection_end(task_display_id: str | None) -> datetime | None:
         if task is None:
             return None
         previous = kv_get(_selection_key(task["id"]))
+        commissioned = commission_record.lookup(conn, task)
     end = _selection_date(previous) if previous is not None else None
+    if commissioned:
+        bound = _selection_date(commissioned["cutoff"])
+        end = max(end, bound) if end else bound
     payload = result_object(task["input_data"]) or {}
     study = payload.get("discovery")
     if (task["type"] == CREATION_TASK_TYPE and payload.get("origin_mode") == AUTONOMOUS_ORIGIN
@@ -530,15 +535,26 @@ def _challenge_key(task_id: int) -> str:
 
 
 def challenge_tool_scope(conn: sqlite3.Connection, ref: str) -> bool:
-    """Select a narrower toolset by the immutable scheduler assignment, even if the mutable payload changed."""
-    return challenge_tools(conn, ref) is not None
+    """Only paired challenges have already performed the registration trade check."""
+    task = _creation_task(conn, ref)
+    return bool(task and conn.execute("SELECT 1 FROM kv WHERE key=?", (_challenge_key(task["id"]),)).fetchone())
 
 
 def challenge_tools(conn: sqlite3.Connection, ref: str) -> frozenset[str] | None:
     from forven.transition_evidence import result_object
 
     task = _creation_task(conn, ref)
-    if not task or not conn.execute("SELECT 1 FROM kv WHERE key=?", (_challenge_key(task["id"]),)).fetchone():
+    if not task:
+        return None
+    if conn.execute("SELECT 1 FROM research_mainnet_commissions WHERE task_id=?", (task["id"],)).fetchone():
+        # Already measured. Permit only the exact registration, retaining
+        # the ordinary intake trade check and all subsequent gates.
+        try:
+            commission_record.lookup(conn, task, active=True)
+        except ValueError:
+            return frozenset()
+        return frozenset({"create_hypothesis", "forven_create_strategy"})
+    if not conn.execute("SELECT 1 FROM kv WHERE key=?", (_challenge_key(task["id"]),)).fetchone():
         return None
     payload = result_object(task["input_data"]) or {}
     contract = payload.get("research_contract")
@@ -551,6 +567,18 @@ def check_challenge_dispatch(task_id: int, payload: dict | None = None) -> None:
     """Never spend on a disabled, substituted or out-of-scope scheduled assignment."""
     ref = str(task_id)
     with kv_read_scope() as conn:
+        task = _creation_task(conn, ref)
+        commissioned = commission_record.lookup(conn, task, active=True)
+        if commissioned and "grant_id" in commissioned:
+            if payload is not None and payload != json.loads(task["input_data"]):
+                raise ValueError("The reviewed discovery assignment changed.")
+            return
+        if payload and "mainnet_commission" in payload:
+            raise ValueError("The reviewed discovery receipt is unavailable.")
+        if commissioned:
+            if payload is not None and payload.get("operator_idea") != json.loads(task["input_data"])["operator_idea"]:
+                raise ValueError("The original research idea changed.")
+            return
         if not challenge_tool_scope(conn, ref) and not (payload and "experiment_version" in payload):
             return
         plan = discovery_plan(ref)
@@ -844,7 +872,8 @@ def declare_discovery_idea(ref: str, fields: dict, *, competing_explanation: obj
                 "origin_model": provider, "origin_model_id": model_id,
             }
             record.update(experiment=experiment.model_dump(), plan_digest=experiment.digest)
-        idea = create_hypothesis(**fields, connection=conn)
+        idea = create_hypothesis(**fields, connection=conn, discovery_study=plan.study,
+                                 discovery_design=record.get("experiment"))
         kv_set(plan.key, {**record, "hypothesis_id": idea["id"],
                           "declaration_hash": _declaration_hash(idea, bind_author=experiment is not None)})
         return idea
@@ -1182,6 +1211,14 @@ def declared_registration_error(
     from forven.symbols import normalize_symbol
 
     try:
+        with kv_read_scope() as connection:
+            task = _creation_task(connection, ref)
+            commissioned = commission_record.lookup(connection, task, active=True)
+            if commissioned:
+                if task["strategy_id"]:
+                    return "The reviewed idea already has a registration."
+                if candidate is not None:
+                    commission_record.require_rule(candidate, commissioned)
         plan = require_declared_idea(ref)
     except ValueError as exc:
         return str(exc)
@@ -1504,7 +1541,20 @@ def record_backtest_preview(*, kind: str, request: dict, result: dict) -> None:
         if isinstance(contract, dict) and contract.get("params_hash") and result.get("start_date"):
             kind = "run_backtest"
             request = _backtest_identity(result, last_open)
-        record_preview(kind=kind, request=request)
+        if record_preview(kind=kind, request=request) and isinstance(result.get("trades"), list):
+            from forven.agents.context import _current_task_display_id_var
+            from forven.db import kv_set
+            from forven.experiment_lineage import behavior, digest
+            from forven.transition_evidence import evidence_timestamp
+
+            start = evidence_timestamp(result.get("start_date"))
+            plan = discovery_plan(_current_task_display_id_var.get())
+            if plan and plan.hypothesis_id and start and isinstance(contract, dict):
+                signature = behavior(result["trades"], start, last_open)
+                if signature:
+                    kv_set(f"forven:behavior:{plan.hypothesis_id}:{digest(request)}", {
+                        **signature, "market": contract.get("asset"), "timeframe": contract.get("timeframe"),
+                    })
 
 
 def discovery_provenance(task_display_id: str | None, *, strategy_id: str | None = None) -> dict[str, Any] | None:
@@ -1554,8 +1604,14 @@ def discovery_provenance(task_display_id: str | None, *, strategy_id: str | None
                 return study
             except (KeyError, TypeError, ValueError) as exc:
                 raise ValueError("Cannot verify the original research handoff and trial count.") from exc
+        registered = commission_record.registered(conn, strategy_id)
+        if registered and registered["origin"] == task_display_id:
+            return {"task_id": registered["task_id"], "trials": 0, "preview_trials": registered["trials"]}
         if task is None:
             return None
+        commissioned = commission_record.lookup(conn, task)
+        if commissioned:
+            return {"task_id": task["id"], "trials": 0, "preview_trials": commissioned["trials"]}
         # Optimizer submission may follow task completion or an edit. Account
         # for the search that actually took place, even if the task changed.
         frozen = kv_get(f"forven:creation_plan:{task['id']}")
@@ -1702,6 +1758,17 @@ def _research_panel(universe: list[str], created_at: str) -> tuple[list[Probe], 
         frames, end=end, fee_bps=fee, slippage_bps=slippage,
         horizons=discovery.HORIZONS, include_extended=True,
     )
+    # Keep these fixed comparisons out of allocation and the discovery grid.
+    try:
+        from forven import alpha_studies
+        from forven.db import kv_set_best_effort
+
+        report = alpha_studies.study(frames, end, fee, slippage)
+        kv_set_best_effort(alpha_studies.KEY, {**report, "generated_at": created_at})
+        studies = [p for p in studies if not p.replicated_on or all(
+            report["coverage"].get(m, {}).get("status") == "ready" for m in p.replicated_on)]
+    except Exception:
+        log.warning("Selection study unavailable", exc_info=True)
     return studies, end.isoformat(), fee, slippage
 
 
@@ -1875,6 +1942,105 @@ def format_discovery_feedback(feedback: Mapping[str, Any] | None) -> str:
     )
 
 
+def _exploration_coverage(market: str, peer: str | None, tf: str, created: str) -> dict:
+    """Measure actual local preview inputs. No run, network fallback or validation data."""
+    import numpy as np
+    import pandas as pd
+
+    from forven.market_data import local_market_replay
+    from forven.strategies.backtest import load_backtest_candles
+    from forven.strategies.candidate_checks import candidate_window, min_feed_coverage_pct
+    from forven.strategies.data_availability import FEED_BY_COLUMN
+    from forven.symbols import normalize_symbol
+
+    symbols = [market, *([peer] if peer else [])]
+    windows = [candidate_window(s, tf, created_at=created) for s in symbols]
+    step = pd.Timedelta(tf.replace("d", "D"))
+    end = min(pd.Timestamp(w["end_date"]) for w in windows)
+    count = int(windows[0]["bars"])
+    start = end - step * (count - 1)
+    opens = pd.date_range(start, end, freq=step)
+    required = min_feed_coverage_pct()
+    ready = set(FEED_BY_COLUMN) | {"btc_close"}
+    shared = {}
+    with local_market_replay():
+        for symbol in symbols:
+            frame = load_backtest_candles(
+                symbol,
+                timeframe=tf,
+                start_date=start.isoformat(),
+                end_date=end.isoformat(),
+                as_of=created,
+                warmup_bars=0,
+                offline_example=True,
+                enrich_market_data=True,
+            )
+            actual = (frame.attrs.get("forven_candle_source") or {}).get("symbol")
+            if (
+                not actual
+                or normalize_symbol(actual).symbol != symbol
+                or frame.empty
+                or not frame.index.is_monotonic_increasing
+                or not frame.index.is_unique
+                or frame.index.max() > end
+            ):
+                raise ValueError("No matching local preview candles.")
+            frame = frame.reindex(opens)
+            close = pd.to_numeric(frame["close"], errors="coerce")
+            valid_bar = np.isfinite(close) & (close > 0)
+            present = set()
+            for column in ready.intersection(frame.columns):
+                values = pd.to_numeric(frame[column], errors="coerce")
+                valid = np.isfinite(values) & valid_bar
+                if column in shared:
+                    valid &= shared[column]
+                shared[column] = valid
+                if (
+                    valid.any()
+                    and valid.sum() * 100 >= required * count
+                    and (
+                        column not in {"long_liq_usd", "short_liq_usd", "open_interest", "btc_close"}
+                        or (values[valid] > 0).any()
+                    )
+                ):
+                    present.add(column)
+            ready &= present
+    if "BTC/USDT" in symbols:
+        ready.discard("btc_close")
+    return {
+        "markets": symbols,
+        "timeframe": tf,
+        "start": start.isoformat(),
+        "last_open": end.isoformat(),
+        "bars": count,
+        "minimum_pct": required,
+        "available": sorted(ready),
+    }
+
+
+def _exploration_inputs(slots: list[tuple[int, str | None]], universe: list[str]) -> dict[int, dict]:
+    from forven.creation_markets import pick_creation_timeframe
+
+    checked = {}
+    reports = {}
+    created = datetime.now(timezone.utc).isoformat()
+    for ordinal, market in slots:
+        if not market:
+            continue
+        peers = [m for m in universe if m != market]
+        peer = peers[(ordinal - 1) % len(peers)] if peers else None
+        tf = pick_creation_timeframe(market, ordinal)
+        key = (market, peer, tf)
+        if key not in checked:
+            try:
+                checked[key] = _exploration_coverage(market, peer, tf, created)
+            except Exception as exc:
+                log.info("Cannot confirm optional inputs for %s %s (%s)", market, tf, type(exc).__name__)
+                checked[key] = {"timeframe": tf, "available": [], "unverified": True}
+        reports[ordinal] = checked[key]
+    return reports
+
+
 def _plan_questions(
     slots: list[tuple[int, str | None]],
     universe: list[str],
@@ -1899,8 +2065,22 @@ def _plan_questions(
             # A data problem can leave questions open. It cannot clear a
             # validation, extend a date range or cause an external data fetch.
             log.warning("No matched event study available for this creation cycle", exc_info=True)
-    return assign_questions(slots, probes=studies, end=end, fee_bps=fee, slippage_bps=slip,
-                            recent=recent, outcomes=outcomes, feedback=discovery_feedback)
+    reports = _exploration_inputs(slots, universe)
+    questions = assign_questions(
+        slots,
+        probes=studies,
+        end=end,
+        fee_bps=fee,
+        slippage_bps=slip,
+        recent=recent,
+        outcomes=outcomes,
+        feedback=discovery_feedback,
+        available_inputs={i: set(v["available"]) for i, v in reports.items()},
+    )
+    for ordinal, question in questions.items():
+        if question.record.get("kind") == "explore" and ordinal in reports:
+            question.record["input_coverage"] = reports[ordinal]
+    return questions
 
 
 def _log_idle(message: str) -> None:
@@ -1923,6 +2103,15 @@ def run_creation_cycle() -> dict[str, Any]:
     if not autonomous_hypothesis_generation_allowed(system_mode):
         _log_idle(f"autonomous generation is off in {system_mode} mode")
         return {"status": "skipped", "reason": f"autonomous generation is off in {system_mode} mode"}
+    from forven.db import get_db
+    from forven.research_missions import creation_status
+
+    # Brain, CLI and scheduler all enter here. A handback restores the
+    # owner's name but must not revive a plan from an earlier revision.
+    with get_db() as conn:
+        origin = creation_status.status(conn)
+    if origin["owner"] != "legacy":
+        raise sqlite3.IntegrityError("Research rehearsal owns scheduled creation")
     settings = creation_settings()
     counts = creation_task_counts()
     if counts["created_today"] >= settings["daily_budget"]:
@@ -2018,6 +2207,14 @@ def run_creation_cycle() -> dict[str, Any]:
             if question.record.get("kind") == "challenge":
                 _selection_date(question.record.get("end_exclusive"))
             description += f"\n\nResearch question\n{question.brief}"
+            if coverage := question.record.get("input_coverage"):
+                feeds = ", ".join(coverage["available"]) or "none confirmed"
+                description += (
+                    f"\n\nLocal preview coverage for {coverage['timeframe']}. Optional inputs meeting the "
+                    f"history check across assigned markets: {feeds}. Choose an original mechanism using "
+                    "only OHLCV or those inputs. Verify the actual candles and timing before declaring "
+                    "the idea. Never substitute inputs for an existing claim."
+                )
             if question.record.get("kind") == "explore" and feedback_section:
                 description += f"\n\n{feedback_section}"
             input_data["discovery"] = dict(question.record)
@@ -2063,6 +2260,13 @@ def run_creation_cycle() -> dict[str, Any]:
         # A mission or a second scheduler may win the last slot while we build
         # the brief. Serialize only the final admission and assignment.
         with kv_write_scope() as conn:
+            owner = creation_status.status(conn)
+            if owner["owner"] != "legacy":
+                raise sqlite3.IntegrityError("Research rehearsal owns scheduled creation")
+            if owner["version"] != origin["version"]:
+                if task_ids:
+                    break
+                return {"status": "skipped", "reason": "creation ownership changed during planning"}
             locked = creation_task_counts(connection=conn)
             if (not autonomous_hypothesis_generation_allowed(get_system_mode())
                     or day != datetime.now(timezone.utc).date().isoformat()
@@ -2164,6 +2368,55 @@ def _idea_receipt(
     return {**receipt, "ok": True}
 
 
+def _idea_digest(idea: dict[str, Any], clean_url: str) -> str:
+    return hashlib.sha256(
+        json.dumps({"idea": idea, "url": clean_url}, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _enqueue_idea(
+    conn: sqlite3.Connection, key: str, digest: str, idea: dict[str, Any], source: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """The caller owns the writer so a linked operator decision commits with its task."""
+    if not conn.in_transaction:
+        raise RuntimeError("Idea submission requires a writer.")
+    label = idea["title"] or idea["text"][:80] or (source or {}).get("url") or "operator idea"
+    from forven.brain import assign_task
+
+    receipt = _idea_receipt(conn, key, digest)
+    if receipt is not None:
+        return receipt
+    task_id = assign_task(
+        agent_id=CREATION_AGENT_ID,
+        task_type=CREATION_TASK_TYPE,
+        title=f"Build a strategy from the operator's idea: {label}"[:200],
+        description=_operator_task_description(idea, source),
+        input_data={
+            "submission_id": key,
+            "origin_mode": OPERATOR_ORIGIN,
+            "operator_idea": idea,
+            "source_url": (source or {}).get("url"),
+            "source_type": (source or {}).get("source_type"),
+            "source_title": (source or {}).get("title"),
+        },
+        priority=5,
+        source="user",
+        connection=conn,
+    )
+    task = conn.execute("SELECT status, error FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+    if task is None:
+        raise RuntimeError("The task was not saved.")
+    rejection = None if task["status"] == "pending" else task["error"] or "The task was blocked."
+    conn.execute(
+        "INSERT INTO idea_submissions (submission_id, request_digest, task_id, rejection) "
+        "VALUES (?, ?, ?, ?)", (key, digest, task_id, rejection),
+    )
+    receipt = _idea_receipt(conn, key, digest, created=True)
+    if receipt is None:
+        raise RuntimeError("The submission receipt was not saved.")
+    return receipt
+
+
 def submit_idea(
     *,
     submission_id: str | None = None,
@@ -2195,9 +2448,7 @@ def submit_idea(
     if not isinstance(key, str) or not re.fullmatch(SUBMISSION_ID_PATTERN, key):
         return {"ok": False, "error_code": "invalid_submission_id", "error": "Invalid submission ID."}
     # Bind the normalized intent, never a downloaded article that may change on retry.
-    digest = hashlib.sha256(
-        json.dumps({"idea": idea, "url": clean_url}, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    digest = _idea_digest(idea, clean_url)
     if submission_id is not None or clean_url:
         try:
             with get_db() as conn:
@@ -2234,44 +2485,10 @@ def submit_idea(
         if not idea["title"] and source["title"]:
             idea["title"] = source["title"]
 
-    label = idea["title"] or idea["text"][:80] or (source or {}).get("url") or "operator idea"
-    from forven.brain import assign_task
-
     try:
         # Fetch outside the lock, then serialize the second read, task and receipt.
         with get_db_immediate() as conn:
-            receipt = _idea_receipt(conn, key, digest)
-            if receipt is not None:
-                return receipt
-            task_id = assign_task(
-                agent_id=CREATION_AGENT_ID,
-                task_type=CREATION_TASK_TYPE,
-                title=f"Build a strategy from the operator's idea: {label}"[:200],
-                description=_operator_task_description(idea, source),
-                input_data={
-                    "submission_id": key,
-                    "origin_mode": OPERATOR_ORIGIN,
-                    "operator_idea": idea,
-                    "source_url": (source or {}).get("url"),
-                    "source_type": (source or {}).get("source_type"),
-                    "source_title": (source or {}).get("title"),
-                },
-                priority=5,
-                source="user",
-                connection=conn,
-            )
-            task = conn.execute("SELECT status, error FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
-            if task is None:
-                raise RuntimeError("The task was not saved.")
-            rejection = None if task["status"] == "pending" else task["error"] or "The task was blocked."
-            conn.execute(
-                "INSERT INTO idea_submissions (submission_id, request_digest, task_id, rejection) "
-                "VALUES (?, ?, ?, ?)", (key, digest, task_id, rejection),
-            )
-            receipt = _idea_receipt(conn, key, digest, created=True)
-            if receipt is None:
-                raise RuntimeError("The submission receipt was not saved.")
-            return receipt
+            return _enqueue_idea(conn, key, digest, idea, source)
     except Exception as exc:
         log.warning("Could not queue the submission (%s)", type(exc).__name__)
         # Preserve actionable queue status without echoing SQLite details,

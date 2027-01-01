@@ -45,6 +45,7 @@ beforeEach(() => {
 	navMocks.goto.mockReset();
 	apiMocks.acknowledgeNotification.mockReset().mockResolvedValue({ ok: true });
 	apiMocks.acknowledgeNotifications.mockReset().mockResolvedValue({ ok: true, count: 0 });
+	apiMocks.updateNotificationPreferences.mockReset().mockImplementation(async updates => updates);
 });
 
 afterEach(() => {
@@ -122,6 +123,18 @@ describe('NotificationCenter component', () => {
 
 		expect(navMocks.goto).toHaveBeenCalledWith('/live-trades');
 		expect(target.querySelector('[data-testid="notification-center-panel"]')).toBeNull();
+	});
+
+	it('reports an offline acknowledgement without hiding the backend notification', async () => {
+		notify({ category: 'system_critical', message: 'Important issue', backendId: 101, ackToken: 'token-101' });
+		apiMocks.acknowledgeNotification.mockRejectedValueOnce(new Error('Offline'));
+		render();
+		target.querySelector<HTMLButtonElement>('[data-testid="notification-center-trigger"]')!.click();
+		await flush();
+		target.querySelector<HTMLButtonElement>('[aria-label="Dismiss notification"]')!.click();
+		await flush();
+		expect(target.querySelector('[role="alert"]')?.textContent).toContain('Offline');
+		expect(target.querySelector('[data-testid="notification-item"]')?.textContent).toContain('Important issue');
 	});
 
 	it('reviews a named mute before writing, and supports undo', async () => {

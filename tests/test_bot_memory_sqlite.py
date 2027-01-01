@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import hashlib
+import json
 from pathlib import Path
 import sqlite3
 
@@ -79,6 +80,72 @@ def test_migration_idempotent_and_deletion_permanent(profile: Path) -> None:
     BotMemory("A").delete_collection()
     assert BotMemory("A").list_recent() == []
     assert hashlib.sha256(path.read_bytes()).digest() == digest
+
+
+def test_mixed_legacy_timestamps_import_without_reordering_or_losing_notes(profile: Path) -> None:
+    path = legacy(profile)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE embedding_metadata SET string_value='market signal' WHERE key='chroma:document'")
+        db.execute("UPDATE embedding_metadata SET string_value=NULL, int_value=1767484800000 WHERE key='timestamp' AND id=2")
+        for index, key, stamp in (
+            (3, "seconds", (None, None, 1767398400.25, None)),
+            (4, "missing", None),
+            (5, "null", (None, None, None, None)),
+            (6, "epoch", (None, 0, None, None)),
+            (7, "unknown", (None, None, None, 1)),
+        ):
+            db.execute("INSERT INTO embeddings VALUES(?, 'seg', ?)", (index, key))
+            db.execute("INSERT INTO embedding_metadata VALUES(?, 'chroma:document', 'market signal',NULL,NULL,NULL)", (index,))
+            db.execute("INSERT INTO embedding_metadata VALUES(?, 'bot_id', 'A',NULL,NULL,NULL)", (index,))
+            if stamp is not None:
+                db.execute("INSERT INTO embedding_metadata VALUES(?, 'timestamp',?,?,?,?)", (index, *stamp))
+
+    digest = hashlib.sha256(path.read_bytes()).digest()
+    memory = BotMemory("A")
+    expected = [
+        ("second", "2026-01-04T00:00:00+00:00"),
+        ("seconds", "2026-01-03T00:00:00.250000+00:00"),
+        ("first", "2026-01-01"),
+        ("epoch", "1970-01-01T00:00:00+00:00"),
+        ("unknown", ""), ("null", ""), ("missing", ""),
+    ]
+    assert [(row["id"], row["metadata"]["timestamp"]) for row in memory.list_recent()] == expected
+    assert [(row["id"], row["metadata"]["timestamp"]) for row in memory.search("market signal")] == expected
+    assert [row["metadata"]["timestamp"] for row in memory.recall("market signal", len(expected))] == [
+        stamp for _, stamp in expected
+    ]
+    with closing(sqlite3.connect(profile / "bot-memory.sqlite3")) as db:
+        assert db.execute("SELECT doc,stamp FROM notes ORDER BY stamp DESC,id DESC").fetchall() == expected
+        assert db.execute("SELECT COUNT(*) FROM imported WHERE bot='A'").fetchone() == (1,)
+    assert hashlib.sha256(path.read_bytes()).digest() == digest
+
+
+def test_already_imported_decimal_dates_read_in_order_without_rewriting_notes(profile: Path) -> None:
+    memory = BotMemory("A")
+    assert memory.list_recent() == []
+    path = profile / "bot-memory.sqlite3"
+    original = [
+        ("old-iso", "2026-01-01T00:00:00+00:00"),
+        ("seconds", "1767398400.25"),
+        ("milliseconds", "1767484800000"),
+        ("missing", ""),
+        ("unknown", "1e99"),
+    ]
+    with closing(sqlite3.connect(path)) as db, db:
+        for key, stamp in original:
+            inserted = db.execute("INSERT INTO notes(bot,doc,stamp,metadata) VALUES ('A',?,?,?)",
+                                  (key, stamp, json.dumps({"bot_id": "A", "timestamp": stamp})))
+            db.execute("INSERT INTO contents(rowid,body) VALUES (?, 'market signal')", (inserted.lastrowid,))
+    assert [row["id"] for row in memory.search("market signal", 3)] == ["milliseconds", "seconds", "old-iso"]
+    assert [row["id"] for row in memory.list_recent(3)] == ["milliseconds", "seconds", "old-iso"]
+    assert [row["metadata"]["timestamp"] for row in memory.recall("market signal")] == [
+        "2026-01-04T00:00:00+00:00", "2026-01-03T00:00:00.250000+00:00", "2026-01-01T00:00:00+00:00", "", "",
+    ]
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT doc,stamp FROM notes ORDER BY id").fetchall() == original
+        assert [json.loads(row[0])["timestamp"] for row in db.execute("SELECT metadata FROM notes ORDER BY id")] == [
+            stamp for _, stamp in original
+        ]
 
 
 @pytest.mark.parametrize("change", [

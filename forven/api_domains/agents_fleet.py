@@ -28,7 +28,9 @@ from typing import Any
 from forven.agent_spend import Spend, attach_task_usage, daily_spend, summarize, utc_now, window_params
 from forven.db import format_prefixed_id, get_db, kv_get, unresolved_agent_call
 from forven.operational_privacy import log_text, log_view
+from forven.research_missions.brain_missions import assignment_hold
 from forven.roster import LIVE_AGENTS, SKEPTIC_ID, is_experiment_review
+from forven.scheduler_status import SCHEDULER_FAILURE_STATUSES
 from forven.task_timeouts import REAPER_GRACE_MINUTES, resolve_agent_task_timeout_seconds
 
 WINDOWS: dict[str, int] = {"24h": 24, "7d": 24 * 7}
@@ -175,21 +177,22 @@ def _resumable_ids(conn: Any, task_ids: Iterable[int]) -> set[int]:
         chunk = ids[start:start + 400]
         keys = [f"agent_checkpoint:{task_id}" for task_id in chunk]
         rows = conn.execute(
-            "SELECT key, "
+            "SELECT t.id, t.agent_id, t.input_data, "
             "COALESCE(json_extract(value, '$.inflight'), 0) AS inflight, "
             "COALESCE(json_array_length(value, '$.messages'), 0) AS messages, "
             "json_type(value, '$.pending_handoff') AS handoff, "
             "json_type(value, '$.data_preflight') AS preflight, "
             "COALESCE(json_extract(value, '$.billing_preflight'), 0) AS billing "
-            f"FROM kv WHERE key IN ({','.join('?' * len(keys))}) AND json_valid(value)",
+            "FROM kv JOIN agent_tasks t ON t.id=CAST(substr(key, instr(key, ':') + 1) AS INTEGER) "
+            f"WHERE key IN ({','.join('?' * len(keys))}) AND json_valid(value)",
             keys,
         ).fetchall()
         for row in rows:
             if row["inflight"]:
                 continue
             present = bool(row["billing"]) or row["messages"] > 0 or row["handoff"] not in (None, "null") or row["preflight"] not in (None, "null")
-            task_id = int(str(row["key"]).split(":", 1)[1])
-            if present and not unresolved_agent_call(conn, task_id):
+            task_id = row["id"]
+            if present and not unresolved_agent_call(conn, task_id) and not assignment_hold(conn, row):
                 resumable.add(task_id)
     return resumable
 
@@ -306,9 +309,12 @@ def build_spend(days: int = 30, *, now: datetime | None = None) -> dict[str, Any
 
 
 def _scheduler_problems(conn: Any) -> list[dict[str, Any]]:
+    placeholders = ", ".join("?" for _ in SCHEDULER_FAILURE_STATUSES)
     rows = conn.execute(
         "SELECT id, name, command, last_status, last_error, last_run_at, running_since, next_run_at "
-        "FROM scheduler_jobs WHERE enabled = 1 AND LOWER(COALESCE(last_status, '')) = 'error'"
+        "FROM scheduler_jobs WHERE enabled = 1 "
+        f"AND LOWER(TRIM(last_status, char(9, 10, 11, 12, 13, 32))) IN ({placeholders})",
+        SCHEDULER_FAILURE_STATUSES,
     ).fetchall()
     return [
         {

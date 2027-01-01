@@ -162,6 +162,34 @@ def test_poll_finds_compact_json_and_does_not_expire_a_healthy_long_run(queued_b
     assert jobs.get_job_compat("bt-healthy")["status"] == "failed"
 
 
+def test_poll_keeps_a_live_manual_job_waiting_for_its_worker_slot(queued_body, monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven import backtest_api
+
+    started, release = threading.Event(), threading.Event()
+
+    def run(body: BacktestSubmitBody, *, job_id: str, result_id: str) -> dict:
+        started.set()
+        assert release.wait(10)
+        return {"job_id": job_id, "result_id": result_id, "status": "succeeded"}
+
+    monkeypatch.setattr(core, "post_backtest_submit", run)
+    monkeypatch.setattr(backtest_api, "publish_committed_result", lambda *args: None)
+    first = backtest_jobs.submit_backtest_job(queued_body)
+    try:
+        assert started.wait(2)
+        next_job = backtest_jobs.submit_backtest_job(queued_body)
+        old = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+        with get_db() as conn:
+            conn.execute("""UPDATE backtest_results SET
+                config_json=json_set(config_json, '$.submitted_at', ?, '$.heartbeat_at', ?)
+                WHERE result_id=?""", (old, old, next_job["result_id"]))
+        assert jobs.get_job_compat(next_job["job_id"])["status"] == "queued"
+    finally:
+        release.set()
+    assert _finished(first["job_id"])["status"] == "succeeded"
+    assert _finished(next_job["job_id"])["status"] == "succeeded"
+
+
 def test_full_queue_rejects_without_creating_a_phantom_job(queued_body, monkeypatch):
     capacity = threading.BoundedSemaphore(1)
     capacity.acquire()

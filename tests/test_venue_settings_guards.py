@@ -113,6 +113,148 @@ def test_pending_recovery_protects_missing_local_positions(forven_db: Path) -> N
     assert e.value.status_code == 409
 
 
+@pytest.mark.parametrize("field", ["recovery_open_order_count", "recovery_position_count"])
+@pytest.mark.parametrize(("section", "edit"), [
+    ("hyperliquid", {"wallet_address": OTHER}),
+    ("hyperliquid", {"use_testnet": True}),
+    ("risk", {"live_books_enabled": True}),
+    ("risk", {"live_equity_include_master": True}),
+])
+def test_aligned_exchange_exposure_keeps_the_verified_route(
+    forven_db: Path, field: str, section: str, edit: dict,
+) -> None:
+    from forven.daemon import account_scope
+
+    before = {
+        "hyperliquid_wallet": ACCOUNT, "hyperliquid_testnet": False,
+        "live_books_enabled": "live_equity_include_master" in edit,
+    }
+    db.kv_set("forven:settings", before)
+    db.kv_set("daemon_state", {
+        "recovery_active": False, "recovery_status": "ok", "recovery_network": "mainnet",
+        field: 1, "last_reconcile_scope": account_scope(False),
+    })
+    with pytest.raises(HTTPException) as exc:
+        api_core.put_settings_section(section, edit)
+    assert exc.value.status_code == 409
+    assert db.kv_get("forven:settings") == before
+    assert api_core.put_settings_section("risk", {"max_daily_loss_pct": 4})["max_daily_loss_pct"] == 4
+
+
+@pytest.mark.parametrize("selected", [False, True])
+@pytest.mark.parametrize("legacy", [
+    {}, {"hyperliquid_testnet": ""}, {"hyperliquid_testnet": "unknown"}, {"hyperliquid_testnet": 3},
+])
+def test_legacy_live_wallet_can_confirm_network_while_its_entries_stay_on_hold(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch, selected: bool, legacy: dict,
+) -> None:
+    from forven import daemon
+
+    monkeypatch.setenv("FORVEN_EXECUTION_MODE", "live")
+    monkeypatch.setenv("FORVEN_HL_USE_TESTNET", str(not selected).lower())
+    db.kv_set("forven:settings", {"hyperliquid_wallet": ACCOUNT, **legacy})
+    api_core.seed_default_research_settings()
+    monkeypatch.setattr(daemon, "get_positions", lambda **_: pytest.fail("No network selected"))
+    state = daemon._default_recovery_state()
+    daemon._begin_owner_recovery(state)
+    daemon.run_startup_recovery_preflight(state)
+    db.kv_set("daemon_state", state)
+    assert state["recovery_active"] and state["recovery_network"] is None
+    assert api_core.get_settings()["hyperliquid_testnet"] is None
+    receipt = api_core.put_settings_section("risk", {"max_daily_loss_pct": 4})
+    assert receipt.get("hyperliquid_testnet") is None
+    raw = db.kv_get("forven:settings")
+    if legacy:
+        assert raw["hyperliquid_testnet"] == legacy["hyperliquid_testnet"]
+    else:
+        assert "hyperliquid_testnet" not in raw
+    for edit in ({"wallet_address": OTHER}, {"api_address": OTHER}):
+        with pytest.raises(HTTPException) as exc:
+            api_core.put_settings_section("hyperliquid", {"use_testnet": selected, **edit})
+        assert exc.value.status_code == 409
+    saved = api_core.put_settings_section("hyperliquid", {"use_testnet": selected})
+    assert saved["hyperliquid_testnet"] is selected
+    assert saved["hyperliquid_wallet"] == ACCOUNT
+    assert api_core.get_settings()["hyperliquid_testnet"] is selected
+    assert any(
+        item["id"] == "hyperliquid.hyperliquid_testnet" and item["from"] is None and item["to"] is selected
+        for item in saved["audit_log"]
+    )
+    assert daemon._get_testnet() is selected
+    assert daemon._exchange_credentials_status() == (True, None)
+    assert db.kv_get("daemon_state") == state
+    with pytest.raises(HTTPException) as exc:
+        api_core.put_settings_section("hyperliquid", {"use_testnet": not selected})
+    assert exc.value.status_code == 409
+
+
+@pytest.mark.parametrize(("raw", "selected"), [(" false ", False), ("n", False), (1, True), ("yes", True)])
+def test_known_legacy_network_flags_match_the_active_wallet(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch, raw: object, selected: bool,
+) -> None:
+    from forven import daemon
+
+    monkeypatch.setenv("FORVEN_EXECUTION_MODE", "live")
+    db.kv_set("forven:settings", {"hyperliquid_wallet": ACCOUNT, "hyperliquid_testnet": raw})
+    assert daemon._get_testnet() is selected
+    assert daemon._exchange_credentials_status() == (True, None)
+    assert api_core.get_settings()["hyperliquid_testnet"] is selected
+    assert db.kv_get("forven:settings")["hyperliquid_testnet"] == raw
+
+
+@pytest.mark.parametrize("bad", ["unknown", "", 3, {}])
+def test_invalid_selection_does_not_save_a_fallback_network(forven_db: Path, bad: object) -> None:
+    before = {"hyperliquid_wallet": ACCOUNT}
+    db.kv_set("forven:settings", before)
+    with pytest.raises(HTTPException) as exc:
+        api_core.put_settings_section("hyperliquid", {"use_testnet": bad})
+    assert exc.value.status_code == 422
+    assert db.kv_get("forven:settings") == before
+
+
+@pytest.mark.parametrize("owner_matches", [True, False])
+@pytest.mark.parametrize("activity", ["reported_order", "new_trade", "new_reservation"])
+def test_network_confirmation_preserves_the_exact_exposed_account(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch, owner_matches: bool, activity: str,
+) -> None:
+    from forven import daemon
+
+    monkeypatch.setenv("FORVEN_EXECUTION_MODE", "live")
+    db.kv_set("forven:settings", {"hyperliquid_wallet": ACCOUNT})
+    original = daemon.account_scope(False)
+    assert original
+    if not owner_matches:
+        db.kv_set("forven:settings", {"hyperliquid_wallet": OTHER})
+    db.kv_set("daemon_state", {
+        "recovery_status": "ok", "recovery_network": "mainnet", "last_reconcile_scope": original,
+        "recovery_open_order_count": int(activity == "reported_order"),
+    })
+    if activity == "new_reservation":
+        from forven.exchange.risk import register
+
+        register("T_CONFIRM", "BTC", "long", "S_TEST", 0.01, 100.0, execution_type="live", book="long")
+    else:
+        _insert_live_trade("T_CONFIRM")
+    state = daemon._default_recovery_state()
+    daemon._begin_owner_recovery(state)
+    monkeypatch.setattr(daemon, "get_positions", lambda **_: pytest.fail("Network is still ambiguous"))
+    daemon.run_startup_recovery_preflight(state)
+    db.kv_set("daemon_state", state)
+    assert state["recovery_account_scope"] == original
+    assert state["recovery_active"] and state["recovery_requires_operator"]
+    with pytest.raises(HTTPException) as exc:
+        api_core.put_settings_section("hyperliquid", {"use_testnet": True})
+    assert exc.value.status_code == 409
+    if owner_matches:
+        saved = api_core.put_settings_section("hyperliquid", {"use_testnet": False})
+        assert saved["hyperliquid_testnet"] is False
+    else:
+        with pytest.raises(HTTPException) as exc:
+            api_core.put_settings_section("hyperliquid", {"use_testnet": False})
+        assert exc.value.status_code == 409
+    assert db.kv_get("daemon_state") == state
+
+
 def test_matching_wallet_and_unrelated_risk_changes_remain_available(forven_db: Path) -> None:
     db.kv_set("forven:settings", {"hyperliquid_wallet": ACCOUNT})
     _insert_live_trade("T_UNCHANGED")

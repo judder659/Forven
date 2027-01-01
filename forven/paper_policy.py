@@ -312,6 +312,7 @@ def audit_paper_evidence(*, limit_examples: int = 25) -> dict[str, Any]:
     Strictly read-only: never mutates strategy records, reruns backtests, or
     consumes holdout attempts.
     """
+    from forven.evidence_quality import PAPER_EXIT_OK_SQL
     from forven.strategies.execution_contract import execution_binding
 
     counts = {
@@ -337,10 +338,10 @@ def audit_paper_evidence(*, limit_examples: int = 25) -> dict[str, Any]:
         trade_counts = {
             str(r[0]): int(r[1])
             for r in conn.execute(
-                """SELECT COALESCE(strategy_id, strategy) AS sid, COUNT(*)
+                f"""SELECT COALESCE(strategy_id, strategy) AS sid, COUNT(*)
                    FROM trades
                    WHERE LOWER(COALESCE(execution_type, '')) = 'paper'
-                     AND UPPER(COALESCE(status, '')) = 'CLOSED'
+                     AND UPPER(COALESCE(status, '')) = 'CLOSED' AND ({PAPER_EXIT_OK_SQL})
                    GROUP BY sid"""
             ).fetchall()
         }

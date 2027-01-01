@@ -22,7 +22,7 @@ const tab = (page: Page, name: RegExp) => page.getByRole('navigation', { name: '
 const details = (page: Page) => page.getByRole('region', { name: 'Mission details' });
 const confirm = (page: Page) => page.getByRole('dialog').getByTestId('desk-confirm-go');
 
-function workerStep(id: string, action: 'interrupt' | 'continue' | 'study' | 'review') {
+function workerStep(id: string, action: 'interrupt' | 'continue' | 'study' | 'review' | 'compare') {
 	const home = process.env.FORVEN_E2E_MISSION_HOME;
 	if (!home) throw new Error('Missing disposable API home');
 	return promisify(execFile)('python', ['-m', 'tests.mission_browser_worker', home, id, action], {
@@ -101,6 +101,26 @@ async function exerciseDiscoveries(page: Page, id: string, expectedSample: strin
 	await expect(page).toHaveURL('/agents?tab=missions&missionId=' + id);
 	await expect(details(page)).toContainText('Completed');
 }
+
+test('Discoveries works without provider setup and still shows critical service notices', async ({ page }) => {
+	await page.route('**/api/agents/provider-health', route => route.fulfill({ json: {
+		count: 1, warnings: [{ agent_id: 'example-worker', provider: 'offline-example', fallback: null }],
+		runtime: [{ provider: 'existing-provider', state: 'down', kind: 'quota', message: 'Test provider quota exhausted' }],
+	} }));
+	await page.goto('/agents?tab=discoveries');
+	const history = page.getByTestId('research-discoveries');
+	const setup = page.getByRole('button', { name: 'Connect provider', exact: true });
+	const critical = page.getByRole('alert').filter({ hasText: 'Test provider quota exhausted' });
+	await expect(history).toContainText('0 trusted findings');
+	await expect(critical).toBeVisible();
+	await expect(setup).toHaveCount(0);
+	await tab(page, /^Overview/).press('Enter');
+	await expect(setup).toBeVisible();
+	await tab(page, /^Discoveries/).press('Enter');
+	await expect(history.getByRole('button', { name: 'Check for new results' })).toBeEnabled();
+	await expect(setup).toHaveCount(0);
+	await expect(critical).toBeVisible();
+});
 
 test('draft survives a lost receipt and an older tab cannot start a changed comparison', async ({ page, context, request }) => {
 	test.setTimeout(60_000);
@@ -351,6 +371,55 @@ test('keyboard reconciliation settles the saved response and resumes the real of
 	await expect(review).toContainText('No objections were recorded.');
 	await expect(result).toContainText('Contradicted');
 	await exerciseDiscoveries(page, id, '32 closed trades');
+
+	// A different experiment on the exact same data adds no fresh input.
+	const repeat = await (await request.post(collection, {
+		data: { ...draft, submission_id: randomUUID() },
+	})).json() as ResearchMission;
+	const started = await request.post(collection + '/' + repeat.id + '/commands', { data: {
+		command_id: randomUUID(), action: 'start', expected_version: repeat.version,
+	} });
+	expect((await started.json()).state).toBe('active');
+	await workerStep(repeat.id, 'compare');
+	await page.goto('/agents?tab=discoveries&missionId=' + repeat.id);
+	const history = page.getByTestId('research-discoveries');
+	await history.getByRole('button', { name: 'Check for new results' }).press('Enter');
+	await history.getByRole('button', { name: 'Save this page' }).press('Enter');
+	const through = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+	await history.getByLabel('Saved through (UTC)').fill(through);
+	await history.getByRole('button', { name: 'Search', exact: true }).press('Enter');
+	await expect(page).toHaveURL(new RegExp('savedThrough=' + through));
+	await history.getByRole('link', { name: 'View details' }).press('Enter');
+	await expect(history.getByRole('button', { name: 'Compare studies' })).toBeVisible();
+	await page.goBack();
+	await expect(history.getByLabel('Saved through (UTC)')).toHaveValue(through);
+	await page.reload();
+	await expect(history.getByLabel('Saved through (UTC)')).toHaveValue(through);
+	await history.getByRole('button', { name: 'Clear filters' }).press('Enter');
+	await expect(page).toHaveURL('/agents?tab=discoveries&missionId=' + repeat.id);
+	await history.getByRole('link', { name: 'View details' }).press('Enter');
+	await history.getByRole('button', { name: 'Compare studies' }).press('Enter');
+	const comparison = history.getByRole('region', { name: 'Study comparison' });
+	await expect(comparison).toContainText('2 studies in scope');
+	await expect(comparison).toContainText('1 distinct input set');
+	await expect(comparison).toContainText('Same conclusion · Shared inputs');
+	await expect(comparison.getByTestId('comparison-record')).toHaveCount(2);
+	expect(await history.evaluate(node => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+	await comparison.getByRole('link', { name: 'View related result' }).press('Enter');
+	await expect(history).toContainText('Reviewed');
+	await history.getByLabel('Correction reason').selectOption('measurement');
+	await history.getByRole('button', { name: 'Flag for correction' }).press('Enter');
+	await expect(history).toContainText('Flagged for correction · Measurement');
+	await page.reload();
+	await expect(history).toContainText('Flagged for correction · Measurement');
+	await expect(history.getByRole('button', { name: 'Flag for correction' })).toHaveCount(0);
+	await history.getByRole('button', { name: 'Compare studies' }).press('Enter');
+	await expect(comparison).toContainText('correction request');
+	await comparison.getByText('Review coverage by outcome').press('Enter');
+	await expect(comparison.getByText('1 of 2 reviewed · 1 flagged')).toBeVisible();
+	await history.getByRole('button', { name: 'Close comparison' }).press('Enter');
+	await history.getByRole('link', { name: 'Open mission' }).press('Enter');
+	await expect(page).toHaveURL('/agents?tab=missions&missionId=' + id);
 	expect((await read()).usage).toEqual(completed.usage);
 });
 
@@ -499,4 +568,179 @@ test('keyboard settings replay preserves the operator profile and records one ci
 	await fitsNarrowScreen(page);
 	await exerciseDiscoveries(page, draft.id, '11 valid investigations');
 	expect(await readSetting()).toEqual(before);
+});
+
+test('agent network opens the roster, reviewer and mission editor without starting work', async ({ page }) => {
+	const writes: string[] = [];
+	page.on('request', request => {
+		const path = new URL(request.url()).pathname;
+		if (request.method() !== 'GET' && /^\/api\/(agents|research)\//.test(path)) writes.push(path);
+	});
+	await page.emulateMedia({ reducedMotion: 'reduce' });
+	await page.goto('/agents');
+	const map = page.getByTestId('agent-network');
+	await expect(map.getByRole('button', { name: 'Map', exact: true })).toHaveAttribute('aria-pressed', 'true');
+	await expect(map.getByRole('button', { name: /^Brain/ })).toBeEnabled();
+	await expect(page.getByTestId('research-output')).toBeVisible();
+	for (const width of [1440, 960, 390, 320]) {
+		await page.setViewportSize({ width, height: 950 });
+		await expect(map).toBeVisible();
+		expect(await map.evaluate(node => node.getBoundingClientRect().right - innerWidth)).toBeLessThanOrEqual(1);
+		await expect.poll(() => map.locator('canvas').evaluate((el: HTMLCanvasElement) =>
+			el.getContext('2d')?.getImageData(el.width / 2, el.height / 2, 1, 1).data[3]
+		)).toBeGreaterThan(0);
+	}
+	await map.getByRole('button', { name: /^Skeptic/ }).click();
+	await expect(page.getByRole('dialog', { name: 'Skeptic' })).toContainText('independent reviewer');
+	await page.keyboard.press('Escape');
+	await map.getByRole('button', { name: 'List', exact: true }).click();
+	await expect(page.getByTestId('agents-roster')).toBeVisible();
+	await map.getByRole('button', { name: 'Map', exact: true }).click();
+	await map.getByRole('button', { name: /^Brain/ }).click();
+	await expect(page.getByTestId('agent-drawer')).toContainText('Brain');
+	await page.keyboard.press('Escape');
+	await expect(page.getByTestId('agent-drawer')).toHaveCount(0);
+	await page.getByTestId('agents-brief').click();
+	await expect(page.getByRole('dialog')).toContainText('30-day spend');
+	await page.keyboard.press('Escape');
+	await page.getByRole('link', { name: 'New mission' }).click();
+	await expect(page.locator('#mission-form-title')).toBeFocused();
+	expect(writes).toEqual([]);
+});
+
+test('existing investigation stays visible when new paper missions are off', async ({ page }) => {
+	const actions: string[] = [];
+	await page.route('**/api/research/missions?*', route => route.fulfill({ json: {
+		enabled: false, disabled_reason: 'Paper missions disabled', items: [], next_cursor: null,
+	} }));
+	await page.route('**/api/research/mainnet', route => {
+		if (route.request().method() !== 'GET') {
+			actions.push(route.request().method());
+			return route.abort();
+		}
+		return route.fulfill({ json: {
+			enabled: true, active: true, investigating: true, pending: false, version: 3, hold: null,
+			last_check: null, next_check: null, expires_at: null, start_context: null, previous: null,
+			report: {
+				start: '2026-01-01', end: '2026-01-08', live_verified: 12, live_unverified: 6, paper_members: 3,
+				findings: [{ key: 'live:receipts', title: 'Missing receipts', evidence: 'Six closes need verification.',
+					action: 'Compare the unmatched closes with the local ledger.', repeated: false }],
+				study: {
+					key: 'live:receipts', title: 'Trade receipt coverage', state: 'waiting',
+					control: 'Use the prior seven days.', test: 'Check the following week.',
+					evidence: '12 of 18 verified', conclusion: 'Collecting a new week.',
+					started_at: new Date().toISOString(), due_at: new Date(Date.now() + 5 * 86400000).toISOString(),
+					evidence_digest: 'a'.repeat(64), options: [],
+				},
+			},
+			automation: {
+				enabled: true, state: 'reviewing', detail: 'One blinded review reserved.',
+				task_id: null, model: 'Example model', tokens: null, estimated_microusd: null,
+				expires_at: null, next_check: null,
+			},
+		} });
+	});
+	await page.goto('/agents');
+	const network = page.getByTestId('agent-network');
+	await expect(network.getByRole('button', { name: /^Skeptic · Working/ })).toBeVisible();
+	await expect(page.getByRole('link', { name: 'New mission' })).toHaveCount(0);
+	const missions = page.getByRole('region', { name: 'Active missions' });
+	await missions.getByRole('button', { name: /Trade receipt coverage/ }).click();
+	const dialog = page.getByRole('dialog', { name: 'Trade receipt coverage' });
+	await expect(dialog).toContainText('12 of 18 verified');
+	await dialog.getByRole('button', { name: 'View mainnet research' }).click();
+	await expect(page.getByRole('region', { name: 'Mainnet research' })).toBeFocused();
+	await page.route('**/api/brain/decisions?*', route => route.fulfill({ json: { items: [{ id: 23 }] } }));
+	await page.route('**/api/brain/decisions/23', route => route.fulfill({ json: {
+		id: 23, situation_summary: 'Review the latest backtests.', created_at: new Date().toISOString(),
+		linked_tasks: [{ id: 17, agent_id: 'simulation-agent', status: 'running', title: 'Check the comparison' }],
+	} }));
+	await page.getByRole('region', { name: 'Active missions' }).getByRole('button', { name: 'View all' }).click();
+	await expect(page).toHaveURL('/agents?tab=missions');
+	const board = page.getByTestId('mission-control');
+	await expect(board.getByTestId('investigation-board')).toContainText('Trade receipt coverage');
+	await expect(board.getByTestId('investigation-board')).toContainText('One blinded review reserved.');
+	await expect(board.getByTestId('brain-assignments')).toContainText('Check the comparison');
+	await expect(board.getByRole('heading', { name: 'Mission control' })).toBeInViewport({ ratio: 1 });
+	await expect(page.getByText('New work is unavailable')).toHaveCount(0);
+	await expect(page.getByLabel('Filter missions by state')).toHaveCount(0);
+	await expect(page.getByLabel('Research question')).toHaveCount(0);
+	const findings = board.getByRole('region', { name: 'Findings and recommendations' });
+	await findings.getByText('Missing receipts').click();
+	await expect(findings.getByText('Six closes need verification.')).toBeVisible();
+	for (const width of [1440, 980, 390, 320]) {
+		await page.setViewportSize({ width, height: 930 });
+		await fitsNarrowScreen(page);
+	}
+	const controls = board.getByRole('button', { name: 'Research controls' });
+	await controls.click();
+	await expect(board.getByRole('button', { name: 'Stop checks' })).toBeVisible();
+	await controls.click();
+	await page.getByRole('button', { name: 'Refresh missions' }).click();
+	await expect(board.getByTestId('investigation-board')).toBeVisible();
+	await page.reload();
+	await expect(board.getByTestId('investigation-board')).toContainText('Trade receipt coverage');
+	expect(actions).toEqual([]);
+});
+
+test('agent profile tabs and model routing work on mobile and desktop without saving', async ({ page }) => {
+	const writes: string[] = [];
+	page.on('request', request => {
+		const path = new URL(request.url()).pathname;
+		if (request.method() !== 'GET' && /^\/api\/(forven\/(agents|model-policy)|settings|brain\/auxiliary)/.test(path)) writes.push(path);
+	});
+	const ids = ['brain', 'quant-researcher', 'simulation-agent', 'strategy-developer', 'risk-manager', 'full-stack-engineer'];
+	const names = ['Brain', 'Quant Researcher', 'Simulation Agent', 'Strat Dev', 'Risk Manager', 'Full-Stack Engineer'];
+	const backup = { provider: 'lmstudio', model_id: 'local-model' };
+	await page.route('**/api/forven/auth/providers', route => route.fulfill({ json: { providers: [
+		{ provider: 'openai', connected: true, configured: true, status: 'active' },
+		{ provider: 'lmstudio', connected: false, configured: false, status: 'not_configured' },
+	] } }));
+	await page.route('**/api/forven/agents', route => route.fulfill({ json: ids.map((id, i) => ({
+		id, name: names[i], model: 'openai', model_id: 'example-model',
+	})) }));
+	await page.route('**/api/forven/agents/model-options*', route => route.fulfill({ json: { options: [
+		{ key: 'openai:example-model', model_id: 'example-model', provider: 'openai', enabled: true, label: 'OpenAI Example' },
+	] } }));
+	await page.route('**/api/forven/model-policy', route => route.fulfill({ json: {
+		fallback_chains: Object.fromEntries(ids.map(id => ['agent:' + id, [backup]])),
+	} }));
+	await page.goto('/agents?agent=brain');
+	const profile = page.getByTestId('agent-drawer');
+	const sections = profile.getByRole('navigation', { name: 'Agent sections' });
+	for (const width of [320, 1440]) {
+		await page.setViewportSize({ width, height: 920 });
+		for (const name of ['Overview', 'Runs', 'Memory', 'Instructions', 'Tools', 'Settings']) {
+			const tab = sections.getByRole('button', { name, exact: true });
+			await tab.click();
+			await expect(tab).toHaveAttribute('aria-current', 'page');
+			expect(await profile.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+		}
+		await expect(profile.getByText('Model routing')).toBeVisible();
+		await expect(profile.getByText('local-model', { exact: true })).toBeVisible();
+	}
+	await profile.getByRole('link', { name: /Edit models/ }).click();
+	const setup = page.getByTestId('setup-agent-models');
+	// The reviewer has its own model row alongside the six roster agents.
+	const rows = setup.getByTestId('setup-agent-row');
+	await expect(rows).toHaveCount(ids.length + 1);
+	await expect(setup.getByTestId('offline-routes')).toHaveCount(1);
+	const reviewer = rows.filter({ has: page.getByLabel('Skeptic model', { exact: true }) });
+	await expect(reviewer.getByRole('link', { name: /Review runs/ })).toHaveAttribute('href', '/agents?tab=tasks&agent=%40skeptic');
+	await setup.getByRole('button', { name: 'Edit all agents' }).click();
+	await expect(setup.getByLabel('Model for every agent')).toBeVisible();
+	for (const width of [1440, 820, 390, 320]) {
+		await page.setViewportSize({ width, height: 920 });
+		expect(await setup.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+		expect(await setup.evaluate(el => el.getBoundingClientRect().right - innerWidth)).toBeLessThanOrEqual(1);
+	}
+	await setup.getByRole('button', { name: 'Brain fallback order' }).click();
+	await expect(setup.getByLabel('Brain fallback', { exact: true })).toBeVisible();
+	await setup.getByRole('button', { name: /Remove LM Studio from fallbacks/ }).click();
+	await expect(setup.getByTestId('setup-review')).toContainText('6 unsaved changes');
+	await setup.getByRole('button', { name: 'Discard', exact: true }).click();
+	await expect(setup.getByTestId('offline-routes')).toHaveCount(1);
+	await page.reload();
+	await expect(setup.getByLabel('Brain model', { exact: true })).toHaveValue('openai:example-model');
+	expect(writes).toEqual([]);
 });

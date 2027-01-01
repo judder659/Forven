@@ -1437,14 +1437,13 @@ def _run_monte_carlo_bootstrap(
     import multiprocessing
 
     from forven.strategies.backtest import _kill_executor_processes
-    from forven.cpu_priority import lower_process_priority as _lower_worker_priority
-    from forven.strategies.concurrency import backtest_subprocess_slot
+    from forven.strategies.concurrency import backtest_subprocess_slot, init_research_worker
 
     try:
         with backtest_subprocess_slot("monte_carlo"), concurrent.futures.ProcessPoolExecutor(
             max_workers=1,
             mp_context=multiprocessing.get_context("spawn"),
-            initializer=_lower_worker_priority, initargs=("gauntlet",),
+            initializer=init_research_worker,
         ) as executor:
             future = executor.submit(_monte_carlo_bootstrap_worker, returns, **kwargs)
             try:
@@ -2083,14 +2082,13 @@ def _run_regime_classification(candles: "pd.DataFrame", trades: list[dict]) -> d
     import multiprocessing
 
     from forven.strategies.backtest import _kill_executor_processes
-    from forven.cpu_priority import lower_process_priority as _lower_worker_priority
-    from forven.strategies.concurrency import backtest_subprocess_slot
+    from forven.strategies.concurrency import backtest_subprocess_slot, init_research_worker
 
     try:
         with backtest_subprocess_slot("regime_split"), concurrent.futures.ProcessPoolExecutor(
             max_workers=1,
             mp_context=multiprocessing.get_context("spawn"),
-            initializer=_lower_worker_priority, initargs=("gauntlet",),
+            initializer=init_research_worker,
         ) as executor:
             future = executor.submit(_regime_classify_trades_worker, candles, trades)
             try:
@@ -3530,23 +3528,28 @@ def _holdout_spent(config: dict) -> bool:
     return bool(config.get("holdout_spent")) or str(config.get("status") or "").lower() in {"running", "succeeded"}
 
 
-def holdout_family_shots(family: str, cutoff) -> int:
+def holdout_family_shots(family: str, cutoff, *, strategy_id: str | None = None) -> int:
     """Held-back tests spent (running or finished) by ``family`` under ``cutoff``."""
     from forven.db import get_db
     from forven.research_holdout import HOLDOUT_RESULT_TYPE, utc
 
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT config_json FROM backtest_results WHERE result_type = ?",
+            "SELECT strategy_id, config_json FROM backtest_results WHERE result_type = ?",
             (HOLDOUT_RESULT_TYPE,),
         ).fetchall()
+        from forven.experiment_lineage import identities
+
+        groups = identities(conn) if strategy_id else {}
+        group = groups.get(strategy_id)
     spent = 0
     for row in rows:
         config = _parse_json_blob(row["config_json"], {})
         if not isinstance(config, dict) or not _holdout_spent(config):
             continue
         request = config.get("request") if isinstance(config.get("request"), dict) else {}
-        if request.get("family") == family and utc(request.get("cutoff")) == cutoff:
+        related = group and (request.get("lineage") == group or groups.get(row["strategy_id"]) == group)
+        if (request.get("family") == family or related) and utc(request.get("cutoff")) == cutoff:
             spent += 1
     return spent
 
@@ -3669,7 +3672,7 @@ def holdout_state(
         return {"state": "errored", "attempts": len(attempts)}
     family = _holdout_family(row)
     limit = int(cfg.get("max_family_shots") or 0)
-    if check_budget and limit and holdout_family_shots(family, cutoff) >= limit:
+    if check_budget and limit and holdout_family_shots(family, cutoff, strategy_id=strategy_id) >= limit:
         return {"state": "budget_exhausted", "family": family, "limit": limit}
     # A clean trial has no record of draws made by the source installation.
     # Keep real verdicts above visible and never interpret an empty ledger as permission.
@@ -3871,7 +3874,7 @@ def _run_holdout_analysis(strategy_id: str, *, reservation: tuple | None = None)
         "out_of_sample": fold.get("out_of_sample") or {},
         "baseline_hurdle": hurdle,
         "family": family,
-        "family_shot": holdout_family_shots(family, cutoff),
+        "family_shot": holdout_family_shots(family, cutoff, strategy_id=strategy_id),
         "symbol": symbol,
         "timeframe": timeframe,
         "start_date": result.get("start_date"),
@@ -3892,6 +3895,11 @@ def run_holdout_submit(strategy_id: str, *, source: str = "system") -> dict:
     cutoff = _submission_cutoff(holdout_settings())
     row = _load_strategy_row(strategy_id)
     reservation = _holdout_reservation(row, cutoff)
+    from forven.db import get_db
+    from forven.experiment_lineage import identities
+
+    with get_db() as conn:
+        lineage = identities(conn).get(strategy_id)
     return _submit_result(
         result_type=HOLDOUT_RESULT_TYPE,
         context={
@@ -3902,7 +3910,8 @@ def run_holdout_submit(strategy_id: str, *, source: str = "system") -> dict:
             "end_date": None,
             "baseline_result_id": None,
         },
-        request_payload={"strategy_id": strategy_id, "cutoff": cutoff.isoformat(), "family": _holdout_family(row)},
+        request_payload={"strategy_id": strategy_id, "cutoff": cutoff.isoformat(), "family": _holdout_family(row),
+                         **({"lineage": lineage} if lineage else {})},
         runner=lambda: _run_holdout_analysis(strategy_id, reservation=reservation),
         source=source,
     )

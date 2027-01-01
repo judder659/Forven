@@ -189,6 +189,27 @@ def test_fills_carry_net_costs_stop_and_slice(forven_db):
     assert [row["id"] for row in paper] == ["P1T"]  # archived paper history stays out
 
 
+def test_net_gaps_show_only_recorded_fill_moves(forven_db: object) -> None:
+    from forven.api_domains.trading_journal import build_fills
+
+    _strategy("S1")
+    for tid, meta in {
+        "old": {}, "missing": {}, "carry": {"netting_close_mode": "carried"},
+        "estimated": {"netting_fill_price_estimated": True}, "account": {"exit_exchange_order_id": "23"},
+    }.items():
+        _trade(tid, "S1", opened=_ago(hours=12), closed=_ago(hours=8), pnl_usd=999,
+               signal_data={"netting": True, **meta})
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET fill_entry_price=110,fill_exit_price=100 WHERE id!='missing'")
+    fills = {r["id"]: r for r in build_fills("live")["fills"]}
+    assert all(r["net_pnl_usd"] is None and r["costs_usd"] is None for r in fills.values())
+    assert fills["old"]["recorded_fill_pnl_usd"] == pytest.approx(.241)
+    assert fills["old"]["net_gap"] == "exit_order" and fills["account"]["net_gap"] == "account"
+    assert fills["carry"]["net_gap"] == "carried"
+    for tid in ("missing", "carry", "estimated"):
+        assert "recorded_fill_pnl_usd" not in fills[tid]
+
+
 def test_candle_outage_refusals_are_marked_recovered_after_a_healthy_scan(forven_db):
     _strategy("S1")
     _strategy("S2")

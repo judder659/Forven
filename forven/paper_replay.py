@@ -620,6 +620,23 @@ def _battery_after_confirmation(workflow: dict, metrics: dict, config: dict, req
     return _battery(workflow, required)
 
 
+def run_in_scratch(inputs: dict) -> dict:
+    """Run one fixed-window backtest through the normal writer inside the offline worker."""
+    from forven.api_models import BacktestSubmitBody
+    from forven.db import get_db
+    from forven.gauntlet.tasks import _submit_backtest
+
+    strategy, contract = inputs["strategy"], inputs["contract"]
+    with get_db() as conn:
+        _insert(conn, "strategies", dict(strategy, stage="gauntlet", status="gauntlet", metrics="{}"))
+    result = _submit_backtest(BacktestSubmitBody(
+        strategy_id=strategy["id"], symbol=strategy["symbol"], whole_window=True,
+        start=inputs["start"], end=inputs["end"], as_of=inputs["as_of"],
+        **{k: contract[k] for k in ("timeframe", "leverage", "initial_capital", "fee_bps", "slippage_bps", "trade_mode")},
+    ))
+    return {"reason_code": "comparison", "result_id": result["result_id"]}
+
+
 def replay(inputs: dict, source: Path, results: Path) -> dict:
     from forven import policy
     from forven.config import FORVEN_DB, repo_results_dir
@@ -645,6 +662,8 @@ def replay(inputs: dict, source: Path, results: Path) -> dict:
     # Only load the accepted custom module. Imported code remains sandboxed.
     package = "custom" if module.startswith("forven.strategies.custom.") else "imported"
     discover_for_single_module(name, package)
+    if inputs.get("purpose") == "peer_comparison":
+        return run_in_scratch(inputs)
     with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as origin:
         origin.row_factory = sqlite3.Row
         origin.execute("PRAGMA query_only=ON")

@@ -29,6 +29,7 @@ import stat
 import threading
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 import numpy as np
@@ -52,6 +53,17 @@ _HISTORY_FLOOR = b"forven_history_floor_ns"
 # this lock through the prior read, log append, primary rename and tail cleanup.
 _revision_locks_guard = threading.Lock()
 _revision_locks: dict[Path, FileLock] = {}
+_READ_ONLY_PINS = ContextVar("forven_read_only_pins", default=False)
+
+
+@contextmanager
+def read_only_pins() -> Iterator[None]:
+    """Keep observational reads off the publisher lock without changing other workers."""
+    token = _READ_ONLY_PINS.set(True)
+    try:
+        yield
+    finally:
+        _READ_ONLY_PINS.reset(token)
 
 
 class _DamagedRevisionLog(AsOfReconstructionError):
@@ -168,7 +180,8 @@ def read_pinned_candles(
         # directory and lock file for every candidate symbol in a search.
         if not parquet_path(symbol, timeframe).exists() and not tail_path(symbol, timeframe).exists():
             return None
-        guard = _read_only_history if os.environ.get("FORVEN_REPLAY_READ_ONLY") == "1" else revision_write_lock
+        read_only = _READ_ONLY_PINS.get() or os.environ.get("FORVEN_REPLAY_READ_ONLY") == "1"
+        guard = _read_only_history if read_only else revision_write_lock
         with guard(symbol, timeframe):
             frame = read_lake_frame(symbol, timeframe, start=start, end=end, with_membership=True)
             return None if frame is None else reconstruct_as_of(frame, symbol, timeframe, as_of)

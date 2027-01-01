@@ -32,7 +32,7 @@ def test_pid_lock_acquire_and_release(tmp_path, monkeypatch):
 def test_pid_lock_stale_pid_reclaimed(tmp_path, monkeypatch):
     """A stale PID file (dead process) should be overwritten."""
     monkeypatch.setattr("forven.lab_worker_service.FORVEN_HOME", tmp_path)
-    from forven.lab_worker_service import acquire_pid_lock, _pid_file_path
+    from forven.lab_worker_service import acquire_pid_lock, _pid_file_path, release_pid_lock
 
     pid_path = _pid_file_path()
     pid_path.parent.mkdir(parents=True, exist_ok=True)
@@ -40,13 +40,16 @@ def test_pid_lock_stale_pid_reclaimed(tmp_path, monkeypatch):
     pid_path.write_text("999999999")
 
     assert acquire_pid_lock() is True
-    assert int(pid_path.read_text().strip()) == os.getpid()
+    try:
+        assert int(pid_path.read_text().strip()) == os.getpid()
+    finally:
+        release_pid_lock()
 
 
 def test_pid_lock_reclaims_exited_windows_process_handle(tmp_path, monkeypatch):
     """Windows should reclaim stale PID files even if the old process object lingers."""
     monkeypatch.setattr("forven.lab_worker_service.FORVEN_HOME", tmp_path)
-    from forven.lab_worker_service import acquire_pid_lock, _pid_file_path
+    from forven.lab_worker_service import acquire_pid_lock, _pid_file_path, release_pid_lock
 
     pid_path = _pid_file_path()
     pid_path.parent.mkdir(parents=True, exist_ok=True)
@@ -56,7 +59,10 @@ def test_pid_lock_reclaims_exited_windows_process_handle(tmp_path, monkeypatch):
     monkeypatch.setattr("forven.lab_worker_service.psutil.Process", lambda _pid: (_ for _ in ()).throw(__import__("psutil").NoSuchProcess(_pid)))
 
     assert acquire_pid_lock() is True
-    assert int(pid_path.read_text().strip()) == os.getpid()
+    try:
+        assert int(pid_path.read_text().strip()) == os.getpid()
+    finally:
+        release_pid_lock()
 
 
 def test_feature_flag_regime_lab():
@@ -108,6 +114,8 @@ def test_feature_flag_no_longer_falls_back_to_orchestrator_db(monkeypatch):
 
 def test_quiesce_regime_lab_disables_orchestrator_and_fails_active_jobs(monkeypatch):
     """Dormancy should pause orchestrator state and fail queued/running jobs."""
+    import psutil
+
     from forven.lab_db import (
         claim_next_lab_job,
         enqueue_lab_job,
@@ -150,6 +158,10 @@ def test_quiesce_regime_lab_disables_orchestrator_and_fails_active_jobs(monkeypa
         },
     )
 
+    def missing_worker(pid: int) -> None:
+        raise psutil.NoSuchProcess(pid)
+
+    monkeypatch.setattr(psutil, "Process", missing_worker)
     summary = quiesce_regime_lab(reason="feature_dormant")
 
     config = get_lab_meta(ORCHESTRATOR_CONFIG_META_KEY, {})

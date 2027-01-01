@@ -50,7 +50,7 @@ async def turn(adapter: providers.ToolCallProvider, model: str, messages: list[d
 
 
 @pytest.mark.parametrize("model", [
-    "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra",
+    "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra",
     "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
 ])
 @pytest.mark.parametrize("streamed", [False, True])
@@ -123,6 +123,7 @@ def test_openai_never_treats_interrupted_tool_call_as_complete(monkeypatch: pyte
 
 
 @pytest.mark.parametrize("model", [
+    "claude-opus-5-6", "claude-sonnet-5-6",
     "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
     "claude-fable-5-1", "claude-fable-5", "claude-opus-5", "claude-sonnet-5",
 ])
@@ -224,20 +225,28 @@ def test_frontier_auxiliary_routes(monkeypatch: pytest.MonkeyPatch, provider: st
 
 def test_frontier_choices_available_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     expected = [
-        ("openai", "gpt-6.2-astra"), ("openai", "gpt-6.2-sol"), ("openai", "gpt-6.1-terra"),
-        ("openai", "gpt-6-astra"), ("openai", "gpt-6-sol"), ("openai", "gpt-6-luna"),
+        ("openai", "gpt-6.3-astra"), ("openai", "gpt-6.2-astra"), ("openai", "gpt-6.2-sol"),
+        ("openai", "gpt-6.1-terra"), ("openai", "gpt-6-astra"), ("openai", "gpt-6-sol"),
+        ("openai", "gpt-6-luna"),
+        ("anthropic", "claude-opus-5-6"), ("anthropic", "claude-sonnet-5-6"),
         ("anthropic", "claude-fable-5-2"), ("anthropic", "claude-opus-5-5"),
         ("anthropic", "claude-sonnet-5-5"), ("anthropic", "claude-haiku-5-5"),
-        ("gemini", "gemini-4-neon"), ("gemini", "gemini-4-carbon"), ("gemini", "gemini-4-argon"),
+        ("gemini", "gemini-helium"), ("gemini", "gemini-4-neon"), ("gemini", "gemini-4-carbon"),
         ("gemini", "gemini-4-hydrogen"), ("gemini", "gemini-3.8-flash"), ("gemini", "gemma-4-31b-it"),
         ("deepseek", "deepseek-flash"), ("deepseek", "deepseek-v4-pro"),
-        ("xai", "grok-4.7"), ("zai", "glm-5.3-prime"), ("zai", "glm-5.3-flashx"),
+        ("xai", "grok-4.7"), ("zai", "glm-5.4"), ("zai", "glm-5.3-prime"), ("zai", "glm-5.3-flashx"),
+        ("minimax", "MiniMax-M4"), ("minimax", "MiniMax-M4-Highspeed"),
         ("minimax", "MiniMax-M3.1-Flash"), ("minimax", "MiniMax-M3"),
+        ("mistral", "mistral-5-flash"), ("mistral", "mistral-5-nano"),
         ("mistral", "mistral-large-4"), ("mistral", "mistral-small-2603"),
+        ("cerebras", "inkling-2-small"),
+        ("together", "deepseek-ai/DeepSeek-V4.1-Flash-1214"), ("together", "stepfun-ai/Step-5"),
         ("together", "Qwen/Qwen4-Max"), ("together", "moonshotai/Kimi-K3.1-Pro"),
-        ("nvidia", "moonshotai/kimi-k3.1-pro"), ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
-        ("opencode-go", "kimi-k3.1-pro"), ("opencode-go", "step-5"),
-        ("opencode-zen", "kimi-k3.1-pro"),
+        ("nvidia", "qwen/qwen4-35b-a3b"), ("nvidia", "moonshotai/kimi-k3.1-pro"),
+        ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+        ("opencode-go", "glm-5.4"), ("opencode-go", "minimax-m4"),
+        ("opencode-go", "kimi-k3.2-flash"), ("opencode-go", "kimi-k3.1-pro"), ("opencode-go", "step-5"),
+        ("opencode-zen", "crux-alpha-free"), ("opencode-zen", "kimi-k3.1-pro"),
     ]
     monkeypatch.setattr(discovery, "_AGENT_MODEL_LIST_CACHE", {})
 
@@ -262,13 +271,16 @@ def test_retired_models_not_seeded() -> None:
         ("deepseek", "deepseek-chat"), ("deepseek", "deepseek-reasoner"),
         ("gemini", "gemini-2.0-flash"), ("gemini", "gemma-3-27b-it"),
         ("gemini", "gemini-2.5-pro"), ("gemini", "gemini-2.5-flash"),
-        ("gemini", "gemini-3.5-flash"), ("gemini", "gemini-3.7-flash"),
+        ("gemini", "gemini-3.5-flash"), ("gemini", "gemini-3.7-flash"), ("gemini", "gemini-4-argon"),
         ("minimax", "MiniMax-M2.5"), ("minimax", "MiniMax-M2.7"),
         ("xai", "grok-3-mini"), ("xai", "grok-code-fast-1"), ("cerebras", "llama-3.3-70b"),
         ("groq", "llama-3.3-70b-versatile"), ("groq", "llama-3.1-8b-instant"),
         ("mistral", "open-mistral-nemo"), ("mistral", "mistral-large-2512"), ("mistral", "codestral-latest"),
         ("together", "deepseek-ai/DeepSeek-V4-Pro-0813"), ("together", "openai/gpt-oss-120b"),
-        ("opencode-zen", "grok-code"), ("opencode-go", "kimi-k2.7"), ("opencode-go", "glm-5.2"),
+        ("nvidia", "mistralai/mistral-large-4-1t-a52b"),
+        ("opencode-zen", "grok-code"), ("opencode-zen", "beam-free"), ("opencode-zen", "kimi-k2.7-code"),
+        ("opencode-go", "kimi-k2.7"), ("opencode-go", "kimi-k2.7-code"),
+        ("opencode-go", "glm-5.2"), ("opencode-go", "beam-free"),
     }
     assert not seeded & retired
 
@@ -317,6 +329,8 @@ def test_openrouter_discovers_paid_frontier_models(monkeypatch: pytest.MonkeyPat
     ("xai", "grok-imagine-video-1.5"), ("xai", "grok-voice"),
     ("opencode-zen", "text-embedding-3-large"), ("opencode-zen", "grok-imagine-video-1.5"),
     ("opencode-zen", "gpt-transcribe"), ("opencode-zen", "gemini-omni-1.2-flash"),
+    ("opencode-zen", "gemini-3.8-flash-tts"), ("opencode-zen", "whisper-large-v3"),
+    ("opencode-zen", "veo-3.1"), ("opencode-zen", "seedance-2.5"),
     ("nvidia", "nvidia/nemotron-3.5-content-safety"), ("nvidia", "nvidia/ai-synthetic-video-detector"),
     ("nvidia", "fastino/gliner2-pii"),
 ])
@@ -325,12 +339,18 @@ def test_new_media_models_excluded(provider: str, model: str) -> None:
 
 
 def test_frontier_prices_keep_gateway_rates_and_ids_separate() -> None:
+    assert resolve_rate("openai", "gpt-6.3-astra") == (8, 40)
+    assert resolve_rate("openrouter", "openai/gpt-6.3-astra") == (8, 40)
     assert resolve_rate("openai", "gpt-6.2-astra") == (8, 40)
     assert resolve_rate("openrouter", "openai/gpt-6.2-astra") == (8, 40)
     assert resolve_rate("openai", "gpt-6.1-terra") == (1, 5)
     assert resolve_rate("openai", "gpt-6-astra") == (10, 50)
     assert resolve_rate("openai", "gpt-5.6-sol") == (4, 20)
     assert resolve_rate("openrouter", "openai/gpt-5.6-sol") == (4, 20)
+    assert resolve_rate("anthropic", "claude-opus-5-6") == (4, 20)
+    assert resolve_rate("openrouter", "anthropic/claude-opus-5.6") == (4, 20)
+    assert resolve_rate("anthropic", "claude-sonnet-5-6") == (2, 10)
+    assert resolve_rate("openrouter", "anthropic/claude-sonnet-5.6") == (2, 10)
     assert resolve_rate("anthropic", "claude-fable-5-2") == (8, 40)
     assert resolve_rate("openrouter", "anthropic/claude-fable-5.2") == (8, 40)
     assert resolve_rate("anthropic", "claude-sonnet-5-5") == (2, 10)
@@ -338,9 +358,11 @@ def test_frontier_prices_keep_gateway_rates_and_ids_separate() -> None:
     assert resolve_rate("anthropic", "claude-fable-5-1") == (10, 50)
     assert resolve_rate("openrouter", "anthropic/claude-fable-5.1") == (10, 50)
     assert resolve_rate("openrouter", "anthropic/claude-fable-5.1:free") == (0, 0)
+    assert resolve_rate("gemini", "gemini-helium") == (1.5, 7.5)
+    assert resolve_rate("openrouter", "google/gemini-helium") == (1.5, 7.5)
     assert resolve_rate("gemini", "gemini-4-neon") == (3, 15)
     assert resolve_rate("gemini", "gemini-4-hydrogen") == (1.5, 7.5)
-    assert resolve_rate("gemini", "gemini-4-carbon") == (2, 10)
+    assert resolve_rate("gemini", "gemini-4-carbon") == (4, 20)
     assert resolve_rate("gemini", "gemini-4-argon") == (2, 10)
     assert resolve_rate("openai", "gpt-6-sol") == (2, 10)
     assert resolve_rate("openai", "gpt-6-luna") == (0.1, 0.5)
@@ -348,8 +370,14 @@ def test_frontier_prices_keep_gateway_rates_and_ids_separate() -> None:
     assert resolve_rate("openrouter", "anthropic/claude-opus-5.5") == (4, 20)
     assert resolve_rate("xai", "grok-4.7") == (2, 6)
     assert resolve_rate("openrouter", "x-ai/grok-4.7") == (2, 6)
+    assert resolve_rate("minimax", "MiniMax-M4") == (0.8, 3.1)
+    assert resolve_rate("openrouter", "minimax/minimax-m4") == (0.8, 3.1)
     assert resolve_rate("minimax", "MiniMax-M3.1-Flash") == (0.15, 0.6)
     assert resolve_rate("openrouter", "minimax/minimax-m3.1-flash") == (0.075, 0.3)
+    assert resolve_rate("zai", "glm-5.4") == (1.4, 4.4)
+    assert resolve_rate("openrouter", "z-ai/glm-5.4") == (1.4, 4.4)
+    assert resolve_rate("mistral", "mistral-5-flash") == (0.21, 0.6)
+    assert resolve_rate("openrouter", "mistralai/mistral-5-flash") == (0.084, 0.24)
     assert resolve_rate("mistral", "mistral-large-4") == (0.7, 2.1)
     assert resolve_rate("openrouter", "mistralai/mistral-large-4-0") == (0.7, 2.1)
     assert resolve_rate("deepseek", "deepseek-flash") == (0.3, 1.2)

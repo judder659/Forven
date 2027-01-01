@@ -220,3 +220,17 @@ def pool_drill_example(long_first: bool = False) -> dict:
     from forven.portfolio.pool_drill import run
 
     return _call(run, long_first=long_first)
+
+
+@router.get("/forward-evidence")
+def forward_evidence(days: int = Query(default=90, ge=1, le=180)) -> dict:
+    from forven.api_domains.forward_evidence import report
+
+    return _call(report, days)
+
+
+@router.get("/forward-evidence/funding/{trade_id}")
+def funding_proposal(trade_id: Key) -> dict:
+    from forven.api_domains.forward_evidence import retry
+
+    return _call(retry, trade_id)

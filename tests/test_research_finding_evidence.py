@@ -49,6 +49,8 @@ def test_settings_history_is_stable_and_excludes_private_records(original: dict,
     assert result["conclusion"] == "contradicted" and result["control"] == settings_study.CONTROL
     assert "11 valid investigations from 12 attempts" in result["summary"]
     assert "0.00% to +2.19%" in result["summary"] and "10%" in result["summary"]
+    assert result["summary"].count("14 valid rejections, 0 failures and 0 duplicates") == 2
+    assert "Settings declaration v2" in result["scope"] and "176 to 216 minutes" in result["scope"]
     assert "4-slot host" in result["scope"] and "2 versus 4" in result["scope"]
     assert any("All four queues were seen during development" in item for item in result["limitations"])
     assert result["review_state"] == "unreviewed" and result["review_id"] is None

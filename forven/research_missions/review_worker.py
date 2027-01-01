@@ -9,7 +9,7 @@ import sqlite3
 from forven import agent_billing
 from forven.db import get_db, get_db_immediate
 from forven.research_missions import (
-    authority, budgets, declarations, ledger, lifecycle, policy, repository as repo, review_route, review_sources,
+    authority, budgets, declarations, ledger, lifecycle, mission_receipts, policy, repository as repo, review_route, review_sources,
     review_tasks,
 )
 from forven.research_missions.models import Blocked
@@ -55,7 +55,7 @@ def _reserve(lease: review_tasks.ReviewLease) -> tuple[agent_billing.Call, str, 
         call = budgets._allocate(
             conn, mission, task_id=lease.task_id, call_key=f"review/{lease.review_id}/1", request_digest=request,
             agent=SKEPTIC_ID, provider=terms["provider"], model=terms["model"], tokens=terms["max_tokens"],
-            micros=0, timestamp=now,
+            micros=terms["max_cost_microusd"], timestamp=now,
         )
         source = repo.public_mission(conn, exp["mission_id"])
     # Re-open the source fingerprint before contact, without a writer or any
@@ -71,9 +71,9 @@ def _reserve(lease: review_tasks.ReviewLease) -> tuple[agent_billing.Call, str, 
         row = conn.execute(
             """SELECT 1 FROM research_reservations r JOIN agent_call_reservations c ON c.id=r.id
                WHERE r.id=? AND r.mission_id=? AND r.task_id=? AND r.call_key=? AND r.request_digest=?
-                 AND r.max_tokens=? AND r.max_cost_microusd=0 AND r.route=? AND r.price_basis=? AND c.agent_id=?""",
+                 AND r.max_tokens=? AND r.max_cost_microusd=? AND r.route=? AND r.price_basis=? AND c.agent_id=?""",
             (call.id, lease.mission_id, lease.task_id, f"review/{lease.review_id}/1", request,
-             terms["max_tokens"], terms["provider"], terms["model"], SKEPTIC_ID),
+             terms["max_tokens"], terms["max_cost_microusd"], terms["provider"], terms["model"], SKEPTIC_ID),
         ).fetchone()
         if not row or request != _request(lease, exp, snapshot):
             raise Blocked("usage_review", "The approved review reservation changed.")
@@ -159,7 +159,9 @@ def run(lease: review_tasks.ReviewLease) -> None:
     response, incoming, outgoing = review_route.invoke(packet)
     usage = {
         "id": call.id, "request_digest": digest, "input_tokens": incoming,
-        "output_tokens": outgoing, "cost_microusd": 0,
+        "output_tokens": outgoing,
+        "cost_microusd": (mission_receipts.estimated_microusd(incoming, outgoing)
+                          if call.provider == mission_receipts.OAUTH_REHEARSAL[0] else 0),
     }
     # Even a malformed critique or a concurrent operator stop incurred the call.
     with get_db_immediate() as conn:

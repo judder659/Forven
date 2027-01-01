@@ -14,9 +14,11 @@ import {
 import PnlCalendar from '$lib/components/trading/PnlCalendar.svelte';
 import { calendarScope, paperMonitoring } from '$lib/utils/monitoringScope';
 import CalendarPage from '../routes/pnl-calendar/+page.svelte';
+import { ApiError } from '$lib/api/core';
 
-const api = vi.hoisted(() => ({ getForvenDailyPnl: vi.fn(), getForvenDailyPnlTrades: vi.fn() }));
+const api = vi.hoisted(() => ({ getForvenDailyPnl: vi.fn(), getForvenDailyPnlTrades: vi.fn(), goto: vi.fn() }));
 vi.mock('$lib/api', () => api);
+vi.mock('$app/navigation', () => ({ goto: api.goto }));
 vi.mock('$app/stores', async () => {
 	const { readable } = await import('svelte/store');
 	return { page: readable({ url: new URL('http://localhost/pnl-calendar?month=2026-12&mode=live') }) };
@@ -194,7 +196,7 @@ describe('PnlCalendar component', () => {
 			measurement_status: i < 112 ? 'unavailable' : 'complete',
 		})) as DeskFill[];
 		api.getForvenDailyPnl.mockResolvedValue(aggregateFillsByMonth(fills, '2026-12'));
-		api.getForvenDailyPnlTrades.mockResolvedValue({ total: 1, trades: [{ ...fills[0], execution_type: 'live' }] });
+		api.getForvenDailyPnlTrades.mockResolvedValue({ date: '2026-12-01', total: 1, trades: [{ ...fills[0], execution_type: 'live' }] });
 		app = mount(CalendarPage, { target });
 		await vi.waitFor(() => expect(target.textContent).toContain('33 of 145 closes measured'));
 		expect(target.textContent).toContain('Measured net subtotal −$10.10');
@@ -214,11 +216,54 @@ describe('PnlCalendar component', () => {
 		expect(target.querySelector('[title^="Week 1:"]')?.textContent).toContain('Incomplete');
 		expect(api.getForvenDailyPnl).toHaveBeenCalledTimes(1);
 		api.getForvenDailyPnlTrades.mockResolvedValueOnce({
-			total: 1, trades: [{ ...fills[112], execution_type: 'live', fees_usd: 0.0312, funding_usd: -0.0014 }],
+			date: '2026-12-23', total: 1, trades: [{ ...fills[112], execution_type: 'live', fees_usd: 0.0312, funding_usd: -0.0014 }],
 		});
 		(complete as HTMLButtonElement).click();
 		await vi.waitFor(() => expect(target.querySelector('tbody')?.textContent).toContain('$0.0312'));
 		expect(target.querySelector('tbody')?.textContent).toContain('−$0.0014');
+	});
+
+	it('keeps the chosen month in its URL and invalidates a day when monthly access is withdrawn', async () => {
+		let finish!: (result: unknown) => void;
+		api.getForvenDailyPnl.mockResolvedValueOnce(sample).mockRejectedValueOnce(new ApiError(403, 'Access withdrawn'));
+		api.getForvenDailyPnlTrades.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+		app = mount(CalendarPage, { target });
+		await vi.waitFor(() => expect(target.querySelector('[data-date="2026-12-03"]')).toBeEnabled());
+		within(target).getByRole('button', { name: 'Previous month' }).click();
+		expect(api.goto.mock.calls[0][0].searchParams.get('month')).toBe('2026-11');
+		target.querySelector<HTMLButtonElement>('[data-date="2026-12-03"]')!.click();
+		await tick();
+		within(target).getByRole('button', { name: 'Refresh' }).click();
+		await vi.waitFor(() => expect(target.querySelector('[role="alert"]')).toHaveTextContent('Access withdrawn'));
+		finish({ date: '2026-12-03', trades: [], total: 0 });
+		await tick();
+		expect(target.querySelector('[data-testid="pnl-calendar-day-detail"]')).toBeNull();
+		const summary = target.querySelector('[data-testid="pnl-calendar-summary"]');
+		expect(summary).toHaveTextContent('Month summary unavailable');
+		expect(summary).not.toHaveTextContent('No closed trades');
+	});
+
+	it('clears private totals when day access is withdrawn ahead of an in-flight month refresh', async () => {
+		let finishMonth!: (value: ForvenDailyPnlResponse) => void;
+		const staleMonth = new Promise<ForvenDailyPnlResponse>(resolve => { finishMonth = resolve; });
+		api.getForvenDailyPnl.mockResolvedValueOnce(sample).mockReturnValueOnce(staleMonth).mockResolvedValueOnce(sample);
+		api.getForvenDailyPnlTrades.mockResolvedValueOnce({ date: '2026-12-03', trades: [], total: 0 })
+			.mockRejectedValueOnce(new ApiError(403, 'Day access withdrawn'));
+		app = mount(CalendarPage, { target });
+		await vi.waitFor(() => expect(target.querySelector('[data-date="2026-12-03"]')).toBeEnabled());
+		target.querySelector<HTMLButtonElement>('[data-date="2026-12-03"]')!.click();
+		await tick();
+		within(target).getByRole('button', { name: 'Refresh' }).click();
+		await vi.waitFor(() => expect(target.textContent).toContain('Day access withdrawn'));
+
+		const summary = target.querySelector('[data-testid="pnl-calendar-summary"]');
+		expect(summary).toHaveTextContent('Month summary unavailable');
+		expect(target.querySelector('[data-testid="pnl-calendar-day-detail"]')).toBeNull();
+		finishMonth(sample);
+		await tick();
+		expect(summary).toHaveTextContent('Month summary unavailable');
+		within(target).getByRole('button', { name: 'Refresh' }).click();
+		await vi.waitFor(() => expect(target.querySelector('[data-date="2026-12-03"]')).toBeEnabled());
 	});
 
 	it('distinguishes unknown closes, incomplete periods and measured zero', async () => {

@@ -136,8 +136,8 @@ export function buildAttention(input: {
 				severity: 'caution',
 				strategyId: sid,
 				tab: 'why',
-				title: `${sid} · Entry refused ${ago(blocked.last_at, now)}`,
-				body: `${describeRefusal(blocked.last_reason || blocked.top_reason).short}. ${blocked.count} ${blocked.count === 1 ? 'refusal' : 'refusals'} in ${blocked.window_days} days.`,
+				title: `${sid} · Entry refused ${ago(blocked.in_force_at || blocked.last_at, now)}`,
+				body: `${describeRefusal(blocked.in_force_reason || blocked.last_reason || blocked.top_reason).short}. ${blocked.count} ${blocked.count === 1 ? 'refusal' : 'refusals'} in ${blocked.window_days} days.`,
 			});
 		}
 		const exp = input.expectations[sid];

@@ -17,6 +17,16 @@ import { buildDataNavIndicator } from '$lib/components/data-manager/health';
 import { createRealtimeRefresh, type RealtimeRefreshController } from '$lib/utils/realtime';
 
 let controller: RealtimeRefreshController | null = null;
+let fleetController: RealtimeRefreshController | null = null;
+
+const EXPOSURE_EVENTS = [
+	'strategy_transition',
+	'strategy_promoted',
+	'kill_switch_activated',
+	'kill_switch_cleared',
+	'risk_alert',
+	'trade',
+];
 
 // Events that change a sidebar count: fills, approvals, risk and task state,
 // and new actionable notifications (the Diagnostics badge). Routine info
@@ -26,14 +36,9 @@ const BADGE_EVENTS = [
 	'task_status_changed',
 	'task_completed',
 	'task_failed',
-	'strategy_transition',
-	'strategy_promoted',
-	'kill_switch_activated',
-	'kill_switch_cleared',
+	...EXPOSURE_EVENTS,
 	'approval_created',
 	'approval_resolved',
-	'risk_alert',
-	'trade',
 	'notification',
 ];
 
@@ -106,7 +111,6 @@ async function refreshHeartbeat(): Promise<void> {
 		sentiment: get(forvenSentiment), regime: get(forvenRegime), scanner: get(forvenScannerState),
 	};
 	const read = ++heartbeatRead;
-	void refreshShellFleet(() => active === controller && read === heartbeatRead);
 	void dataNavIndicator().then(indicator => {
 		if (indicator && active === controller && read === heartbeatRead) {
 			setNavIndicators({ ...get(navIndicators), '/data': indicator });
@@ -149,6 +153,16 @@ export function startHeartbeat(): void {
 		wsEvents: BADGE_EVENTS,
 		wsFilter: (detail) => detail.type !== 'notification' || Boolean((detail.data as { actionable?: unknown } | undefined)?.actionable),
 	});
+	// Keep the full fleet read independent of badge traffic and serialize its
+	// refreshes so a trade event during a slow read gets a follow-up snapshot.
+	const fleet = createRealtimeRefresh(() => refreshShellFleet(() => fleet === fleetController), {
+		fallbackMs: HEARTBEAT_POLL_MS,
+		pollWhenWsOfflineOnly: false,
+		wsDebounceMs: 1_250,
+		wsEvents: EXPOSURE_EVENTS,
+	});
+	fleetController = fleet;
+	fleet.start();
 	controller.start();
 }
 
@@ -157,6 +171,8 @@ export function stopHeartbeat(): void {
 	recoveryDelay = RECOVERY_CHECK_MS;
 	controller?.stop();
 	controller = null;
+	fleetController?.stop();
+	fleetController = null;
 	resetFleet();
 	shellHealth.set('checking');
 }
@@ -165,4 +181,5 @@ export function stopHeartbeat(): void {
  *  (e.g. acknowledging notifications) so the sidebar reflects it right away. */
 export function triggerHeartbeat(): void {
 	controller?.trigger();
+	fleetController?.trigger();
 }

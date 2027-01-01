@@ -103,32 +103,32 @@
 <svelte:head><title>Data · Storage | Forven</title></svelte:head>
 
 <div class="space-y-3 p-4 pb-24">
-	<section class="rounded-md border border-sc-line bg-sc-panel" aria-labelledby="dm-storage-top">
+	<section class="overflow-hidden border border-sc-line bg-sc-panel" aria-labelledby="dm-storage-top">
 		<h2 id="dm-storage-top" class="sr-only">Disk and lake</h2>
 		<SectionState state={storage} what="The storage inventory" endpoint="GET /api/data/storage" rows={3} on:retry={loadStorage}>
 			{#if s}
 				<div class="grid grid-cols-2 gap-px bg-sc-raise md:grid-cols-4">
-					<div class="bg-sc-panel px-3 py-2.5">
-						<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Lake</div>
-						<div class="font-mono text-[18px] tabular-nums text-sc-ink">{formatBytes(s.lake.bytes)}</div>
-						<div class="text-[10px] text-sc-ink3">{formatCount(s.lake.series)} series · {formatCount(s.lake.files)} files</div>
+					<div class="min-w-0 bg-sc-panel p-4 [overflow-wrap:anywhere]">
+						<div class="text-[13px] font-medium text-sc-ink2">Lake</div>
+						<div class="text-[22px] font-semibold tabular-nums text-sc-ink">{formatBytes(s.lake.bytes)}</div>
+						<div class="text-[12px] text-sc-ink3">{formatCount(s.lake.series)} series · {formatCount(s.lake.files)} files</div>
 						<div class="mt-0.5 truncate font-mono text-[9px] text-sc-ink4" title={s.data_root}>{s.data_root}</div>
 					</div>
-					<div class="bg-sc-panel px-3 py-2.5">
-						<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Disk free</div>
-						<div class="font-mono text-[18px] tabular-nums {lowDisk ? 'text-red-400' : 'text-sc-ink'}">{formatBytes(s.disk.free_bytes)}</div>
+					<div class="min-w-0 bg-sc-panel p-4 [overflow-wrap:anywhere]">
+						<div class="text-[13px] font-medium text-sc-ink2">Disk free</div>
+						<div class="text-[22px] font-semibold tabular-nums {lowDisk ? 'text-red-400' : 'text-sc-ink'}">{formatBytes(s.disk.free_bytes)}</div>
 						<div class="mt-1 h-1 bg-sc-raise" title="{formatBytes(diskUsed)} used of {formatBytes(s.disk.total_bytes)}"><div class="h-full {lowDisk ? 'bg-red-500' : 'bg-sc-ink3'}" style="width: {(diskUsed / Math.max(1, s.disk.total_bytes)) * 100}%"></div></div>
-						<div class="mt-0.5 text-[10px] text-sc-ink3">of {formatBytes(s.disk.total_bytes)} · jobs stop below {s.disk.min_free_gb} GB free</div>
+						<div class="mt-0.5 text-[12px] text-sc-ink3">of {formatBytes(s.disk.total_bytes)} · jobs stop below {s.disk.min_free_gb} GB free</div>
 					</div>
-					<div class="bg-sc-panel px-3 py-2.5">
-						<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Reclaimable</div>
-						<div class="font-mono text-[18px] tabular-nums text-sc-ink">{formatBytes(reclaimTotal)}</div>
-						<div class="text-[10px] text-sc-ink3">in {s.reclaimable.filter((g) => g.count).length} groups below</div>
+					<div class="min-w-0 bg-sc-panel p-4 [overflow-wrap:anywhere]">
+						<div class="text-[13px] font-medium text-sc-ink2">Reclaimable</div>
+						<div class="text-[22px] font-semibold tabular-nums text-sc-ink">{formatBytes(reclaimTotal)}</div>
+						<div class="text-[12px] text-sc-ink3">in {s.reclaimable.filter((g) => g.count).length} groups below</div>
 					</div>
-					<div class="bg-sc-panel px-3 py-2.5">
-						<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Trash</div>
-						<div class="font-mono text-[18px] tabular-nums text-sc-ink">{formatBytes(s.trash.bytes)}</div>
-						<div class="text-[10px] text-sc-ink3">{plural(s.trash.items, 'item')} · kept {s.trash.retention_days} days</div>
+					<div class="min-w-0 bg-sc-panel p-4 [overflow-wrap:anywhere]">
+						<div class="text-[13px] font-medium text-sc-ink2">Trash</div>
+						<div class="text-[22px] font-semibold tabular-nums text-sc-ink">{formatBytes(s.trash.bytes)}</div>
+						<div class="text-[12px] text-sc-ink3">{plural(s.trash.items, 'item')} · kept {s.trash.retention_days} days</div>
 					</div>
 				</div>
 			{/if}

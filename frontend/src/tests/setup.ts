@@ -17,6 +17,12 @@ vi.mock('lightweight-charts', () => ({
   CrosshairMode: { Normal: 0 },
   LineStyle: { Solid: 0, Dotted: 1, Dashed: 2 },
   createChart: vi.fn(() => ({
+    addBaselineSeries: vi.fn(() => ({
+      setData: vi.fn(),
+      applyOptions: vi.fn(),
+      createPriceLine: vi.fn(() => ({})),
+      removePriceLine: vi.fn(),
+    })),
     addAreaSeries: vi.fn(() => ({
       setData: vi.fn(),
       applyOptions: vi.fn(),

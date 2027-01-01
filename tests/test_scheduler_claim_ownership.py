@@ -261,3 +261,149 @@ def test_mode_is_rechecked_between_dispatches(
         outcomes = dict(conn.execute("SELECT id,last_status FROM scheduler_jobs"))
     assert len(called) == 1 and outcomes[called[0]] == "ok"
     assert sorted(outcomes.values()) == ["ok", "paused"]
+
+
+@pytest.mark.parametrize("timeout", ["NaN", "Infinity"])
+def test_invalid_collector_timeout_cannot_block_unrelated_due_work(
+    due_slot: tuple[datetime, dict], monkeypatch: pytest.MonkeyPatch, timeout: str,
+) -> None:
+    now, slot = due_slot
+    payload = json.dumps({"kind": "data_manager_collect_funding", "timeout_seconds": timeout})
+    with db.get_db() as conn:
+        conn.execute(
+            """INSERT INTO scheduler_jobs
+               (id,name,enabled,schedule_type,schedule_expr,timezone,command,payload,next_run_at)
+               VALUES ('collector','Legacy collector',1,'interval','60000','UTC','noop',?,?)""",
+            (payload, (now - timedelta(minutes=5)).isoformat()),
+        )
+        collector = dict(conn.execute("SELECT * FROM scheduler_jobs WHERE id='collector'").fetchone())
+    run = AsyncMock(return_value=("ok", None))
+    monkeypatch.setattr(scheduler, "run_job", run)
+    asyncio.run(scheduler._dispatch_due_jobs([slot, collector], now))
+    assert [call.args[0]["id"] for call in run.await_args_list] == ["collector", "slot"]
+    assert _row()["last_status"] == "ok"
+    assert scheduler._job_running_stale_seconds(collector) == scheduler._job_running_stale_seconds(
+        {**collector, "payload": '{"kind":"data_manager_collect_funding"}'},
+    )
+    # A post-upgrade disabled row with an inherited lock participates in
+    # the recovery sweep even though it will never run again.
+    with db.get_db() as conn:
+        conn.execute("UPDATE scheduler_jobs SET enabled=0, running_since=? WHERE id='collector'", (now.isoformat(),))
+    assert scheduler.recover_stale_scheduler_job_locks(now + timedelta(hours=2)) == 1
+
+
+def test_cancelled_dependency_is_one_job_error_not_a_scheduler_shutdown(
+    due_slot: tuple[datetime, dict], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now, slot = due_slot
+    with db.get_db() as conn:
+        conn.execute(
+            """INSERT INTO scheduler_jobs
+               (id,name,enabled,schedule_type,schedule_expr,timezone,command,payload,next_run_at)
+               SELECT 'next',name,enabled,schedule_type,schedule_expr,timezone,command,payload,next_run_at
+               FROM scheduler_jobs WHERE id='slot'"""
+        )
+        following = dict(conn.execute("SELECT * FROM scheduler_jobs WHERE id='next'").fetchone())
+
+    async def run(job: dict) -> tuple[str, None]:
+        if job["id"] == "slot":
+            dependency = asyncio.get_running_loop().create_future()
+            dependency.cancel()
+            await dependency
+        return "ok", None
+
+    monkeypatch.setattr(scheduler, "run_job", run)
+    asyncio.run(scheduler._dispatch_due_jobs([slot, following], now))
+    with db.get_db() as conn:
+        assert dict(conn.execute("SELECT id,last_status FROM scheduler_jobs")) == {"slot": "error", "next": "ok"}
+    assert _row()["running_since"] is None
+
+
+def test_cancel_before_first_background_step_does_not_leak_owner_across_restart(
+    due_slot: tuple[datetime, dict], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now, slot = due_slot
+    monkeypatch.setattr(scheduler, "_SCHEDULER_BACKGROUND_TASKS", set())
+    monkeypatch.setattr(scheduler, "_SCHEDULER_BACKGROUND_JOB_IDS", set())
+    run = AsyncMock(return_value=("ok", None))
+    monkeypatch.setattr(scheduler, "run_job", run)
+    with db.get_db() as conn:
+        conn.execute("UPDATE scheduler_jobs SET payload=? WHERE id='slot'", ('{"kind":"data_sla_collect"}',))
+    slot = _row()
+
+    async def scenario() -> None:
+        await scheduler._dispatch_due_jobs([slot], now)
+        task, = scheduler._SCHEDULER_BACKGROUND_TASKS
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        run.assert_not_awaited()
+        scheduler.reset_scheduler_job_locks()
+        await scheduler._dispatch_due_jobs([_row()], now + timedelta(seconds=1))
+        await asyncio.gather(*scheduler._SCHEDULER_BACKGROUND_TASKS)
+        run.assert_awaited_once()
+        assert _row()["last_status"] == "ok"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("finish", ["early", "during_write", "late", "new_owner", "edited_timer"])
+def test_cancelled_dispatch_retires_its_due_slot_before_releasing_the_thread_lock(
+    due_slot: tuple[datetime, dict], monkeypatch: pytest.MonkeyPatch, finish: str,
+) -> None:
+    now, slot = due_slot
+    worker: Future[None] = Future()
+    calls: list[str] = []
+    started = asyncio.Event()
+    update = scheduler._update_job_state
+
+    async def run(job: dict) -> tuple[str, None]:
+        calls.append(job["_scheduled_due"])
+        if len(calls) == 1:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                # Model a synchronous job already handed off to a worker thread.
+                scheduler._register_zombie_sync_job_thread(worker)
+                if finish == "early":
+                    worker.set_result(None)
+                raise
+        return "ok", None
+
+    def finish_during_write(*args: object, **kwargs: object) -> bool:
+        if finish == "during_write" and not worker.done():
+            worker.set_result(None)
+        return update(*args, **kwargs)
+
+    monkeypatch.setattr(scheduler, "run_job", run)
+    monkeypatch.setattr(scheduler, "_update_job_state", finish_during_write)
+
+    async def scenario() -> None:
+        tick = asyncio.create_task(scheduler._dispatch_due_jobs([slot], now))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        if finish == "new_owner":
+            assert scheduler._try_mark_job_running("slot", now + timedelta(hours=1))
+        elif finish == "edited_timer":
+            with db.get_db() as conn:
+                conn.execute("UPDATE scheduler_jobs SET next_run_at=? WHERE id='slot'", ((now + timedelta(days=1)).isoformat(),))
+        pending = _row()
+        tick.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tick
+        if not worker.done():
+            assert _row()["running_since"] == pending["running_since"]
+            worker.set_result(None)
+        saved = _row()
+        if finish == "new_owner":
+            assert saved == pending
+        elif finish == "edited_timer":
+            assert saved == {**pending, "running_since": None}
+        else:
+            assert saved["last_status"] == "error" and "cancelled" in saved["last_error"].lower()
+            assert saved["running_since"] is None and saved["next_run_at"] != slot["next_run_at"]
+        # A delayed read of the old due slot cannot repeat an uncertain effect.
+        await scheduler._dispatch_due_jobs([slot], now + timedelta(seconds=1))
+        assert calls == [slot["next_run_at"]] and _row() == saved
+
+    asyncio.run(scenario())

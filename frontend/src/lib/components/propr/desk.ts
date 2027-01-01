@@ -1,4 +1,5 @@
 import type { ProprMirror, ProprMirrorTradeState, ProprOverview, ProprRun, ProprStatus } from '$lib/api/propr';
+import { schedulerStatusFailed } from '$lib/utils/schedule';
 import { fmtWhen, timestamp } from './format';
 
 type Scope = { account_id?: string | null; attempt_id?: string | null };
@@ -72,6 +73,6 @@ export function scheduleStatus(mirror: ProprMirror | null, now: number, preview 
 		(!Number.isFinite(heartbeat) || now - heartbeat > 180_000 || heartbeat - now > 60_000)) {
 		return { warning: true, text: 'No recent scheduler activity. Automatic checks are unverified.' };
 	}
-	if (job.last_status === 'error') return { warning: true, text: 'The last scheduled check failed. Review the mirror and open orders.' };
+	if (schedulerStatusFailed(job.last_status)) return { warning: true, text: 'The last scheduled check failed. Review the mirror and open orders.' };
 	return { warning: false, text: 'Next scheduled check · ' + fmtWhen(next) };
 }

@@ -69,7 +69,7 @@
 	}
 
 	onMount(() => {
-		if (action !== 'create') heading.focus();
+		if (action !== 'create' || location.hash === '#mission-form-title') heading.focus();
 	});
 
 	export function hasChanges() {

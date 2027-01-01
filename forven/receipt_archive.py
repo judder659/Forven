@@ -46,6 +46,10 @@ def open_archive(path: Path) -> sqlite3.Connection:
                 stamp_ms INTEGER NOT NULL, payload TEXT NOT NULL, checksum TEXT NOT NULL,
                 PRIMARY KEY(account,kind,event_key)
             ) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS desk_estimates(
+                account TEXT NOT NULL, asset TEXT NOT NULL, source TEXT NOT NULL,
+                payload TEXT NOT NULL, checksum TEXT NOT NULL, PRIMARY KEY(account,asset)
+            ) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS matches(
                 account TEXT NOT NULL, trade_id TEXT NOT NULL, reason TEXT NOT NULL,
                 entry_fee_usd TEXT, exit_fee_usd TEXT, candidate_exit_oid TEXT,

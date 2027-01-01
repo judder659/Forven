@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 import sqlite3
 from urllib.parse import urlsplit
@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from forven.agent_claims import require_claim
 from forven.agent_context import BillingHold as BillingHold, BudgetNotReserved, ClaimLost, current_claim, current_tool, experiment_review_active
+from forven.research_missions.planning_ledger import PROVIDER as PLANNING_PROVIDER
 
 
 # Exact first-party, text-only Chat Completions routes. Reserve the *entire*
@@ -88,7 +89,11 @@ def require_call_capacity(conn: sqlite3.Connection, now: datetime, cap: float, m
     """Apply the same daily projection to all bounded agent calls under the writer lock."""
     from forven import billing_guard
 
-    if cap <= 0 or maximum == 0:
+    if maximum == 0:
+        return
+    if cap <= 0:
+        if billing_guard.planning_hold(conn):
+            raise BillingHold("Reconcile disputed planning usage before another paid call.")
         return
     usage = billing_guard._today(conn, now)
     if usage.unknown:
@@ -110,10 +115,12 @@ def reserve_call(
     from forven import billing_guard
     from forven.agent_spend import utc_now
     from forven.db import get_db_immediate, kv_read_scope, preserve_legacy_charge, unresolved_agent_call
-    from forven.research_missions.ledger import MISSION_PROVIDERS
+    from forven.research_missions.mission_receipts import MISSION_PROVIDERS
 
     if experiment_review_active(agent_id):
         raise BillingHold("Experiment reviews require a separate, authorized mission reservation.")
+    if str(provider or "").strip().casefold() == PLANNING_PROVIDER:
+        raise BillingHold("Planning recordings require their own authorized reservation.")
     if str(provider or "").strip().casefold() in MISSION_PROVIDERS:
         raise BillingHold("The offline comparison adapter requires an authorized mission.")
 
@@ -150,6 +157,8 @@ def reserve_call(
                     raise BillingHold("The daily agent cap blocks paid text calls without a usage receipt.")
             if maximum is not None:
                 require_call_capacity(conn, now, cap, maximum)
+            elif billing_guard.planning_hold(conn):
+                raise BillingHold("Reconcile disputed planning usage before another paid call.")
             if task_id and unresolved_agent_call(conn, task_id):
                 raise BillingHold("A previous model call still needs a receipt. Reconcile it before retrying.")
             call = Call(uuid4().hex, task_id, agent_id, provider, model_id, now.isoformat(), maximum, cap > 0)
@@ -297,14 +306,33 @@ def settle_call(call_id: str, usage: dict) -> None:
     """Apply a response (including a late receipt) exactly once to its original UTC day."""
     from forven.db import get_db_immediate
     from forven.agent_spend import utc_now
-    from forven.research_missions.ledger import MISSION_PROVIDERS, settle
+    from forven.research_missions.mission_receipts import MISSION_PROVIDERS, settle
 
     with get_db_immediate() as conn:
         call, status = _journal_call(conn, call_id)
-        if call.provider in MISSION_PROVIDERS:
+        if call.provider == PLANNING_PROVIDER:
+            from forven.research_missions import planning_ledger
+            from forven.research_missions.models import MissionError
+
+            try:
+                # Planning records use absolute UTC even while the simulation clock is paused.
+                result = planning_ledger.settle(
+                    conn, call_id, usage, datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                    lambda incoming, outgoing, cost: write_call_receipt(conn, call, incoming, outgoing, cost, cost),
+                )
+            except MissionError as exc:
+                raise BillingHold(str(exc)) from exc
+            hold = ""
+            if result != "settled" or planning_ledger.disputed(conn, call_id):
+                hold = "Reconcile the planning receipt before another paid call."
+        elif call.provider in MISSION_PROVIDERS:
+            from forven import config, db
+            from forven.research_missions import availability
+
             hold = settle(
                 conn, call.id, usage, utc_now().isoformat(),
                 lambda incoming, outgoing, cost: write_call_receipt(conn, call, incoming, outgoing, cost, cost),
+                lambda: availability.shadow_enabled(config, db),
             )
         else:
             hold = _settle_model_call(conn, call, status, usage)

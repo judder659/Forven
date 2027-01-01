@@ -588,12 +588,48 @@ def test_bulk_backfill_surfaces_stream_errors(monkeypatch, forven_db):
     }))
     assert status == "error"
     assert "BTC-USDT" in error and "archive listing unavailable" in error
+    assert not scheduler.kv_get(scheduler.BV_BACKFILL_DONE_KV_KEY, "")
 
 
 _BV_JOB = {
     "id": "forven-data-bv-backfill", "name": "Bulk archive import",
     "command": "data-bv-backfill", "payload": json.dumps({"kind": "data_manager_backfill"}),
 }
+
+
+def test_bulk_backfill_retries_a_failed_upgrade_before_resting(
+    monkeypatch: pytest.MonkeyPatch, forven_db: Path,
+) -> None:
+    from forven.data_manager import data_manager
+    from forven.db import kv_get, kv_set
+
+    # Older builds wrote a completion timestamp even on a failed archive read.
+    kv_set("forven:data:bv_backfill_done_at", datetime.now(timezone.utc).isoformat())
+    calls: list[tuple[str, ...]] = []
+
+    def backfill(*, streams: tuple[str, ...], cancel_event: threading.Event) -> dict:
+        calls.append(streams)
+        if len(calls) == 1:
+            return {"ETH-USDT": {"funding_error": "source unavailable"}}
+        return {"ETH-USDT": {"funding": 9} if "funding" in streams else {"metrics:oi": 1}}
+
+    monkeypatch.setattr(data_manager, "backfill", backfill)
+    assert asyncio.run(scheduler.run_job(dict(_BV_JOB)))[0] == "error"
+    assert not kv_get(scheduler.BV_BACKFILL_DONE_KV_KEY, "")
+    assert asyncio.run(scheduler.run_job(dict(_BV_JOB))) == ("ok", None)
+    assert kv_get(scheduler.BV_BACKFILL_DONE_KV_KEY, "")
+    assert asyncio.run(scheduler.run_job(dict(_BV_JOB))) == ("ok", None)
+    assert calls == [("funding", "basis"), ("ohlcv", "oi")] * 2
+
+
+def test_empty_backfill_does_not_delay_the_first_dataset(
+    monkeypatch: pytest.MonkeyPatch, forven_db: Path,
+) -> None:
+    from forven.data_manager import data_manager
+
+    monkeypatch.setattr(data_manager, "backfill", lambda **_: {})
+    assert asyncio.run(scheduler.run_job(dict(_BV_JOB))) == ("ok", None)
+    assert not scheduler.kv_get(scheduler.BV_BACKFILL_DONE_KV_KEY, "")
 
 
 def test_bulk_backfill_resumes_after_its_time_budget(monkeypatch, forven_db):

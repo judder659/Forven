@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forven.ai import normalize_provider_and_model
 from forven.context import build_brain_context
-from forven.model_routing import get_primary_provider_model
+from forven.model_routing import get_primary_provider_model, saved_brain_selection
 from forven.db import (
     get_db, kv_get, kv_set, log_activity,
     live_equity_baseline_kv_key,
@@ -680,12 +680,15 @@ def _strategy_approval_snapshot(conn, strategy_id: str) -> dict | None:
         # legs and its paper history are sized off the paper book and say
         # nothing about how it trades live.
         forward_kind = "live" if _normalize_stage(row["stage"]) in _LIVE_STAGES else "paper"
+        from forven.evidence_quality import PAPER_EXIT_OK_SQL
+
         forward_row = conn.execute(
             "SELECT COUNT(*) AS c, SUM(pnl_pct) AS pnl_sum, "
             "SUM(CASE WHEN pnl_pct > 0 THEN 1 ELSE 0 END) AS wins "
             "FROM trades WHERE COALESCE(strategy_id, strategy) = ? "
             "AND status = 'CLOSED' AND pnl_pct IS NOT NULL "
             "AND LOWER(COALESCE(execution_type, 'live')) LIKE ? "
+            f"AND ({PAPER_EXIT_OK_SQL}) "
             "AND datetime(closed_at) >= datetime(?)",
             (strategy_id, f"{forward_kind}%", cutoff),
         ).fetchone()
@@ -863,13 +866,14 @@ def _paper_dethrone_soak_block(conn, strategy_id: str, current_stage: str) -> st
                 f"paper soak: {age_days:.1f}d of the {min_days:.0f}d minimum before "
                 f"dethrone recommendations"
             )
+        from forven.evidence_quality import PAPER_EXIT_OK_SQL
         from forven.transition_evidence import PAPER_FORWARD_SQL
 
         trade_row = conn.execute(
             "SELECT COUNT(*) AS c FROM trades "
             "WHERE COALESCE(strategy_id, strategy) = ? AND status = 'CLOSED' "
             "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%' "
-            f"AND {PAPER_FORWARD_SQL} AND datetime(closed_at) >= datetime(?)",
+            f"AND {PAPER_FORWARD_SQL} AND ({PAPER_EXIT_OK_SQL}) AND datetime(closed_at) >= datetime(?)",
             (strategy_id, stage_changed_raw),
         ).fetchone()
         closed_trades = int(trade_row["c"]) if trade_row else 0
@@ -3654,16 +3658,9 @@ def resolve_brain_provider_model(
             "SELECT model, model_id FROM agents WHERE id = 'brain' LIMIT 1"
         ).fetchone()
 
-    if row:
-        saved_provider = str(row["model"] or "").strip()
-        saved_model = str(row["model_id"] or "").strip()
-        if saved_provider or saved_model:
-            return normalize_provider_and_model(
-                saved_provider or None,
-                saved_model,
-            )
-
-    return normalize_provider_and_model(*get_primary_provider_model())
+    return saved_brain_selection(
+        row["model"] if row else None, row["model_id"] if row else None, get_primary_provider_model,
+    )
 
 
 def _brain_default_model() -> tuple[str, str]:
@@ -4104,6 +4101,8 @@ def _get_completed_agent_tasks() -> list[dict]:
             f"""SELECT * FROM agent_tasks
             WHERE status = 'done'
               AND NOT {MISSION_TASK_SQL}
+              AND CASE WHEN json_valid(input_data) THEN json_extract(input_data,'$.origin_mode') END
+                  IS NOT 'skeptic_evidence'
               AND NOT EXISTS (SELECT 1 FROM research_attempts WHERE task_id=agent_tasks.id)
             ORDER BY completed_at DESC LIMIT 20"""
         ).fetchall()

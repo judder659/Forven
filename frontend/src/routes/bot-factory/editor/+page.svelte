@@ -1,6 +1,8 @@
 <script lang="ts">
+	import BotWorkspace from '$lib/components/BotWorkspace.svelte';
 	import { botEdits, disarmBot, requirePaper, savedBotIdentity } from '$lib/api/botExecution';
 	import BotArmReview from '$lib/components/BotArmReview.svelte';
+	import { ApiOutcomeUnknownError } from '$lib/api/core';
 	import { forvenDashboard } from '$lib/stores/forven';
 	import { exchangeLabel, liveNetwork } from '$lib/utils/liveDashboard';
 	$: network = liveNetwork($forvenDashboard);
@@ -68,6 +70,8 @@
 	let savedForm: Record<string, unknown> = {};
 	let disposed = false;
 	let loadFailed = false;
+	let createUnconfirmed = false;
+	let templateError = false;
 	let sourceUrl = '';
 	$: editExecutionMode = savedBot?.execution_mode ?? 'paper';
 	$: staleLink = !!sourceUrl && sourceUrl !== $page.url.href;
@@ -222,8 +226,9 @@
 	let reviewError = '';
 	$: needsArming = execMode === 'live' && editExecutionMode !== 'live';
 	$: disarming = execMode === 'paper' && editExecutionMode === 'live';
-	$: cannotSave = loading || staleLink || loadFailed || saving || savingTemplate || !name.trim()
-		|| needsArming || (editExecutionMode === 'live' && !disarming);
+	$: invalidNewSpendCap = !editId && maxLlmCostPerDay != null && (!Number.isFinite(maxLlmCostPerDay) || maxLlmCostPerDay < 0);
+	$: cannotSave = loading || staleLink || loadFailed || createUnconfirmed || saving || savingTemplate || !name.trim()
+		|| invalidNewSpendCap || needsArming || (editExecutionMode === 'live' && !disarming);
 
 	function canReview() {
 		return !disposed && !staleLink && !!savedBot && savedBot.id === editId && savedBot.bot_type === 'ai'
@@ -441,8 +446,11 @@
 					: null,
 			max_llm_calls_per_day: maxLlmCallsPerDay,
 			max_consecutive_errors: maxConsecutiveErrors,
-			// 0 clears a saved dollar cap (null would mean "unchanged" on update).
-			max_llm_cost_per_day: maxLlmCostPerDay ?? (editId ? 0 : null),
+			// 0 clears a saved dollar cap (null would mean "unchanged" on update);
+			// On create, zero means no dollar cap and is represented as null.
+			max_llm_cost_per_day: editId
+				? (maxLlmCostPerDay ?? 0)
+				: (maxLlmCostPerDay === 0 ? null : maxLlmCostPerDay ?? null),
 			decision_cadence: decisionCadence,
 			timeframe,
 			data_sources: dataSources,
@@ -494,6 +502,11 @@
 			baseline = snapshot();
 			await goto('/bot-factory');
 		} catch (e) {
+			if (isNew && !editId && e instanceof ApiOutcomeUnknownError) {
+				createUnconfirmed = true;
+				error = 'Bot creation could not be verified. Check Bot Factory for your saved bot before trying again.';
+				return;
+			}
 			error = (disarmed ? 'Paper mode confirmed. ' : isNew && editId ? 'Bot created on paper. ' : '')
 				+ (e instanceof Error ? e.message : 'Could not save the bot. Reload its settings and try again.');
 		} finally {
@@ -539,17 +552,25 @@
 	let templateReplays: Record<string, BotReplay | null> = {};
 	let templateRequest = 0;
 	let templateReplayPoll: ReturnType<typeof setTimeout> | null = null;
+	let templateReplayError: 'refresh' | 'status' | null = null;
+	let templateReplayLoading = false;
 
 	async function loadTemplateReplays(refreshFree: boolean) {
+		if (disposed || !showTemplateSelector) return;
+		if (templateReplayPoll) clearTimeout(templateReplayPoll);
+		const request = ++templateRequest;
+		templateReplayLoading = true;
 		try {
-			const request = ++templateRequest;
 			const result = await getTemplateReplays(refreshFree);
 			if (disposed || request !== templateRequest) return;
 			templateReplays = result;
+			templateReplayError = null;
 		} catch {
+			if (!disposed && request === templateRequest) templateReplayError = refreshFree ? 'refresh' : 'status';
 			return;
+		} finally {
+			if (!disposed && request === templateRequest) templateReplayLoading = false;
 		}
-		if (templateReplayPoll) clearTimeout(templateReplayPoll);
 		if (Object.values(templateReplays).some((r) => r?.status === 'running')) {
 			templateReplayPoll = setTimeout(() => loadTemplateReplays(false), 3000);
 		}
@@ -576,9 +597,18 @@
 		if (showTemplateSelector && !disposed) void loadTemplateReplays(true);
 	}
 
+	async function loadTemplateGallery() {
+		try {
+			await loadTemplates();
+			templateError = false;
+		} catch {
+			templateError = true;
+		}
+	}
+
 	async function handleSaveAsTemplate() {
 		const trimmed = templateName.trim();
-		if (!trimmed) return;
+		if (!trimmed || invalidNewSpendCap) return;
 		savingTemplate = true;
 		error = null;
 		try {
@@ -649,7 +679,7 @@
 				await loadTemplateById(templateId);
 			} else {
 				showTemplateSelector = true;
-				await loadTemplates();
+				await loadTemplateGallery();
 			}
 			savedForm = buildConfig();
 			baseline = snapshot();
@@ -661,21 +691,32 @@
 		}
 	}
 	onMount(() => { void initialize(); });
+
+	function jumpTo(id: string) {
+		const section = document.getElementById('bot-' + id);
+		section?.focus({ preventScroll: true });
+		section?.scrollIntoView?.({ block: 'start' });
+	}
 </script>
 
 <svelte:head>
 	<title>{editId ? 'Edit Bot' : 'New Bot'} | Bot Factory | Forven</title>
 </svelte:head>
 
-<div class="mx-auto max-w-6xl px-4 py-6">
+<BotWorkspace page="bot-editor">
 	<LeaveDraft bind:this={guard} {changed} save={() => { templateFormOpen = true; templateName = name; void tick().then(() => document.getElementById('tpl-name')?.focus()); }} />
 	<!-- Header -->
-	<div class="mb-6 flex flex-wrap items-end justify-between gap-3 border-b border-sc-line pb-4">
+	<header class="factory-heading">
 		<div>
-			<button on:click={() => goto('/bot-factory')} class="mb-1 text-[11px] text-sc-ink3 hover:text-sc-ink">&larr; Bot Factory</button>
-			<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">{editId ? 'Edit Bot' : 'New Bot'}</h1>
+			<button on:click={() => goto('/bot-factory')} class="return-link">&larr; Bot Factory</button>
+			<div class="flex flex-wrap items-center gap-3">
+				<h1>{editId ? 'Edit Bot' : 'New Bot'}</h1>
+				{#if !loading && !staleLink && !loadFailed}
+					<span class="mode" class:armed={editExecutionMode === 'live'}>{editExecutionMode === 'live' ? 'Armed · ' + exchange : 'Paper'}</span>
+				{/if}
+			</div>
 		</div>
-		<div class="flex items-center gap-2">
+		<div class="flex flex-wrap items-center gap-2">
 			<button
 				on:click={() => (templateFormOpen = !templateFormOpen)}
 				disabled={loading || staleLink || loadFailed || saving || savingTemplate || armBusy || !name.trim()}
@@ -691,7 +732,7 @@
 				{saving ? 'Saving…' : disarming ? 'Disarm and save' : editId ? 'Save Changes' : 'Create Bot'}
 			</button>
 		</div>
-	</div>
+	</header>
 
 	{#if error}
 		<div role="alert" class="mb-4 border border-red-900 bg-red-500/5 p-3 text-sm text-red-400">{error}</div>
@@ -709,7 +750,7 @@
 					<label for="tpl-desc" class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Description (optional)</label>
 					<input id="tpl-desc" bind:value={templateDesc} class="terminal-input" />
 				</div>
-				<button on:click={handleSaveAsTemplate} disabled={savingTemplate || !templateName.trim()} class="terminal-button-primary text-[12px]">
+				<button on:click={handleSaveAsTemplate} disabled={savingTemplate || !templateName.trim() || invalidNewSpendCap} class="terminal-button-primary text-[12px]">
 					{savingTemplate ? 'Saving…' : 'Save'}
 				</button>
 				<button on:click={() => (templateFormOpen = false)} class="terminal-button text-[12px]">Cancel</button>
@@ -723,10 +764,16 @@
 		<button class="terminal-button" on:click={() => location.reload()}>Reload bot editor</button>
 	{:else}
 		<fieldset disabled={saving || armBusy} class="min-w-0">
+		{#if templateError}
+			<p role="status" class="mb-3 text-sm text-amber-400">Templates are unavailable. <button class="underline" on:click={loadTemplateGallery}>Retry templates</button></p>
+		{/if}
 		<!-- Template gallery (only on create, initially) -->
 		{#if showTemplateSelector && !editId && templates.length > 0}
-			<div class="rounded-md mb-6 border border-sc-line bg-sc-panel p-4">
-				<div class="mb-3 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Start from a template</div>
+			<details class="terminal-card gallery">
+				<summary>Start from a template <span>{templates.length} available</span></summary>
+				{#if templateReplayError}
+					<p role="status" class="mb-3 text-xs text-amber-400">Template replay status is unavailable. <button class="underline" disabled={templateReplayLoading} on:click={() => loadTemplateReplays(templateReplayError === 'refresh')}>Retry replay status</button></p>
+				{/if}
 				<div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
 					{#each templates as template}
 						<div class="relative">
@@ -736,7 +783,7 @@
 							>
 								<div class="pr-8 text-sm font-bold text-sc-ink">{template.name}</div>
 								<div class="mt-0.5 text-xs text-sc-ink3">{template.description}</div>
-								{#if templateReplayLine(templateReplays[template.id])}
+								{#if (templateReplays[template.id]?.status !== 'running' || !templateReplayError) && templateReplayLine(templateReplays[template.id])}
 									{@const line = templateReplayLine(templateReplays[template.id])}
 									<div class="mt-1.5 text-[11px] {line?.tone}">{line?.text}</div>
 								{/if}
@@ -768,19 +815,31 @@
 				<button on:click={() => (showTemplateSelector = false)} class="mt-3 text-[11px] text-sc-ink3 hover:text-sc-ink">
 					or start from scratch &rarr;
 				</button>
-			</div>
+			</details>
 		{/if}
 
-		<div class="grid grid-cols-1 gap-6 lg:grid-cols-3">
-			<!-- Form column -->
-			<div class="space-y-6 lg:col-span-2">
+		<nav aria-label="Bot settings">
+			<button type="button" on:click={() => jumpTo('type')}>Bot type</button>
+			<button type="button" on:click={() => jumpTo('identity')}>Identity</button>
+			{#if aiNeeded}<button type="button" on:click={() => jumpTo('strategy')}>Strategy</button>{/if}
+			<button type="button" on:click={() => jumpTo('risk')}>Risk &amp; sizing</button>
+			<button type="button" on:click={() => jumpTo('costs')}>Costs &amp; timing</button>
+			{#if botType === 'ai'}<button type="button" on:click={() => jumpTo('universe')}>Universe</button>{/if}
+			<button type="button" on:click={() => jumpTo('execution')}>Execution</button>
+			<button type="button" on:click={() => jumpTo('schedule')}>Schedule</button>
+			<button type="button" on:click={() => jumpTo('limits')}>Safety limits</button>
+			<button type="button" on:click={() => jumpTo('summary')}>Summary</button>
+		</nav>
+		<div class="config">
+			<div class="editor">
 				<!-- Bot type -->
-				<section class="terminal-card">
-					<div class="border-b border-sc-line px-4 py-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Bot type</div>
+				<section id="bot-type" tabindex="-1" class="terminal-card">
+					<h2>Bot type</h2>
 					<div class="grid grid-cols-1 gap-2 p-4 sm:grid-cols-2">
 						{#each BOT_TYPES as option}
 							<button
 								type="button"
+								aria-pressed={botType === option.value}
 								on:click={() => { botType = option.value; if (needsArming) execMode = 'paper'; }}
 								class="rounded-md border p-3 text-left transition-colors {botType === option.value
 									? 'border-sc-ink2 bg-sc-bg'
@@ -794,10 +853,10 @@
 				</section>
 
 				{#if botType !== 'ai'}
-					<section class="terminal-card">
-						<div class="border-b border-sc-line px-4 py-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">
+					<section id="bot-rule" tabindex="-1" class="terminal-card">
+						<h2>
 							{botType === 'grid' ? 'Grid' : botType === 'dca' ? 'DCA' : 'Signal follower'} settings
-						</div>
+						</h2>
 						<div class="grid grid-cols-1 gap-4 p-4 sm:grid-cols-2">
 							{#if botType === 'grid' || botType === 'dca'}
 								<div>
@@ -879,8 +938,8 @@
 				{/if}
 
 				<!-- Identity -->
-				<section class="terminal-card">
-					<div class="border-b border-sc-line px-4 py-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Identity</div>
+				<section id="bot-identity" tabindex="-1" class="terminal-card">
+					<h2>Identity</h2>
 					<div class="grid grid-cols-1 gap-4 p-4 sm:grid-cols-2">
 						<div>
 							<label for="name" class="mb-1 block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Name</label>
@@ -916,8 +975,8 @@
 
 				<!-- Persona -->
 				{#if aiNeeded}
-				<section class="terminal-card">
-					<div class="border-b border-sc-line px-4 py-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Persona &amp; Strategy</div>
+				<section id="bot-strategy" tabindex="-1" class="terminal-card">
+					<h2>Persona &amp; Strategy</h2>
 					<div class="space-y-4 p-4">
 						<div>
 							<label for="soul" class="mb-1 block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Soul <span class="normal-case text-sc-ink3">— personality, temperament, decision style</span></label>
@@ -940,8 +999,8 @@
 				{/if}
 
 				<!-- Risk & sizing -->
-				<section class="terminal-card">
-					<div class="border-b border-sc-line px-4 py-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Risk &amp; Sizing</div>
+				<section id="bot-risk" tabindex="-1" class="terminal-card">
+					<h2>Risk &amp; Sizing</h2>
 					<div class="grid grid-cols-1 gap-4 p-4 sm:grid-cols-2">
 						<div>
 							<label for="capital" class="mb-1 block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Capital Allocation ($)</label>
@@ -978,8 +1037,8 @@
 				</section>
 
 				<!-- Execution -->
-				<section class="terminal-card">
-					<div class="border-b border-sc-line px-4 py-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Costs and timing</div>
+				<section id="bot-costs" tabindex="-1" class="terminal-card">
+					<h2>Costs and timing</h2>
 					<div class="grid grid-cols-1 gap-4 p-4 sm:grid-cols-2">
 						<div>
 							<label for="takerFee" class="mb-1 block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Taker Fee (bps) <span class="normal-case text-sc-ink3">· paper and replay</span></label>
@@ -1057,8 +1116,8 @@
 
 				<!-- Universe -->
 				{#if botType === 'ai'}
-				<section class="terminal-card">
-					<div class="border-b border-sc-line px-4 py-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Universe</div>
+				<section id="bot-universe" tabindex="-1" class="terminal-card">
+					<h2>Universe</h2>
 					<div class="space-y-4 p-4">
 						<div class="flex gap-2">
 							<button
@@ -1083,8 +1142,8 @@
 				{/if}
 
 				<!-- Execution: paper vs live + wallet -->
-				<section class="terminal-card {execMode === 'live' ? 'border-red-900' : ''}">
-					<div class="border-b border-sc-line px-4 py-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Execution</div>
+				<section id="bot-execution" tabindex="-1" class="terminal-card {execMode === 'live' ? 'border-red-900' : ''}">
+					<h2>Execution</h2>
 					<div class="space-y-4 p-4">
 						<div>
 							<span class="mb-1 block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Mode</span>
@@ -1146,8 +1205,8 @@
 				</section>
 
 				<!-- Schedule -->
-				<section class="terminal-card">
-					<div class="border-b border-sc-line px-4 py-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Schedule</div>
+				<section id="bot-schedule" tabindex="-1" class="terminal-card">
+					<h2>Schedule</h2>
 					<div class="space-y-4 p-4">
 						<label class="flex items-center gap-2 text-xs text-sc-ink2">
 							<input type="checkbox" bind:checked={sessionHoursEnabled} class="h-3.5 w-3.5 rounded-none border-sc-line2 bg-sc-bg" />
@@ -1190,8 +1249,8 @@
 				</section>
 
 				<!-- Safety limits -->
-				<section class="terminal-card">
-					<div class="border-b border-sc-line px-4 py-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Safety Limits</div>
+				<section id="bot-limits" tabindex="-1" class="terminal-card">
+					<h2>Safety Limits</h2>
 					<div class="grid grid-cols-1 gap-4 p-4 sm:grid-cols-2">
 						<div>
 							<label for="llmCap" class="mb-1 block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Daily LLM Call Cap</label>
@@ -1199,7 +1258,9 @@
 						</div>
 						<div>
 							<label for="llmCostCap" class="mb-1 block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Daily AI Spend Cap ($) <span class="normal-case text-sc-ink3">— estimated, optional</span></label>
-							<input id="llmCostCap" type="number" bind:value={maxLlmCostPerDay} min="0" step="0.5" placeholder="none" class="terminal-input" />
+							<input id="llmCostCap" type="number" bind:value={maxLlmCostPerDay} min="0" step="0.5" placeholder="none" class="terminal-input"
+								aria-invalid={invalidNewSpendCap} aria-describedby={invalidNewSpendCap ? 'llm-cost-cap-error' : undefined} />
+							{#if invalidNewSpendCap}<p id="llm-cost-cap-error" class="mt-1 text-xs text-red-400">Enter a non-negative daily AI spend cap or leave the field blank.</p>{/if}
 						</div>
 						<div>
 							<label for="maxErrors" class="mb-1 block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Circuit Breaker (max consecutive errors)</label>
@@ -1210,13 +1271,21 @@
 			</div>
 
 			<!-- Summary rail -->
-			<div class="lg:col-span-1">
-				<div class="terminal-card sticky top-6">
-					<div class="border-b border-sc-line px-4 py-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Summary</div>
+			<div class="rail">
+				<div class="terminal-card" id="bot-summary" tabindex="-1">
+					<h2>Summary</h2>
+					<div class="exposure">
+						<div>
+							<span>Maximum combined position size</span>
+							<strong class:text-amber-300={maxExposurePct > 100}>{maxExposurePct.toLocaleString()}%</strong>
+						</div>
+						<div class="track" aria-hidden="true"><i class:over={maxExposurePct > 100} style:width={Math.max(0, Math.min(100,maxExposurePct)) + '%'}></i></div>
+						<p>{maxConcurrentPositions} positions × {maxPositionPct}% of equity</p>
+					</div>
 					<div class="space-y-0 text-xs">
 						<div class="flex items-center justify-between border-b border-sc-line px-4 py-2.5">
 							<span class="text-sc-ink3">Bot</span>
-							<span class="max-w-[60%] truncate font-bold text-sc-ink">{name || '—'}</span>
+							<span class="max-w-[60%] text-right font-bold text-sc-ink">{name || '—'}</span>
 						</div>
 						<div class="flex items-center justify-between border-b border-sc-line px-4 py-2.5">
 							<span class="text-sc-ink3">Mode</span>
@@ -1232,7 +1301,7 @@
 						</div>
 						<div class="flex items-center justify-between border-b border-sc-line px-4 py-2.5">
 							<span class="text-sc-ink3">{aiNeeded ? 'Model' : 'Type'}</span>
-							<span class="max-w-[60%] truncate text-sc-ink">{aiNeeded ? model.trim() || 'default' : BOT_TYPES.find((t) => t.value === botType)?.label}</span>
+							<span class="max-w-[60%] text-right text-sc-ink">{aiNeeded ? model.trim() || 'default' : BOT_TYPES.find((t) => t.value === botType)?.label}</span>
 						</div>
 						<div class="flex items-center justify-between border-b border-sc-line px-4 py-2.5">
 							<span class="text-sc-ink3">Capital</span>
@@ -1385,4 +1454,46 @@
 		</div>
 		</fieldset>
 	{/if}
-</div>
+</BotWorkspace>
+
+<style>
+	.mode { font-size: 13px; color: #a6ccff; background: #192a42; padding: 3px 9px; border-radius: 6px; }
+	.armed { color: #ff94a1; background: #361e2a; }
+	.gallery { margin-bottom: 12px; padding: 14px 16px; }
+	.gallery summary { cursor: pointer; font-weight: 500; }
+	.gallery[open] summary { margin-bottom: 14px; }
+	.gallery span { font-size: 12px; margin-left: 5px; color: var(--muted); }
+	.gallery .relative > button:first-child { height: 100%; }
+	nav { display: flex; flex-wrap: wrap; gap: 4px 16px; padding-bottom: 10px; border-bottom: 1px solid var(--line); margin-bottom: 16px; }
+	nav button { font-size: 13px; color: #b5c8e2; font-weight: 500; padding-block: 5px; }
+	nav button:hover { color: var(--accent); }
+	.config { display: grid; gap: 16px; grid-template-columns: minmax(0,1.8fr) minmax(350px,1fr); }
+	.editor { display: grid; grid-template-columns: minmax(0,1fr); gap: 15px; min-width: 0; }
+	.editor section, #bot-summary { scroll-margin: 16px; }
+	.editor section:focus, #bot-summary:focus { outline: 1px solid var(--accent); }
+	h2 { padding: 14px 16px; border-bottom: 1px solid var(--line); }
+	.editor label, .editor p.text-sc-ink3 { font-size: 13px; color: #bdcde5; }
+	.editor section button[aria-pressed] { background: #0d1520; border-radius: 9px; }
+	.editor section button[aria-pressed=true] { background: #182b44; border-color: var(--accent); }
+	.editor section button[aria-pressed] > div:first-child { font-size: 14px; font-weight: 550; }
+	.editor section button[aria-pressed] > div + div { margin-top: 4px; }
+	.rail { min-width: 0; }
+	#bot-summary { position: sticky; top: 14px; max-height: calc(100dvh - 135px); overflow-y: auto; }
+	#bot-summary .space-y-0 > div { gap: 14px; font-size: 13px; }
+	#bot-summary .space-y-0 > div > span:last-child { text-align: right; }
+	.exposure { padding: 16px; background: linear-gradient(115deg,#182b44,var(--panel)); border-bottom: 1px solid var(--line); font-size: 13px; }
+	.exposure > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+	.exposure strong { font-size: 18px; font-weight: 550; }
+	.track { background: #26354b; margin: 9px 0; border-radius: 4px; }
+	i { height: 6px; background: var(--accent); border-radius: 4px; }
+	.over { background: #efbc77; }
+	.exposure p { color: var(--muted); }
+	@container factory (max-width: 910px) {
+		.config { grid-template-columns: minmax(0,1fr); }
+		#bot-summary { position: static; max-height: none; overflow-y: visible; }
+	}
+	@container factory (max-width: 500px) {
+		nav { gap: 4px 12px; }
+		.editor .grid { grid-template-columns: minmax(0,1fr); }
+	}
+</style>

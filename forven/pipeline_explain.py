@@ -827,6 +827,12 @@ def _current_workflow_blocker(row: dict | None) -> dict | None:
         actions[status] = _REASON_CODE_ACTIONS[code]
     blocked_step = row.get("blocking_step_key") or row["current_step_key"]
     reason = str(payload.get("message") or f"Workflow {status} — step: {blocked_step or 'none'}")
+    if status == "blocked_runtime" and blocked_step == "paper_promotion_gate":
+        from forven.gauntlet.peer_replay import blocked_fit, message
+
+        if fit := blocked_fit(payload):
+            code, reason = "peer_coverage", message(fit)
+            actions[status] = ("review_strategy", "Check peer evidence. The gate resumes when comparisons are available.")
     if status in {"blocked_data", "blocked_runtime"} and payload.get("retryable") is False:
         actions[status] = ("review_strategy", "Resolve the missing evidence or configuration before starting a new validation")
         if code == "insufficient_evidence":

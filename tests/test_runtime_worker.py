@@ -4,6 +4,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+# Import before the queue tests replace db.get_db with a minimal worker stub.
+from forven.hypotheses import create_hypothesis
 from forven.runtime_worker import (
     API_TASK_WORKER_HEARTBEAT_KEY,
     BOT_TASK_WORKER_HEARTBEAT_KEY,
@@ -238,7 +240,6 @@ def test_process_agent_tasks_once_does_not_double_book_same_agent(monkeypatch):
 def test_process_agent_tasks_once_recovers_a_completed_creation_task(forven_db, monkeypatch, task_type):
     from forven import runtime_worker as rw
     from forven.db import get_db
-    from forven.hypotheses import create_hypothesis
 
     idea_id = create_hypothesis(
         title="Recovered idea", market_thesis="t", mechanism="m", disproof="d",
@@ -374,6 +375,42 @@ def test_recovery_needs_the_strategy_to_name_its_idea(forven_db):
         assert conn.execute("SELECT status FROM agent_tasks WHERE id = 99005").fetchone()["status"] == "running"
 
 
+@pytest.mark.asyncio
+async def test_terminal_task_keeps_slot_without_repeatedly_cancelling_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven import runtime_worker as rw
+
+    started, release, clean = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def ending() -> None:
+        try:
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            await release.wait()
+            clean.set()
+
+    active = asyncio.create_task(ending())
+    setattr(active, "_forven_agent_id", "reader")
+    setattr(active, "_forven_agent_task_id", 77)
+    monkeypatch.setattr(rw, "_active_agent_tasks", {active})
+    monkeypatch.setattr(rw, "_agent_claim_lock", None)
+    monkeypatch.setattr(rw, "_headless_task_processing_allowed", lambda: True)
+    monkeypatch.setattr(rw, "_recover_durable_completed_creation_tasks", lambda: 0)
+    monkeypatch.setattr(rw, "_preempt_research_for_waiting_creation_tasks", lambda: set())
+    monkeypatch.setattr(rw, "_terminal_agent_task_ids", lambda ids: set(ids))
+    monkeypatch.setattr(rw, "_AGENT_TASK_COMPLETION_GRACE_SECONDS", 0.01)
+    monkeypatch.setattr(rw, "ready_research_step", lambda: pytest.fail("cleanup still owns the last slot"))
+    try:
+        await started.wait()
+        for _ in range(2):
+            assert await rw.process_agent_tasks_once(concurrency=1) == 0
+            assert active in rw._active_agent_tasks and active.cancelling() == 1
+    finally:
+        release.set()
+        await asyncio.gather(active, return_exceptions=True)
+    assert clean.is_set()
+
+
 def test_process_agent_tasks_once_preempts_stale_research_for_strategy_creation(forven_db, monkeypatch):
     from forven import runtime_worker as rw
     from forven.db import get_db
@@ -499,9 +536,9 @@ def test_process_brain_tasks_once_claims_and_runs(monkeypatch):
 
     monkeypatch.setattr(
         "forven.db.claim_pending_tasks",
-        lambda task_type, limit=None, priority=True: [
+        lambda task_type, limit=None, priority=True, exclude_ids=(): [
             {"id": 11, "payload": '{"message":"Run cycle"}'}
-        ] if task_type == "brain_invoke" else [],
+        ] if task_type == "brain_invoke" and 11 not in exclude_ids else [],
     )
     monkeypatch.setattr(
         "forven.runtime_worker._run_brain_task",
@@ -644,6 +681,7 @@ def test_get_api_task_worker_status_requires_agent_and_brain_heartbeats(monkeypa
         return default
 
     monkeypatch.setattr("forven.db.kv_get", _kv_get)
+    monkeypatch.setattr("forven.runtime_health.pid_exists", lambda pid: pid == 321)
 
     status = get_api_task_worker_status()
 
@@ -665,12 +703,37 @@ def test_get_api_task_worker_status_accepts_fresh_loop_heartbeats(monkeypatch):
         return default
 
     monkeypatch.setattr("forven.db.kv_get", _kv_get)
+    monkeypatch.setattr("forven.runtime_health.pid_exists", lambda pid: pid == 321)
 
     status = get_api_task_worker_status()
 
     assert status["fresh"] is True
     assert status["loops"]["agent"]["fresh"] is True
     assert status["loops"]["brain"]["fresh"] is True
+
+
+@pytest.mark.parametrize("case", ["dead", "mixed", "wrong_loop", "bad_pid"])
+def test_api_health_rejects_abandoned_loop_heartbeats(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """A recent row can outlive the process that owned both queues."""
+    now = datetime.now(timezone.utc).isoformat()
+    agent = {"pid": 120, "loop": "agent", "updated_at": now}
+    brain = {**agent, "loop": "brain"}
+    if case == "mixed":
+        brain["pid"] = 119
+    elif case == "wrong_loop":
+        brain["loop"] = "agent"
+    elif case == "bad_pid":
+        brain["pid"] = "invalid"
+    values = {
+        API_TASK_WORKER_HEARTBEAT_KEY: agent,
+        f"{API_TASK_WORKER_HEARTBEAT_KEY}:agent": agent,
+        f"{API_TASK_WORKER_HEARTBEAT_KEY}:brain": brain,
+    }
+    monkeypatch.setattr("forven.db.kv_get", values.get)
+    monkeypatch.setattr("forven.runtime_health.pid_exists", lambda pid: case != "dead")
+    status = get_api_task_worker_status()
+    assert status["fresh"] is False
+    assert status["loops"]["brain"]["fresh"] is False
 
 
 def test_bot_runtime_active_rejects_ops_only_heartbeat(monkeypatch):

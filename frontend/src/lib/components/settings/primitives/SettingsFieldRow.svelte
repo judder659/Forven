@@ -26,6 +26,7 @@
 	export let inForce: EffectiveRiskValue | null = null;
 	// Changes what live orders do with real money.
 	export let realMoney = false;
+	export let externalWalletNetworkUnconfirmed = false;
 
 	// The description, default and range sit behind the (?) beside the name:
 	// shown on hover or focus, and pinned open by a click.
@@ -37,6 +38,10 @@
 	}
 
 	$: dirty = $dirtyFields.has(id);
+	// Keep both choices available until an upgraded profile saves its first explicit network.
+	$: networkUnconfirmed = id === 'hyperliquid.use_testnet' && ($originalValues[id] === null || value === null);
+	$: fieldLabel = networkUnconfirmed ? 'Wallet network' : label;
+	const externalNetworkHelp = 'Set FORVEN_HL_USE_TESTNET for a launch-environment wallet, or USE_TESTNET in its legacy credentials file. Restart Forven and verify reconciliation.';
 	$: bounds = type === 'number' ? numberBounds(id) : undefined;
 	$: rangeText = describeRange(bounds);
 	$: invalid = outOfRange(value, bounds);
@@ -106,6 +111,13 @@
 		markField(id, el.value);
 	}
 
+	function handleNetworkSelection(e: Event) {
+		const selected = (e.currentTarget as HTMLSelectElement).value;
+		if (selected !== 'testnet' && selected !== 'mainnet') return;
+		value = selected === 'testnet';
+		markField(id, value);
+	}
+
 	function handleToggle(e: Event) {
 		const checked = (e.target as HTMLInputElement).checked;
 		value = checked;
@@ -158,7 +170,7 @@
 	<div class="flex flex-wrap items-center justify-between gap-3">
 		<span class="group/help relative flex min-w-0 items-center gap-1.5" bind:this={helpEl}>
 		<label for={id} title="Setting ID: {id}" class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3 flex flex-wrap items-center gap-2">
-			{label}
+			{fieldLabel}
 			{#if realMoney}
 				<span
 					class="rounded border border-red-800/70 bg-red-950/30 px-1 text-[10px] text-red-300"
@@ -172,14 +184,14 @@
 					aria-label="unsaved"
 				></span>
 				<span class="text-xs normal-case text-amber-300">
-					Pending{#if type !== 'secret' && $originalValues[id] !== undefined} · saved value {formatEffective($originalValues[id])}{/if}
+					Pending{#if type !== 'secret' && !networkUnconfirmed && $originalValues[id] !== undefined} · saved value {formatEffective($originalValues[id])}{/if}
 				</span>
 			{/if}
 		</label>
 		<button
 			type="button"
 			class="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-sc-line2 text-[10px] leading-none text-sc-ink3 hover:border-sc-ink3 hover:text-sc-ink focus:border-sc-ink3 focus:text-sc-ink focus:outline-none"
-			aria-label="What is {label}?"
+			aria-label="What is {fieldLabel}?"
 			aria-expanded={helpOpen}
 			aria-controls="{id}-help"
 			data-testid="help-{id}"
@@ -191,9 +203,13 @@
 			class="absolute left-0 top-full z-30 mt-1 w-80 max-w-[80vw] flex-col gap-1.5 rounded-md border border-sc-line2 bg-sc-panel p-3 shadow-lg group-hover/help:flex group-focus-within/help:flex {helpOpen ? 'flex' : 'hidden'}"
 			data-testid="help-text-{id}"
 		>
-			<p class="m-0 text-xs normal-case tracking-normal text-sc-ink2">{description}</p>
+			<p class="m-0 text-xs normal-case tracking-normal text-sc-ink2">{externalWalletNetworkUnconfirmed
+				? externalNetworkHelp
+				: networkUnconfirmed
+					? 'Confirm the network this wallet already uses. Mainnet uses real funds. New entries stay on hold until reconciliation succeeds.'
+					: description}</p>
 			<p class="m-0 flex flex-wrap items-center gap-x-2 text-[10px] text-sc-ink3">
-				{#if type !== 'requirement'}<span>Default: {defaultText}</span>{/if}
+				{#if type !== 'requirement' && !networkUnconfirmed}<span>Default: {defaultText}</span>{/if}
 				{#if rangeText}<span>· Range: <span data-testid="range-{id}">{rangeText}{unit ? ` ${unit}` : ''}</span></span>{/if}
 			</p>
 		</div>
@@ -207,7 +223,25 @@
 					{value === true ? 'Required' : 'Unconfirmed by server. Check the backend version before trading.'}
 				</output>
 			{:else if type === 'toggle'}
-				<input {id} type="checkbox" checked={!!value} on:change={handleToggle} />
+				{#if externalWalletNetworkUnconfirmed}
+					<div class="max-w-md text-xs text-amber-300">
+						<output {id}>Network not confirmed.</output>
+						<p class="mt-1">{externalNetworkHelp}</p>
+					</div>
+				{:else if networkUnconfirmed}
+					<select
+						{id}
+						value={value === true ? 'testnet' : value === false ? 'mainnet' : ''}
+						on:change={handleNetworkSelection}
+						class="max-w-full bg-sc-panel2 border border-sc-line2 text-sc-ink px-2 py-1 rounded text-sm"
+					>
+						<option value="" disabled>Network not confirmed</option>
+						<option value="testnet">Testnet</option>
+						<option value="mainnet">Mainnet</option>
+					</select>
+				{:else}
+					<input {id} type="checkbox" checked={!!value} on:change={handleToggle} />
+				{/if}
 			{:else if type === 'select'}
 				<select
 					{id}
@@ -304,7 +338,7 @@
 			Must be {rangeText}{unit ? ` ${unit}` : ''}.{bounds?.enforced ? ' The save will not keep this value.' : ''}
 		</p>
 	{/if}
-	{#if changed}
+	{#if changed && !networkUnconfirmed}
 		<p class="m-0 flex flex-wrap items-center gap-x-2 text-[10px] text-sc-ink3">
 			<span class="text-sc-ink2" data-testid="changed-{id}">Changed from {defaultText}</span>
 			<button

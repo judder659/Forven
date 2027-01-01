@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from forven.strategies.execution_kernel import KernelResult
     from forven.strategies.paper_reconcile import ReconcileAction
 
+from forven.evidence_quality import PAPER_EXIT_OK_SQL
 from forven.db import ensure_db_initialized, get_db, get_db_best_effort, kv_get, kv_read_scope, kv_set, log_activity, next_container_id
 from forven.trade_payload import protection_ids as _trade_stop_oids
 from forven.exchange.risk import (
@@ -76,6 +77,7 @@ from forven.market_data import (
     ohlcv_rows_to_dataframe,
 )
 from forven.regime import (
+    RegimeState,
     check_direction_regime_gate,
     is_strategy_allowed,
     normalize_regime_label,
@@ -732,13 +734,13 @@ def _get_paper_strategy_equity(strategy_id: str) -> float:
             # (blank and NULL IDs fall back to strategy). Restore rowid order
             # before SUM so merging the indexes cannot reorder floating PnL.
             row = conn.execute(
-                """
+                f"""
                 SELECT COALESCE(SUM(pnl_usd), 0.0) AS realized
                 FROM (
                     SELECT pnl_usd FROM trades
                     WHERE (strategy_id = :sid OR strategy = :sid)
                       AND COALESCE(NULLIF(strategy_id, ''), strategy) = :sid
-                      AND +status = 'CLOSED'
+                      AND +status = 'CLOSED' AND ({PAPER_EXIT_OK_SQL})
                       AND LOWER(COALESCE(execution_type, '')) IN ('paper', 'paper_challenger', 'simulation')
                     ORDER BY rowid
                 )
@@ -767,10 +769,10 @@ def _recent_strategy_returns(strategy_id: str, lookback: int = 200) -> list[floa
     try:
         with get_db() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT pnl_pct FROM trades
                 WHERE COALESCE(NULLIF(strategy_id, ''), strategy) = ?
-                  AND status = 'CLOSED' AND pnl_pct IS NOT NULL
+                  AND status = 'CLOSED' AND pnl_pct IS NOT NULL AND ({PAPER_EXIT_OK_SQL})
                 ORDER BY COALESCE(NULLIF(closed_at, ''), created_at) ASC
                 LIMIT ?
                 """,
@@ -3568,6 +3570,13 @@ def _update_trade_fill(
                 maker_close.validate_fill(conn, trade_id, claim, confirmed)
                 signal_data.update(order_meta)
             if exchange_order_id:
+                # Keep the leg history separate from authoritative reconciliation fields.
+                history = signal_data.get("fill_order_history")
+                history = list(history) if isinstance(history, list) else []
+                leg = {"kind": fill_kind, "order_id": str(exchange_order_id), "price": float(fill_price)}
+                if leg not in history:
+                    history.append(leg)
+                signal_data["fill_order_history"] = history
                 signal_data["exchange_order_id"] = exchange_order_id
                 if fill_kind == "entry":
                     signal_data["entry_exchange_order_id"] = exchange_order_id
@@ -3911,9 +3920,10 @@ def _fail_unfilled_open_trade(trade_id: str | None, reason: str | None) -> None:
     try:
         release(tid)
     except Exception:
-        log.debug("Open-failure cleanup: release(%s) failed", tid, exc_info=True)
+        log.warning("Open-failure cleanup: marked %s FAILED but could not release its risk slot", tid, exc_info=True)
+        return
     log.info(
-        "Open-failure cleanup: marked unfilled trade %s FAILED and released its position (%s)",
+        "Open-failure cleanup: marked unfilled trade %s FAILED (%s)",
         tid,
         reason,
     )
@@ -4465,9 +4475,22 @@ def _execute_direct(
         if not is_sim_active():
             from forven.exchange.hyperliquid import set_leverage
             _check_order_simulation_scope(trade_id)
-            lev_res = set_leverage(
-                asset, exchange_leverage, testnet=testnet, vault_address=vault_address, **entry_options,
-            )
+            try:
+                lev_res = set_leverage(
+                    asset, exchange_leverage, testnet=testnet, vault_address=vault_address, **entry_options,
+                )
+            except RuntimeError as exc:
+                # The adapter raises this local refusal while building the client,
+                # before claiming leverage or submitting an order. Keep unknown
+                # failures and competing claims on the reconciliation path.
+                if not entry_options or type(exc) is not RuntimeError or not str(exc).startswith(
+                    "HyperLiquid API wallet is not approved for the configured main wallet. "
+                ):
+                    raise
+                assert_entry_unclaimed(trade_id)
+                raise LiveOpenRefused(
+                    f"refusing to open {trade_id}: Hyperliquid API wallet is not approved for the configured main wallet"
+                ) from None
             if entry_options and (not isinstance(lev_res, dict) or lev_res.get("status") != "ok"):
                 record_refusal()
                 failure = lev_res.get("error") if isinstance(lev_res, dict) else None
@@ -5331,6 +5354,12 @@ def _open_trade_db(
                         asset, direction, str(_dup_row["id"]), str(_dup_row["sid"]),
                         float(_dedup_window_s),
                     )
+        if execution_type == "live" and signal_data.get("validation_result_id"):
+            proof = conn.execute(
+                """SELECT id FROM strategy_events WHERE strategy_id=? AND to_state='live_graduated'
+                   AND from_state<>to_state ORDER BY id DESC LIMIT 1""", (strat_id,),
+            ).fetchone()
+            signal_data["admission_event_id"] = proof[0] if proof else None
         # The "E" counter can fall behind the real trade ids when a row is inserted
         # out-of-band (e.g. exchange-recovery) without bumping container_counters.
         # When that happens next_container_id() hands back an ALREADY-USED id, the
@@ -7390,7 +7419,8 @@ def _kernel_trade_exists(strat_id: str, direction: str, kernel_entry_time: str, 
 
 
 def _kernel_open_paper_trade(strat_id: str, strat: dict, action, *, sizing_equity: float, leverage: float,
-                             current_price: float | None = None, current_time: str | None = None) -> str | None:
+                             current_price: float | None = None, current_time: str | None = None,
+                             opened_ids: list[str] | None = None) -> str | None:
     from forven.strategies import sizing as _sizing
 
     p = dict(strat.get("params") or {})
@@ -7434,6 +7464,9 @@ def _kernel_open_paper_trade(strat_id: str, strat: dict, action, *, sizing_equit
         "execution_assumptions": assumptions,
         "validation_result_id": (strat.get("execution_contract") or {}).get("result_id"),
         "validation_timeframe": (strat.get("execution_contract") or {}).get("timeframe"),
+        "validation_asset": (strat.get("execution_contract") or {}).get("asset"),
+        "validation_engine": (strat.get("execution_contract") or {}).get("engine_version"),
+        "validation_params_hash": (strat.get("execution_contract") or {}).get("params_hash"),
         "kernel_managed": True,
         # Match key is ALWAYS the kernel's historical entry_time, even for a late hop-in,
         # so the next scan reconciles it as a REFRESH of the still-held kernel position.
@@ -7452,6 +7485,7 @@ def _kernel_open_paper_trade(strat_id: str, strat: dict, action, *, sizing_equit
         "direction": direction,
         "stop_loss": stop_price,
         "stop_loss_price": stop_price,
+        "initial_stop_price": stop_price,
         "take_profit": target_price,
         "take_profit_price": target_price,
         "source": "scanner.kernel" if not late else "scanner.kernel.fill_now",
@@ -7517,11 +7551,14 @@ def _kernel_open_paper_trade(strat_id: str, strat: dict, action, *, sizing_equit
         signal_price=kernel_entry_price if kernel_entry_price > 0 else entry_price,
         mark_price=entry_price,
     )
+    if opened_ids is not None:
+        opened_ids.append(trade_id)
     return f"KERNEL-OPEN{' (fill-now)' if late else ''} {asset} {direction} @ {entry_price:.6g} size={units}"
 
 
 def _paper_holding_funding(
     df: pd.DataFrame | None, asset: str, start: pd.Timestamp, end: pd.Timestamp, hours: float,
+    evidence: dict | None = None,
 ) -> tuple[float, bool]:
     """Return the observed unit cost on the real [fill, close) interval and whether it is complete."""
     from forven.strategies.funding import align_funding, funding_intervals
@@ -7539,12 +7576,17 @@ def _paper_holding_funding(
         if integrated and start in index and end in index:
             charges, valid = funding_intervals(df, hours)
             span = (index >= start) & (index < end)
-            return float(charges[span].sum()), bool(valid[span].all())
+            if evidence is not None:
+                evidence.update(bar_timestamps_ms=[t.value // 1_000_000 for t in index[span]])
+            return float(charges[span].sum()), bool(valid[span].all()) and int(span.sum()) * pd.Timedelta(hours=hours) == end - start
         if not integrated:
             # Legacy frames have one per-hour observation per bar. Charge
             # only the actual overlap and never fill a missing bar.
             rates = pd.to_numeric(df["funding_rate"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
             step = pd.Timedelta(hours=hours)
+            if evidence is not None:
+                evidence.update(method="hourly_rate_bars", bar_timestamps_ms=[
+                    t.value // 1_000_000 for t in index if t < end and t+step > start])
             cursor, charge, complete = start, 0., True
             for t, rate in zip(index, rates):
                 left, right = max(t, start), min(t + step, end)
@@ -7566,6 +7608,13 @@ def _paper_holding_funding(
         from forven.strategies.backtest import _offline_example_series
 
         records, _, limit = _offline_example_series(asset, start.value // 1_000_000, end.value // 1_000_000)
+        if evidence is not None:
+            from forven.funding_observations import fingerprint
+
+            evidence.update(method="local_prints", settlement_timestamps_ms=[int(t) for t, _ in records],
+                            prints_digest=fingerprint(records), max_interval_hours=limit.total_seconds() / 3600)
+            if not records:
+                evidence["reason"] = "no_local_prints"
         if records:
             stamps, values = zip(*records)
             prints = pd.Series(values, index=pd.to_datetime(stamps, unit="ms", utc=True))
@@ -7583,19 +7632,23 @@ def _paper_holding_funding(
 
 def _late_trade_funding(
     df: pd.DataFrame | None, direction: str, opened_at: object, closed_at: object,
-    leverage: float, size_fraction: float, timeframe: str, *, asset: str = "",
+    leverage: float, size_fraction: float, timeframe: str, *, asset: str = "", evidence: dict | None = None,
 ) -> tuple[float, bool]:
     """Funding in equity units, using the observed fill dates even for a delayed entry."""
     from forven.strategies.backtest import _hours_per_bar
 
     try:
         start, end = pd.to_datetime([opened_at, closed_at], utc=True, format="mixed")
-        cost, complete = _paper_holding_funding(df, asset, start, end, _hours_per_bar(timeframe))
+        cost, complete = _paper_holding_funding(df, asset, start, end, _hours_per_bar(timeframe), evidence)
+        if evidence is not None and not complete:
+            evidence.setdefault("reason", "incomplete_interval")
         sign = 1.0 if str(direction).strip().lower() == "long" else -1.0
         gain = -sign * cost * max(float(leverage), 0.0) * max(float(size_fraction), 0.0)
         if math.isfinite(gain):
             return gain, complete
     except Exception:
+        if evidence is not None:
+            evidence["reason"] = "measurement_error"
         log.debug("Could not measure paper funding for %s", asset, exc_info=True)
     # Missing funding must never prevent closing a position.
     return 0., False
@@ -7641,6 +7694,14 @@ def _kernel_close_recorded(
 ) -> str | None:
     trade_id = str(row.get("id"))
     sd = parse_trade_signal_data(row.get("signal_data"))
+    # This is a paper-only writer. A price from a different replay is
+    # never an exit for this row. Its own leg remains independently managed.
+    if (str(row.get("execution_type") or "paper").lower() != "paper"
+            or (row.get("strategy_id") and row["strategy_id"] != strat_id)
+            or (row.get("direction") and row["direction"].lower() != direction.lower())
+            or (strat.get("asset") and str(row.get("asset") or "").upper() != str(strat["asset"]).upper())):
+        log.error("Paper close identity mismatch for %s on %s", trade_id, strat_id)
+        return None
     late = bool(sd.get("late_entry"))
     exit_price = float(trade.get("exit_price") or 0.0)
     # Backtest-EXPECTED exit (the kernel's own fill), captured BEFORE the fill-now
@@ -7735,8 +7796,16 @@ def _kernel_close_recorded(
         # which doesn't describe a fill-now position's real (current-mark) entry/exit.
         _funding_pct = 0.0
         _funding_complete = True
+        from forven.funding_observations import observation
+        from forven.market_data import resolve_market_data_source
+
+        _funding_asset = str(row.get("asset") or strat.get("asset") or "")
+        evidence = observation(row.get("opened_at"), _closed_at, _funding_asset)
         if assumptions["include_funding"]:
+            evidence["venue"] = resolve_market_data_source()
             if not (late or pending or mark_fill) and trade.get("funding_applied"):
+                evidence["method"] = "kernel_aggregate"
+                evidence["timestamps_available"] = False
                 _kernel_fraction = float(trade.get("size_fraction_raw", trade.get("size_fraction")) or 0)
                 _funding_complete = trade.get("funding_complete") is True and _kernel_fraction > 0
                 _funding_pct = (float(trade.get("funding_cost_pct_raw", trade.get("funding_cost_pct")) or 0)
@@ -7744,8 +7813,11 @@ def _kernel_close_recorded(
             else:
                 _funding_pct, _funding_complete = _late_trade_funding(
                     funding_df, direction, row.get("opened_at"), _closed_at, _lev, _size_frac,
-                    timeframe or "1h", asset=str(row.get("asset") or strat.get("asset") or ""),
+                    timeframe or "1h", asset=_funding_asset, evidence=evidence,
                 )
+        else:
+            evidence["method"] = "disabled"
+        evidence.setdefault("reason", "covered" if _funding_complete else "incomplete_kernel_interval")
         if _our_entry > 0:
             _pnl_eq = (((exit_price - _our_entry) / _our_entry) * _sgn * _lev - _drag) * _size_frac + _funding_pct
         else:
@@ -7765,6 +7837,7 @@ def _kernel_close_recorded(
                 "close_fill_now": fresh_exit, "close_mark_fill": mark_fill,
                 "funding_cost_pct": _funding_pct,
                 "funding_complete": _funding_complete,
+                "funding_evidence": evidence,
                 # Itemize the costs the net _pnl_eq already charged (drag + funding)
                 # so reporting can show paper fees/slippage/funding, not a bare net.
                 **_kernel_cost_breakdown_usd(
@@ -7847,6 +7920,16 @@ def _kernel_close_paper_trade(
             # partial-close while paused must not be re-closed at full size = double-count).
             return None
         if sd.get("late_entry"):
+            # A replay price exit may precede our fill or belong to its partial
+            # bar. Only the monitor can establish a post-fill breach against the
+            # re-anchored levels. Check ownership BEFORE the signal/time clamp.
+            # Trailing-only positions without a replacement level still need
+            # their kernel exit. Never change the live close path here.
+            if str(trade.get("exit_reason") or "") in _KERNEL_PRICE_EXIT_REASONS and any(
+                _coerce_positive_float(sd.get(key)) is not None
+                for key in ("stop_loss_price", "take_profit_price")
+            ):
+                return None
             # The kernel's signal/time exit lands AT/BEFORE our fill-now entry: the signal
             # round-tripped within the bar we filled into. We must NOT stamp closed_at <=
             # opened_at (a backwards, negative-duration trade). The OLD code deferred (return
@@ -7863,17 +7946,7 @@ def _kernel_close_paper_trade(
                     closed_at_override=row.get("opened_at"),
                     funding_df=funding_df, timeframe=timeframe, pending=pending,
                 )
-            # A LATE hop-in's PRICE exits are owned by its RE-ANCHORED stop/target (enforced
-            # intrabar by _kernel_handle_late_entry_exits), NOT by the kernel's historical
-            # stop/target — those sit at the original entry's geometry, far from the hop-in
-            # price. Defer a kernel price-stop close — BUT only when there's actually a
-            # re-anchored level to enforce. A trailing-only position re-anchors to no
-            # stop/target (stop_loss_price/take_profit_price both None); deferring its price
-            # exit would strand it unprotected (riding to the kernel's far historical stop), so
-            # let the kernel exit close it. A strategy SIGNAL/time-stop exit always closes it.
-            _has_reanchor = sd.get("stop_loss_price") is not None or sd.get("take_profit_price") is not None
-            if _has_reanchor and str(trade.get("exit_reason") or "") in _KERNEL_PRICE_EXIT_REASONS:
-                return None
+
         return _kernel_close_recorded(
             strat_id, strat, row, trade, action.direction,
             current_price=current_price, current_time=current_time,
@@ -7894,16 +7967,23 @@ def _kernel_close_paper_trade(
         "size_fraction": trade.get("size_fraction_raw", trade.get("size_fraction")), "regime": trade.get("regime"),
         "stop_price": None, "target_price": None,
     }
+    # Sibling coins can open on the same bar and side. A duplicate/refused
+    # open must never borrow another leg's row, even on replay after restart.
+    opened: list[str] = []
     _kernel_open_paper_trade(strat_id, strat, ReconcileAction("open", action.direction, action.entry_time, position=open_pos),
-                             sizing_equity=sizing_equity, leverage=leverage)
-    row = next(
-        (r["_row"] for r in _kernel_recorded_trades(strat_id)
-         if r["entry_time"] == action.entry_time and r["direction"] == action.direction and r["status"] == "open"),
-        None,
-    )
-    if row is None:
+                             sizing_equity=sizing_equity, leverage=leverage, opened_ids=opened)
+    if not opened:
         return None
-    return _kernel_close_recorded(strat_id, strat, row, trade, action.direction)
+    with get_db() as conn:
+        found = conn.execute(
+            f"SELECT * FROM trades WHERE id=? AND {_TRADES_FOR_STRATEGY_SQL} "
+            "AND status='OPEN' AND execution_type='paper' AND asset=? AND direction=?",
+            (opened[0], strat_id, strat_id, strat["asset"], action.direction),
+        ).fetchone()
+    if not found or parse_trade_signal_data(found["signal_data"]).get("kernel_entry_time") != action.entry_time:
+        return None
+    return _kernel_close_recorded(strat_id, strat, dict(found), trade, action.direction,
+                                  funding_df=funding_df, timeframe=timeframe)
 
 
 def _capture_pending_replay_size(action: "ReconcileAction", result: "KernelResult", contract: dict) -> None:
@@ -8787,6 +8867,9 @@ def _kernel_open_live_trade(strat_id: str, strat: dict, action, *, sizing_equity
                                 or (strat.get("execution_contract") or {}).get("timeframe") or "1h"),
         "validation_result_id": (strat.get("execution_contract") or {}).get("result_id"),
         "validation_timeframe": (strat.get("execution_contract") or {}).get("timeframe"),
+        "validation_asset": (strat.get("execution_contract") or {}).get("asset"),
+        "validation_engine": (strat.get("execution_contract") or {}).get("engine_version"),
+        "validation_params_hash": (strat.get("execution_contract") or {}).get("params_hash"),
         "execution_assumptions": _kernel_execution_assumptions(strat),
         "kernel_requested_size_fraction": requested_fraction,
         "kernel_backtest_size_fraction": None if getattr(action, "pending", False) else _coerce_positive_float(
@@ -8846,8 +8929,17 @@ def _kernel_open_live_trade(strat_id: str, strat: dict, action, *, sizing_equity
             return
         expected = _dyn_corr_meta if not exclude else {**_dyn_corr_meta, "generation": _registered_generation}
         try:
-            if _review_pool(conn, exclude=exclude, preflight=preflight) == (sizing_equity, expected):
+            actual_basis, actual_meta = _review_pool(conn, exclude=exclude, preflight=preflight)
+            ok, changed = _live_pool.sizing_plan_matches(actual_meta, expected)
+            basis_ok = (
+                (actual_basis == 0.0 if sizing_equity == 0.0
+                 else abs(actual_basis - sizing_equity) / abs(sizing_equity) <= _live_pool.POOL_MTM_MAX_REL_DRIFT)
+            )
+            if ok and basis_ok:
                 return
+            if not basis_ok:
+                changed.append(f"basis({sizing_equity:.4f}->{actual_basis:.4f})")
+            log.warning("[%s] Pool sizing drift rejected before submission: changed=%s", strat_id, changed)
         except Exception as exc:
             log.warning("[%s] Pool sizing recheck failed: %s", strat_id, exc)
         raise _SizingChanged("Pool sizing, exposure or account changed. Re-evaluate before entry.")
@@ -8889,9 +8981,7 @@ def _kernel_open_live_trade(strat_id: str, strat: dict, action, *, sizing_equity
         # before the order. A lost order reply always goes to reconciliation.
         if _dyn_corr_meta is not None:
             _before_pool_order()
-            from forven.portfolio.models import identity
-
-            revision = identity({**_dyn_corr_meta, "generation": _registered_generation})
+            revision = _live_pool.structural_plan_revision(_dyn_corr_meta, generation=_registered_generation)
         _execute_direct("open", trade_id, strat_id, asset, direction, units, ref_price,
                         stop_loss=stop_price, take_profit=target_price, leverage=float(leverage),
                         **({"recheck_pool": _before_pool_order, "pool_revision": revision}
@@ -10092,6 +10182,23 @@ def _scan_asset_group(
                     )
                     continue
 
+            # Capture the source independently of the strategy's price and bar marker.
+            try:
+                source_bar_open = strat_df.index[-1].isoformat()
+                source_close = _coerce_positive_float(strat_df["close"].iloc[-1])
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                source_bar_open = source_close = None
+            panel_row = None
+            if (strat_timeframe == "4h" and not use_live_price_for_signal_price
+                    and strategy_for_signal.get("stage") == "paper"):
+                try:
+                    from forven.market_data import resolve_market_data_source
+                    from forven.paper_panel import snapshot as paper_snapshot
+
+                    panel_row = paper_snapshot(strat_df, asset, get_now(), resolve_market_data_source(),
+                                               _kernel_execution_assumptions({}))
+                except Exception:
+                    log.debug("Paper study observation unavailable", exc_info=True)
             signal = get_signal(
                 strat_id,
                 strategy_for_signal,
@@ -10136,6 +10243,10 @@ def _scan_asset_group(
                 "strategy_id": strat_id,
                 "strategy": strategy_for_signal,
                 "signal": signal,
+                "source_bar_open": source_bar_open,
+                "source_close": source_close,
+                "source_timeframe": strat_timeframe,
+                **({"_panel_row": panel_row} if panel_row else {}),
             })
         except Exception as e:
             log.error("Error scanning %s for asset %s: %s", strat_id, asset, e, exc_info=True)
@@ -10154,6 +10265,21 @@ def _scan_asset_group(
     return results
 
 
+def _btc_paper_scan_regime(state: object) -> dict:
+    """Record the market detector separately from any label returned by a strategy."""
+    if not isinstance(state, RegimeState) or state.asset != "BTC":
+        return {}
+    confidence = _coerce_positive_float(state.confidence)
+    # Missing history and detector errors use RANGE_BOUND with confidence zero.
+    if (not confidence or confidence > 1 or isinstance(state.confidence, bool)
+            or _coerce_non_negative_float(state.adx) is None
+            or _coerce_positive_float(state.atr_ratio) is None
+            or _coerce_non_negative_float(state.rsi) is None):
+        return {}
+    label = normalize_regime_label(state.regime)
+    return {"btc_scan_regime": label, "btc_scan_confidence": confidence} if label else {}
+
+
 def _evaluate_signal_matrix(
     active_strategies: dict[str, dict],
     registry_active: dict[str, object],
@@ -10163,6 +10289,8 @@ def _evaluate_signal_matrix(
     use_live_price_for_signal_price: bool = True,
 ) -> tuple[dict[str, dict], list[dict]]:
     """Evaluate strategy signals without performing position actions."""
+    from forven.execution_observations import scanner_provenance
+
     all_signals: dict[str, dict] = {}
     signal_rows: list[dict] = []
 
@@ -10226,13 +10354,32 @@ def _evaluate_signal_matrix(
                     evaluation = {
                         "strategy_id": strat_id, "symbol": strat["asset"], "signal_type": kind,
                         "matched": not quiet, "price": signal.get("price"), "adx": signal.get("adx"),
+                        "metrics": scanner_provenance(item),
                         "block_reason": (signal.get("block_reason") or "no_signal") if quiet else "evaluation_only",
                     }
+                    # A pooled paper execution may run in a different context.
+                    # Carry the original simulation status into fallback receipts.
+                    if evaluation["metrics"]["simulation"]:
+                        item["simulated_scan"] = True
+                    # Ordinary paper deliberately bypasses regime gates for
+                    # backtest parity. Classification is telemetry only.
+                    if (strat["asset"] == "BTC" and strat.get("stage") == "paper"
+                            and not strat.get("blocked_reason") and not use_live_price_for_signal_price
+                            and not any(evaluation["metrics"][flag] for flag in (
+                                "simulation", "paper_test_simulation", "forced_test_signal"
+                            ))):
+                        classification = _btc_paper_scan_regime(asset_regimes.get("BTC"))
+                        if classification:
+                            # Preliminary prints alone cannot prove an entry opportunity.
+                            # Keep the detector's values outside the strategy's signal for
+                            # use by a later kernel receipt, including a pooled fallback.
+                            item["_btc_paper_scan"] = classification
+                            evaluation["metrics"].update(classification, outcome="pending")
                     if not quiet:
                         evaluation["match_reason"] = signal.get("match_reason") or kind
-                        evaluation["metrics"] = {
+                        evaluation["metrics"].update({
                             k: signal.get(k) for k in ("rsi", "macd", "bb_z", "regime") if signal.get(k) is not None
-                        }
+                        })
                     evaluations.append(evaluation)
                     evaluated_items.append(item)
                 except Exception as e:
@@ -10253,6 +10400,18 @@ def _evaluate_signal_matrix(
                         item["signal_result_ids"] = {record["signal_type"]: result_id}
             except Exception:
                 log.debug("Failed to record scanner telemetry", exc_info=True)
+            for item, record in zip(evaluated_items, evaluations):
+                bar = item.pop("_panel_row", None)
+                meta = record["metrics"]
+                if (bar and meta.get("environment") == "paper" and not any(meta.get(flag) for flag in (
+                        "simulation", "paper_test_simulation", "forced_test_signal"))):
+                    try:
+                        from forven.paper_panel import record as record_paper_bar
+                        with get_db_best_effort(.025) as conn:
+                            record_paper_bar(conn, bar)
+                    except Exception:
+                        log.debug("Paper study receipt unavailable", exc_info=True)
+                    break
 
     return all_signals, signal_rows
 
@@ -10297,6 +10456,10 @@ def _force_high_activity_signals(signal_rows: list[dict]) -> list[dict]:
                 "strategy_id": strat_id,
                 "strategy": strategy,
                 "signal": signal,
+                "source_bar_open": item.get("source_bar_open"),
+                "source_close": item.get("source_close"),
+                "source_timeframe": item.get("source_timeframe"),
+                "simulated_scan": item.get("simulated_scan", False),
             }
         )
     return forced_rows
@@ -10736,7 +10899,7 @@ def _scan_trade_summary() -> tuple[int, int, float]:
         open_c = conn.execute("SELECT COUNT(*) as c FROM trades WHERE status='OPEN'").fetchone()["c"]
         closed_c = conn.execute("SELECT COUNT(*) as c FROM trades WHERE status='CLOSED'").fetchone()["c"]
         closed_trades = conn.execute(
-            "SELECT pnl_pct FROM trades WHERE status='CLOSED' AND pnl_pct IS NOT NULL"
+            f"SELECT pnl_pct FROM trades WHERE status='CLOSED' AND pnl_pct IS NOT NULL AND ({PAPER_EXIT_OK_SQL})"
         ).fetchall()
     total_pnl = sum(t["pnl_pct"] for t in closed_trades) if closed_trades else 0
     return int(open_c), int(closed_c), float(total_pnl)

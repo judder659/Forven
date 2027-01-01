@@ -1,4 +1,5 @@
 <script lang="ts">
+	import AgentIcon from '$lib/components/agents/AgentIcon.svelte';
 	import { onDestroy, tick } from 'svelte';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
@@ -332,6 +333,8 @@
 	let submitProgress = '';
 	let submitPollingStatus = '';
 	let submitPollCount = 0;
+	let submitController: AbortController | null = null;
+	let routeRevision = 0;
 	let tradingViewExportScript = '';
 	let tradingViewExportFilename = '';
 	let tradingViewExportWarnings: string[] = [];
@@ -902,6 +905,10 @@
 				{ value: fmtDateUtc(container.strategy.created_at), label: 'created', title: 'Created' },
 			]
 		: [];
+	const tabIcons = {
+		summary: 'overview', parameters: 'setup', runs: 'schedules', robustness: 'missions',
+		execution: 'tasks', activity: 'discoveries',
+	} as const;
 	$: tabList = [
 		{ key: 'summary', label: 'Overview', count: null },
 		{ key: 'parameters', label: 'Parameters', count: null },
@@ -4047,7 +4054,7 @@
 		}
 	}
 
-	async function openResult(item: StrategyContainerHistoryItem) {
+	async function openResult(item: StrategyContainerHistoryItem, seedDraft = true) {
 		const resultId = String(item.result_id || '').trim();
 		if (!resultId) return;
 		selectedResultId = resultId;
@@ -4058,7 +4065,7 @@
 		// here: loading its config silently replaced the draft — and the market/window
 		// the Heatmap and Markets tabs sweep — and a later Save persisted it as defaults.
 		if (selectedResultSection === 'backtests') {
-			loadGauntletDraftFromHistory(item);
+			if (seedDraft) loadGauntletDraftFromHistory(item);
 			// The report above the detail follows the opened run.
 			performanceRunId = resultId === referenceRunId ? '' : resultId;
 			pickedResultId = '';
@@ -4294,10 +4301,11 @@
 	}
 
 	async function backtestWithOptParams() {
-		if (!container || !selectedResult || backtestingOptParams) return;
+		if (!container || !selectedResult || isAnyRunInFlight) return;
 		const effectiveParams = getEffectiveOptimizationParams();
 		if (!effectiveParams) return;
 		const optimizedExecutionDraft = getEffectiveOptimizationExecutionDraft();
+		const revision = routeRevision;
 		backtestingOptParams = true;
 		try {
 			// Re-run over the SAME window the optimization used (stored on the result
@@ -4307,7 +4315,7 @@
 			const optConfig = (selectedResult.config ?? {}) as Record<string, unknown>;
 			const optStart = typeof optConfig.start === 'string' ? optConfig.start : '';
 			const optEnd = typeof optConfig.end === 'string' ? optConfig.end : '';
-			const response = await submitBacktest({
+			await executeBacktestSubmission({
 				strategy_id: container.strategy.id,
 				strategy_name: container.strategy.name,
 				symbol: selectedResult.symbol || backtestForm.symbol,
@@ -4316,21 +4324,10 @@
 				end: optEnd || toIsoDate(backtestForm.end_date),
 				params: effectiveParams,
 				definition_json: getResultDefinitionJson(selectedResult),
-				preserve_result: true,
 				...executionDraftToPayload(optimizedExecutionDraft ?? executionDraft),
-			}, { background: true });
-			if (response.status === 'succeeded') {
-				addToast('Gauntlet with optimized params completed', 'success', `/lab/strategy/${encodeURIComponent(strategyId)}`);
-				await loadContainer({ autoOpenLatestBacktest: true });
-			} else {
-				submitJobId = response.job_id;
-				addToast('Gauntlet with optimized params queued', 'info', `/lab/strategy/${encodeURIComponent(strategyId)}`);
-				await pollJobUntilComplete(response.job_id, 'backtest');
-			}
-		} catch (err) {
-			addToast(err instanceof Error ? err.message : 'Gauntlet failed', 'error', `/lab/strategy/${encodeURIComponent(strategyId)}`);
+			}, 'Gauntlet with optimized params');
 		} finally {
-			backtestingOptParams = false;
+			if (routeRevision === revision) backtestingOptParams = false;
 		}
 	}
 
@@ -4541,14 +4538,13 @@
 		}
 	}
 
-	async function loadContainer(options: { autoOpenLatestBacktest?: boolean } = {}) {
-		if (!routeStrategyId) return;
-		const loadSequence = ++prebuiltLoadSequence;
-		const targetKey = routeKey;
+	function runDraftSnapshot(): string {
+		return stableStringify({ backtestForm, optimizationForm, paramsDraft, executionDraft, gauntletDraftSource,
+			gauntletDraftSourceId, backtestParamDrafts, paramsHasErrors, backtestParamDraftErrors });
+	}
+
+	function resetContainerReads() {
 		clearPickedReport();
-		openedLink = options.autoOpenLatestBacktest ? reportLinkKey : '';
-		loading = true;
-		error = '';
 		selectedResult = null;
 		selectedResultId = null;
 		selectedResultItem = null;
@@ -4577,6 +4573,22 @@
 		evidence = EMPTY_EVIDENCE;
 		evidenceSequence += 1;
 		evidenceLoading = false;
+	}
+
+	async function loadContainer(options: {
+		autoOpenLatestBacktest?: boolean; completedResultId?: string; submittedDraft?: string;
+	} = {}) {
+		if (!routeStrategyId) return;
+		const loadSequence = ++prebuiltLoadSequence;
+		const targetKey = routeKey;
+		const refreshingRun = options.submittedDraft !== undefined && resolvedRoute === targetKey && container !== null;
+		let preserveDraft = false;
+		openedLink = options.autoOpenLatestBacktest ? reportLinkKey : '';
+		if (!refreshingRun) {
+			loading = true;
+			resetContainerReads();
+		}
+		error = '';
 		let nextSelectedBacktest: StrategyContainerHistoryItem | null = null;
 		let loadSucceeded = false;
 		try {
@@ -4590,6 +4602,8 @@
 				getPipelineConfig().catch(() => null),
 			]);
 			if (destroyed || loadSequence !== prebuiltLoadSequence || targetKey !== routeKey) return;
+			preserveDraft = refreshingRun && options.submittedDraft !== runDraftSnapshot();
+			if (refreshingRun) resetContainerReads();
 			// Even a malformed history response cannot make an example the default.
 			const visibleRuns = payload.history.backtests.filter((item) => !offlineExample(item));
 			const canonicalRuns = visibleRuns.filter(baselineEligible);
@@ -4611,35 +4625,37 @@
 			const resolvedStartDate = toDateInput(defaultRun?.start_date) || defaultOneYearRange.startDate;
 			const resolvedEndDate = toDateInput(defaultRun?.end_date) || defaultOneYearRange.endDate;
 
-			backtestForm = {
+			containerBacktestDefaults = {
 				symbol: defaultSymbol,
 				timeframe: defaultTimeframe,
 				start_date: resolvedStartDate,
 				end_date: resolvedEndDate,
 			};
-			containerBacktestDefaults = { ...backtestForm };
-			optimizationForm = {
-				...optimizationForm,
-				symbol: defaultSymbol,
-				timeframe: defaultTimeframe,
-				start_date: resolvedStartDate,
-				end_date: resolvedEndDate,
-			};
-			paramsDraft = cloneParameterRecord(stripExecutionProfile(payload.configuration.params));
-			executionDraft = buildContainerExecutionDefaults();
-			gauntletDraftSource = 'defaults';
-			gauntletDraftSourceId = '';
-			backtestParamDrafts = buildBacktestParamDraftMap(visibleRuns);
-			expandedBacktestParamsId = null;
+			if (!preserveDraft) {
+				backtestForm = { ...containerBacktestDefaults };
+				optimizationForm = { ...optimizationForm, ...containerBacktestDefaults };
+				paramsDraft = cloneParameterRecord(stripExecutionProfile(payload.configuration.params));
+				executionDraft = buildContainerExecutionDefaults();
+				gauntletDraftSource = 'defaults';
+				gauntletDraftSourceId = '';
+				backtestParamDrafts = buildBacktestParamDraftMap(visibleRuns);
+				expandedBacktestParamsId = null;
+			}
 			backtestParamRunnerId = null;
 			parameterSaveMessage = '';
 			parameterSaveError = '';
 			if (options.autoOpenLatestBacktest) {
-				nextSelectedBacktest = canonicalRuns[0] ?? null;
+				nextSelectedBacktest = options.completedResultId
+					? visibleRuns.find((run) => run.result_id === options.completedResultId) ?? null
+					: canonicalRuns[0] ?? null;
 			}
 			loadSucceeded = true;
 		} catch (err) {
 			if (destroyed || loadSequence !== prebuiltLoadSequence || targetKey !== routeKey) return;
+			if (refreshingRun) {
+				addToast('The run completed, but reports could not be refreshed. Check Backtest history.', 'warning');
+				return;
+			}
 			container = null;
 			availableDatasets = [];
 			pipelineSettings = null;
@@ -4664,22 +4680,19 @@
 				});
 		}
 		if (nextSelectedBacktest) {
-			activeTab = resultSection(nextSelectedBacktest.result_type) === 'optimizations' ? 'parameters' : 'runs';
-			await openResult(nextSelectedBacktest);
+			if (!preserveDraft) activeTab = resultSection(nextSelectedBacktest.result_type) === 'optimizations' ? 'parameters' : 'runs';
+			await openResult(nextSelectedBacktest, !preserveDraft);
 		}
 	}
 
-	async function pollJobUntilComplete(jobId: string, mode: 'backtest' | 'optimization') {
-		// Capture the strategy this poll belongs to. The [id] route reuses this component
-		// instance across param changes, so if the user navigates A->B mid-poll we must
-		// NOT mutate B's view or toast under B's id when A's job finishes.
-		const pollStrategyId = strategyId;
-		const label = mode === 'backtest' ? 'Gauntlet' : 'Optimization';
-		for (let attempt = 0; attempt < 240; attempt += 1) {
-			if (destroyed || strategyId !== pollStrategyId) return;
+	async function pollJobUntilComplete(
+		jobId: string, label: string, autoOpenLatestBacktest: boolean, submittedResultId: string | undefined,
+		submittedDraft: string, signal: AbortSignal,
+	) {
+		for (let attempt = 0; attempt < 240 && !signal.aborted; attempt += 1) {
 			try {
-				const job = await withTimeout(getJob(jobId), 10_000, 'poll timeout');
-				if (destroyed || strategyId !== pollStrategyId) return;
+				const job = await withTimeout(getJob(jobId, signal), 10_000, 'poll timeout');
+				if (signal.aborted) return;
 				submitPollingStatus = job.status;
 				submitProgress = String(job.progress ?? '').trim();
 				submitPollCount = attempt + 1;
@@ -4687,12 +4700,12 @@
 					submitStatus = 'completed';
 					submitMessage = `${label} completed.`;
 					addToast(`${label} completed`, 'success', `/lab/strategy/${encodeURIComponent(strategyId)}`);
-					await loadContainer({ autoOpenLatestBacktest: mode === 'backtest' });
+					await loadContainer({ autoOpenLatestBacktest, completedResultId: job.result_id || submittedResultId, submittedDraft });
 					return;
 				}
 				if (job.status === 'failed') {
 					submitStatus = 'failed';
-					submitMessage = job.error || `${mode} failed`;
+					submitMessage = job.error || `${label} failed.`;
 					addToast(submitMessage, 'error', `/lab/strategy/${encodeURIComponent(strategyId)}`);
 					return;
 				}
@@ -4707,9 +4720,9 @@
 			} catch {
 				// Ignore transient poll error (timeout, network blip).
 			}
-			await new Promise((resolve) => setTimeout(resolve, attempt < 10 ? 2000 : 5000));
+			if (!signal.aborted) await new Promise((resolve) => setTimeout(resolve, attempt < 10 ? 2000 : 5000));
 		}
-		if (destroyed || strategyId !== pollStrategyId) return;
+		if (signal.aborted) return;
 		// The job has not failed: the server keeps running it after the page stops
 		// asking. Say so instead of reporting a failure.
 		submitStatus = 'detached';
@@ -4717,30 +4730,44 @@
 		addToast(`${label} is still running in the background`, 'info', `/lab/strategy/${encodeURIComponent(strategyId)}`);
 	}
 
-	async function executeBacktestSubmission(request: Parameters<typeof submitBacktest>[0]): Promise<void> {
+	async function followSubmission(
+		submit: () => ReturnType<typeof submitBacktest>,
+		label: string,
+		autoOpenLatestBacktest = false,
+	): Promise<void> {
+		submitController?.abort();
+		submitController = new AbortController();
+		const { signal } = submitController;
+		const submittedDraft = runDraftSnapshot();
 		submitStatus = 'submitting';
 		submitMessage = '';
 		submitJobId = null;
 		resetSubmitProgress();
 		try {
-			const response = await submitBacktest({ ...request, preserve_result: true }, { background: true });
+			const response = await submit();
+			if (signal.aborted) return;
 			submitJobId = response.job_id;
 			if (response.status === 'succeeded') {
 				submitStatus = 'completed';
-				submitMessage = `Gauntlet completed.`;
-				addToast('Gauntlet completed', 'success', `/lab/strategy/${encodeURIComponent(strategyId)}`);
-				await loadContainer({ autoOpenLatestBacktest: true });
+				submitMessage = `${label} completed.`;
+				addToast(`${label} completed`, 'success', `/lab/strategy/${encodeURIComponent(strategyId)}`);
+				await loadContainer({ autoOpenLatestBacktest, completedResultId: response.result_id, submittedDraft });
 			} else {
 				submitStatus = 'running';
-				submitMessage = `Gauntlet queued (${response.job_id}).`;
-				addToast('Gauntlet queued', 'info', `/lab/strategy/${encodeURIComponent(strategyId)}`);
-				await pollJobUntilComplete(response.job_id, 'backtest');
+				submitMessage = `${label} queued (${response.job_id}).`;
+				addToast(`${label} queued`, 'info', `/lab/strategy/${encodeURIComponent(strategyId)}`);
+				await pollJobUntilComplete(response.job_id, label, autoOpenLatestBacktest, response.result_id, submittedDraft, signal);
 			}
 		} catch (err) {
+			if (signal.aborted) return;
 			submitStatus = 'failed';
-			submitMessage = err instanceof Error ? err.message : 'Gauntlet submit failed';
+			submitMessage = err instanceof Error ? err.message : `${label} submit failed.`;
 			addToast(submitMessage, 'error', `/lab/strategy/${encodeURIComponent(strategyId)}`);
 		}
+	}
+
+	function executeBacktestSubmission(request: Parameters<typeof submitBacktest>[0], label = 'Gauntlet'): Promise<void> {
+		return followSubmission(() => submitBacktest({ ...request, preserve_result: true }, { background: true }), label, true);
 	}
 
 	// ---- Heatmap and Markets tabs: the request the Gauntlet tab would submit ------------
@@ -4773,7 +4800,7 @@
 	}
 
 	async function submitContainerBacktest() {
-		if (!container) return;
+		if (!container || isAnyRunInFlight) return;
 		if (paramsHasErrors) {
 			const message = 'Fix the highlighted parameter errors before running.';
 			submitStatus = 'failed';
@@ -4804,9 +4831,10 @@
 	}
 
 	async function rerunBacktestFromHistory(item: StrategyContainerHistoryItem): Promise<void> {
-		if (!container || backtestParamRunnerId || submitStatus === 'submitting' || submitStatus === 'running') return;
+		if (!container || backtestParamRunnerId || isAnyRunInFlight) return;
 		const resultId = String(item.result_id || '').trim();
 		if (!resultId) return;
+		const revision = routeRevision;
 		backtestParamRunnerId = resultId;
 		try {
 			await executeBacktestSubmission({
@@ -4821,12 +4849,12 @@
 				...executionDraftToPayload(gauntletDraftSourceId === resultId ? executionDraft : getHistoryExecutionDraft(item)),
 			});
 		} finally {
-			backtestParamRunnerId = null;
+			if (routeRevision === revision && backtestParamRunnerId === resultId) backtestParamRunnerId = null;
 		}
 	}
 
 	async function submitContainerOptimization() {
-		if (!container) return;
+		if (!container || isAnyRunInFlight) return;
 		const validationError = validateOptimizationForm();
 		if (validationError) {
 			submitStatus = 'failed';
@@ -4859,48 +4887,39 @@
 			addToast(executionValidationError, 'error', `/lab/strategy/${encodeURIComponent(strategyId)}`);
 			return;
 		}
-		submitStatus = 'submitting';
-		submitMessage = '';
-		submitJobId = null;
-		resetSubmitProgress();
-		try {
-			const executionPayload = executionDraftToPayload(executionDraft);
-			const response = await submitOptimization({
-				strategy_id: container.strategy.id,
-				strategy_name: container.strategy.name,
-				symbol: optimizationForm.symbol,
-				timeframe: optimizationForm.timeframe,
-				start: toIsoDate(optimizationForm.start_date),
-				end: toIsoDate(optimizationForm.end_date),
-				objective: optimizationForm.objective,
-				n_trials: optimizationForm.n_trials,
-				parameter_ranges: parameterRanges,
-				execution_parameter_ranges: executionRanges,
-				execution_profile: executionPayload,
-				...executionPayload,
-			});
-			submitJobId = response.job_id;
-			if (response.status === 'succeeded') {
-				submitStatus = 'completed';
-				submitMessage = `Optimization completed.`;
-				addToast('Optimization completed', 'success', `/lab/strategy/${encodeURIComponent(strategyId)}`);
-				await loadContainer();
-			} else {
-				submitStatus = 'running';
-				submitMessage = `Optimization queued (${response.job_id}).`;
-				addToast('Optimization queued', 'info', `/lab/strategy/${encodeURIComponent(strategyId)}`);
-				await pollJobUntilComplete(response.job_id, 'optimization');
-			}
-		} catch (err) {
-			submitStatus = 'failed';
-			submitMessage = err instanceof Error ? err.message : 'Optimization submit failed';
-			addToast(submitMessage, 'error', `/lab/strategy/${encodeURIComponent(strategyId)}`);
-		}
+		const executionPayload = executionDraftToPayload(executionDraft);
+		const request = {
+			strategy_id: container.strategy.id,
+			strategy_name: container.strategy.name,
+			symbol: optimizationForm.symbol,
+			timeframe: optimizationForm.timeframe,
+			start: toIsoDate(optimizationForm.start_date),
+			end: toIsoDate(optimizationForm.end_date),
+			objective: optimizationForm.objective,
+			n_trials: optimizationForm.n_trials,
+			parameter_ranges: parameterRanges,
+			execution_parameter_ranges: executionRanges,
+			execution_profile: executionPayload,
+			...executionPayload,
+		};
+		await followSubmission(() => submitOptimization(request), 'Optimization');
 	}
 
 
+	function resetRunState() {
+		routeRevision += 1;
+		submitController?.abort();
+		submitStatus = 'idle';
+		submitMessage = '';
+		submitJobId = null;
+		backtestParamRunnerId = null;
+		backtestingOptParams = false;
+		resetSubmitProgress();
+	}
+
 	$: if (routeStrategyId && routeKey !== lastLoadedId) {
 		lastLoadedId = routeKey;
+		resetRunState();
 		void loadContainer();
 	}
 
@@ -4911,6 +4930,7 @@
 
 	onDestroy(() => {
 		destroyed = true;
+		submitController?.abort();
 	});
 </script>
 
@@ -4918,14 +4938,14 @@
 	<title>{headerTitle || strategyId} · Lab</title>
 </svelte:head>
 
-<div class="sc-theme flex h-full flex-col overflow-hidden bg-sc-bg font-plex text-[13px] leading-normal text-sc-ink">
-	<div class="flex flex-1 flex-col overflow-auto">
-		<header class="bg-sc-bg">
-			<div class={`mx-auto grid max-w-[1480px] gap-3.5 px-5 pt-3.5 ${container && !loading && !error ? 'pb-3' : 'pb-3.5'}`}>
-				<div class="flex flex-wrap items-center gap-2 text-[12px] text-sc-ink3">
+<div class="sc-theme strategy" data-testid="strategy-detail">
+	<div class="scroll-area">
+		<header class="intro frame">
+			<div class="intro-grid">
+				<div class="crumbs">
 					<button type="button" data-testid="strategy-back" class="transition-colors hover:text-sc-ink" on:click={goBack}>‹ Back</button>
 					<span class="text-sc-ink4">·</span>
-					<span>The Forge</span>
+					<a href="/lab">The Forge</a>
 					<span class="text-sc-ink4">/</span>
 					{#if container}
 						<span>{lifecycleStageLabel(currentLifecycleStage)}</span>
@@ -4964,13 +4984,13 @@
 				</div>
 
 				{#if container}
-					<div class="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
-						<div class="grid min-w-0 gap-1">
+					<div class="identity">
+						<div class="name">
 							{#if editingName}
 								<div class="flex flex-wrap items-center gap-2">
 									<input
 										use:focusAndSelect
-										class="min-w-[280px] rounded-md border border-sc-line2 bg-sc-panel2 px-2.5 py-1 text-[16px] font-semibold text-sc-ink focus:border-sc-ink3 focus:outline-none disabled:opacity-50"
+										class="w-full max-w-[340px] min-w-0 rounded-md border border-sc-line2 bg-sc-panel2 px-2.5 py-1 text-[16px] font-semibold text-sc-ink focus:border-sc-ink3 focus:outline-none disabled:opacity-50"
 										maxlength="140"
 										bind:value={nameDraft}
 										placeholder={container.strategy.name}
@@ -5011,8 +5031,8 @@
 									</button>
 								</div>
 							{/if}
-							<div class="flex flex-wrap items-baseline gap-x-2 font-plex-mono text-[11px] text-sc-ink3">
-								<span class="break-all" title="Canonical name">{container.strategy.display_id || container.strategy.id} · {container.strategy.name}</span>
+							<div class="driver">
+								<span title="Canonical name">{container.strategy.display_id || container.strategy.id} · {container.strategy.name}</span>
 								<span class="text-sc-ink4">·</span>
 								<button
 									type="button"
@@ -5027,9 +5047,9 @@
 									<span>driven by {pinnedBacktestId ? `run ${pinnedBacktestId}` : 'saved defaults'}</span>
 								</button>
 							</div>
-							<div class="mt-1 flex flex-wrap items-center gap-1.5" data-testid="overview-identity-strip">
+							<div class="facts" data-testid="overview-identity-strip">
 								{#each headerFacts as fact (fact.title)}
-									<span class="rounded-full border border-sc-line2 px-2.5 text-[12px] text-sc-ink2" title={fact.title}><b class="font-medium text-sc-ink">{fact.value}</b>{fact.label ? ` ${fact.label}` : ''}</span>
+									<span title={fact.title}><b>{fact.value}</b>{fact.label ? ` ${fact.label}` : ''}</span>
 								{/each}
 								{#if container.strategy.hypothesis_id}
 									<IdeaPanel
@@ -5047,7 +5067,7 @@
 								{/if}
 							</div>
 						</div>
-						<div class="flex flex-wrap items-center gap-2">
+						<div class="actions">
 							<button
 								type="button"
 								data-testid="header-run-backtest"
@@ -5122,17 +5142,17 @@
 			</div>
 		</header>
 		{#if container && !loading && !error}
-			<nav class="sticky top-0 z-20 border-b border-sc-line bg-sc-bg" role="group" aria-label="Strategy detail sections">
-				<div class="mx-auto -mb-px flex max-w-[1480px] gap-0.5 overflow-x-auto px-5">
+			<nav class="tabs" role="group" aria-label="Strategy detail sections">
+				<div class="frame">
 					{#each tabList as tab (tab.key)}
 						<button
 							type="button"
 							data-testid={`strategy-tab-${tab.key}`}
 							aria-pressed={activeTab === tab.key}
-							class={`whitespace-nowrap border-b-2 px-3 pb-[11px] pt-2.5 text-[13px] transition-colors ${activeTab === tab.key ? 'border-sc-ink text-sc-ink' : 'border-transparent text-sc-ink3 hover:text-sc-ink2'}`}
 							on:click={() => (activeTab = tab.key)}
 						>
-							{tab.label}{#if tab.count !== null}<span class="ml-1 font-plex-mono text-[11px] text-sc-ink4">{tab.count}</span>{/if}
+							<AgentIcon name={tabIcons[tab.key]} size={15} />
+							{tab.label}{#if tab.count !== null}<span>{tab.count}</span>{/if}
 						</button>
 					{/each}
 				</div>
@@ -5148,7 +5168,7 @@
 				<div class="rounded-md border border-red-900 bg-red-950/20 px-4 py-3 text-sm text-red-300">{error}</div>
 			</div>
 		{:else if container}
-		<div class="mx-auto w-full max-w-[1480px] px-5 pb-12 pt-[18px]">
+		<div class="body frame">
 				{#if submitStatus !== 'idle'}
 					<div class="mb-4 rounded-md border px-3 py-2 text-[12px] {submitStatus === 'failed' ? 'border-red-900 bg-red-950/20 text-red-300' : submitStatus === 'completed' ? 'border-emerald-900 bg-emerald-950/20 text-emerald-300' : 'border-sc-line2 bg-sc-panel2 text-sc-ink2'}">
 						<div>{submitMessage}</div>
@@ -5886,11 +5906,11 @@
 						/>
 						{#if linkedReportId}
 							{#if performanceResult}
-								<div class="flex flex-wrap items-baseline gap-x-4 gap-y-1 rounded-md border border-sc-line bg-sc-panel px-4 py-3 text-xs text-sc-ink2" data-testid="report-oos">
-									<strong class="text-sc-ink">Out of sample</strong>
-									<span>Return {fmtFraction(perfSlices.outOfSample?.totalReturn)}</span>
-									<span>Sharpe {fmtNum(perfSlices.outOfSample?.sharpe)}</span>
-									<span>Trades {perfSlices.outOfSample?.trades ?? '—'}</span>
+								<div class="report-summary" data-testid="report-oos">
+									<strong><AgentIcon name="tasks" size={18} />Out of sample</strong>
+									<span>Return <b>{fmtFraction(perfSlices.outOfSample?.totalReturn)}</b></span>
+									<span>Sharpe <b>{fmtNum(perfSlices.outOfSample?.sharpe)}</b></span>
+									<span>Trades <b>{perfSlices.outOfSample?.trades ?? '—'}</b></span>
 								</div>
 							{/if}
 							<details bind:open={setupOpen}>
@@ -6779,11 +6799,11 @@
 							{#if orderedRecentEvents.length === 0}
 								<div class="mt-2 text-xs text-sc-ink3">No events recorded.</div>
 							{:else}
-								<div class="mt-2 space-y-1.5">
+								<div class="timeline">
 									{#each orderedRecentEvents as event}
-										<div class="rounded-md border border-sc-line bg-sc-panel2 px-2.5 py-2">
-											<div class="flex items-center justify-between gap-2 text-[11px]">
-												<div class="flex items-center gap-1.5">
+										<div class="event">
+											<div class="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+												<div class="flex flex-wrap items-center gap-1.5">
 													<span class="rounded-md border border-sc-line2 bg-sc-bg px-1.5 py-0.5 font-mono text-sc-ink2">{lifecycleStageLabel(event.from_state)}</span>
 													<span class="text-sc-ink3">-></span>
 													<span class="rounded-md border border-sc-line2 bg-sc-panel2 px-1.5 py-0.5 font-mono text-sc-ink">{lifecycleStageLabel(event.to_state)}</span>
@@ -7170,8 +7190,99 @@
 
 
 <style>
-	/* Anchored cards land below the pinned tab bar. */
-	.sc-theme :global([id]) {
-		scroll-margin-top: 56px;
+	.strategy {
+		--panel: #101824; --line: #253146; --muted: #a4b5cc; --accent: #8dbfff;
+		height: 100%; background: #0b1018; font-size: 14px; line-height: 1.5; color: #e9f1fe;
+		font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+	}
+	.scroll-area { height: 100%; overflow: auto; container: strategy / inline-size; }
+	.frame { max-width: 1440px; margin-inline: auto; padding-inline: clamp(12px,1.65vw,26px); }
+	.intro { padding-top: 16px; padding-bottom: 10px; }
+	.intro-grid, .name { display: grid; grid-template-columns: minmax(0,1fr); gap: 15px; }
+	.crumbs, .identity, .actions, .driver, .facts, .tabs .frame, .tabs button, .report-summary strong {
+		display: flex; align-items: center; gap: 8px;
+	}
+	.crumbs, .identity, .actions, .driver, .facts { flex-wrap: wrap; }
+	.crumbs, .driver { color: var(--muted); font-size: 12px; }
+	.crumbs a:hover, .driver button:hover { color: var(--accent); }
+	.crumbs button { background: var(--panel); border: 1px solid #2b3b52; color: #ccdcf3; padding: 5px 10px; border-radius: 7px; }
+	.crumbs [data-testid=forge-nav] button { width: 28px; height: 28px; font-size: 17px; }
+	.identity { gap: 13px 24px; justify-content: space-between; align-items: flex-start; }
+	.name { flex: 1 1 min(100%,455px); min-width: 0; gap: 6px; }
+	h1 { font-size: 24px; letter-spacing: -.65px; font-weight: 600; }
+	.name button[aria-label="Edit display name"] { flex-shrink: 0; padding: 6px; color: var(--muted); border-radius: 6px; }
+	.name button[aria-label="Edit display name"]:hover, .crumbs button:hover { background: #20314a; color: white; }
+	.driver button { text-align: left; }
+	.facts { margin-top: 4px; color: var(--muted); font-size: 12px; gap: 6px; }
+	.facts > span { padding: 4px 8px; background: #172335; border-radius: 6px; }
+	.facts b { color: #e1ecff; font-weight: 500; }
+	.actions > button { background: #111a28; padding: 7px 11px; min-height: 35px; border: 1px solid #2b3b52; color: #c1d3ec; font-size: 13px; border-radius: 8px; }
+	.actions > button:hover { background: #20314a; color: white; }
+	.actions > button:first-child { background: #92c5ff; border-color: #acd2ff; color: #07182c; font-weight: 600; }
+	.actions > button:first-child:hover { background: #b4d8ff; }
+	.intro :global([data-testid=lifecycle-rail]) { border-radius: 13px; border-color: var(--line); background: var(--panel); }
+	.intro :global([data-testid=lifecycle-rail] [data-state]) { padding-block: 13px; }
+	.intro :global([data-testid=lifecycle-rail] [data-state] > span) { top: 18px; }
+	.intro :global([data-testid=lifecycle-rail] [data-state=now]) { background: #162841; }
+	.intro :global([data-testid=lifecycle-rail] [data-state=now] > span) { background: var(--accent); border-color: var(--accent); }
+	.intro :global([data-testid=lifecycle-rail] i) { background: var(--accent); }
+	.tabs { position: sticky; top: 0; z-index: 20; background: #0b1018; border-bottom: 1px solid var(--line); }
+	.tabs .frame { gap: clamp(14px,2vw,28px); margin-bottom: -1px; }
+	.tabs button { font-size: 14px; font-weight: 500; padding-block: 12px; border-bottom: 2px solid transparent; color: var(--muted); }
+	.tabs button[aria-pressed=true] { color: var(--accent); border-color: var(--accent); }
+	.tabs button:hover { color: white; }
+	.tabs button span { border-radius: 5px; font-size: 11px; background: #1a2637; padding: 1px 6px; }
+	.body { padding-block: 18px 48px; }
+	.body :global(article), .body :global([data-testid=standing-card]), .body :global(.rounded-md.bg-sc-panel) {
+		min-width: 0; border-radius: 13px; background-color: var(--panel);
+	}
+	.body :global(article), .body :global([data-testid=standing-card]) { padding: clamp(14px,1.35vw,20px); }
+	.body :global(h2) { font-size: 15px; font-weight: 600; letter-spacing: -.18px; }
+	.body :global(.text-\[11px\]), .intro :global(.text-\[11px\]) { font-size: 12px; }
+	.body :global(.text-sc-ink3), .intro :global(.text-sc-ink3) { color: var(--muted); }
+	.body :global(.font-plex-cond) { font-family: inherit; }
+	.body :global(.font-plex-cond.uppercase) { text-transform: none; letter-spacing: 0; font-weight: 500; }
+	.body :global([data-testid=verdict-headline]) { font-size: 17px; line-height: 1.45; }
+	.body :global(.grid > *) { min-width: 0; }
+	.body :global(input:not([type=checkbox]):not([type=radio])), .body :global(select) { max-width: 100%; }
+	.report-summary {
+		display: grid; align-items: center; grid-template-columns: minmax(145px,1.2fr) repeat(3,minmax(0,1fr));
+		padding: 15px 18px; gap: 10px; color: var(--muted); background: var(--panel); border: 1px solid var(--line); border-radius: 13px;
+	}
+	.report-summary strong { color: #e4edfc; font-size: 15px; font-weight: 550; }
+	.report-summary strong :global(svg) { color: var(--accent); }
+	.report-summary span { border-left: 1px solid var(--line); font-size: 12px; padding-left: 17px; }
+	.report-summary b { display: block; font-size: 19px; font-weight: 550; color: #e4edfc; }
+	.timeline { margin: 15px 0 0 7px; border-left: 1px solid #324764; }
+	.event { position: relative; margin-left: 18px; padding: 12px 0; }
+	.event + .event { border-top: 1px solid var(--line); }
+	.event::before { content: ''; position: absolute; top: 20px; left: -23px; height: 9px; width: 9px; background: var(--accent); border-radius: 50%; }
+	.strategy :global([id]) { scroll-margin-top: 60px; }
+	.strategy :global(button:focus-visible), .strategy :global(a:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+	@container strategy (max-width: 1020px) {
+		.intro :global([data-testid=lifecycle-rail]) { grid-template-columns: repeat(5,minmax(0,1fr)); }
+		.intro :global([data-testid=rail-gate]) { grid-column: 1/-1; border-top: 1px solid var(--line); }
+		.tabs .frame { justify-content: space-between; gap: 8px; }
+		.tabs button :global(svg) { display: none; }
+	}
+	@container strategy (max-width: 750px) {
+		h1 { font-size: 21px; }
+		.intro :global([data-testid=lifecycle-rail]) { grid-template-columns: repeat(2,minmax(0,1fr)); }
+		.intro :global([data-testid=lifecycle-rail] [data-state]) { padding: 9px 8px 9px 23px; border: 1px solid var(--line); }
+		.intro :global([data-testid=lifecycle-rail] [data-state] > span) { top: 14px; left: 7px; width: 8px; height: 8px; }
+		.intro :global([data-testid=lifecycle-rail] [data-state]:nth-child(5)) { grid-column: 1/-1; }
+		.intro :global([data-testid=rail-gate]) { padding: 10px; }
+		.tabs .frame { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 0 4px; }
+		.tabs button { justify-content: center; font-size: 13px; padding-block: 8px; }
+		.body :global([id]) { scroll-margin-top: 96px; }
+		.body summary, .body summary > div { flex-wrap: wrap; gap: 8px; }
+		.report-summary { padding: 12px; grid-template-columns: repeat(3,minmax(0,1fr)); }
+		.report-summary strong { grid-column: 1/-1; }
+		.report-summary span { padding: 0; border: 0; }
+		.report-summary b { font-size: 16px; }
+	}
+	@container strategy (max-width: 550px) {
+		.tabs button span { display: none; }
+		.actions > button { padding-inline: 8px; font-size: 12px; }
 	}
 </style>

@@ -273,7 +273,7 @@ test('a missing bot and a filtered trade view retain a route home',async({page})
 	await page.getByRole('link',{name:'Back to bots'}).click();
 	await expect(page).toHaveURL(/\/bot-factory$/);
 	await page.locator('aside a[href="/all-trades"]').click();
-	const input=page.getByPlaceholder('Search id / strategy…');
+	const input=page.getByLabel('Search by ID or strategy');
 	await input.fill('no matching record');
 	await expect(page.getByText(/No trades match these filters/)).toBeVisible();
 	await page.locator('aside a[href="/data"]').click();

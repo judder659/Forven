@@ -8,7 +8,7 @@
 	},
 	"scripts": {
 		"dev": "vite dev --config vite.config.ts",
-		"build": "vite build --config vite.config.ts",
+		"build": "svelte-kit sync && vite build --config vite.config.ts",
 		"preview": "vite preview --config vite.config.ts",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
 		"check:watch": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json --watch",

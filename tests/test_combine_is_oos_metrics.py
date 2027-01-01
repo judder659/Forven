@@ -242,3 +242,55 @@ def test_missing_exact_window_risk_cannot_become_a_legacy_pass() -> None:
         history = _normalize_history_metrics(damaged)
         assert history["sharpe_ratio"] is None and history["max_drawdown"] is None
         assert history["out_of_sample_sharpe"] == later["sharpe"]
+
+
+def test_whole_confirmation_uses_only_scored_dates_and_preserves_risk() -> None:
+    from forven.strategy_lifecycle import _compact_strategy_list_row
+
+    last = _oos_block()
+    for warmup in ({}, {"start_date": "2025-11-01", "end_date": "2025-12-30", "backtest_months": 2}):
+        first = {"total_trades": 0, "total_return_pct": 0, "backtest_months": None, "start_date": None,
+                 "end_date": None, "sharpe": 0, "max_drawdown_pct": 0, **warmup}
+        data = {**last, "scored_window": "whole", "in_sample": first, "out_of_sample": last,
+                "window_risk": quick_screen_rule.window_risk(first, last, {"sharpe": .73, "max_drawdown_pct": .16})}
+        for result in (_normalize_history_metrics(data), _compact_strategy_list_row({"metrics": data})["metrics"]):
+            assert result["start_date"] == last["start_date"] and result["end_date"] == last["end_date"]
+            assert result["combined"]["duration_known"] and result["backtest_months"] == 3.6
+            assert result["annualized_return_reliable"] and result["total_trades"] == 20
+            assert math.isclose(result["annualized_return_pct"], 1.05 ** (12 / 3.6) - 1)
+            assert result["sharpe"] == .73 and result["max_drawdown_pct"] == .16
+        assert data["in_sample"] == first
+
+
+def test_selected_backtest_owns_scoring_mode_and_duration(forven_db: object) -> None:
+    import json
+
+    from forven.db import get_db
+    from forven.strategy_lifecycle import _compact_strategy_list_row, _enrich_strategy_rows_with_best_backtest
+
+    first = {"total_trades": 0, "total_return_pct": 0, "start_date": None, "end_date": None, "backtest_months": None}
+    last = _oos_block()
+    row = {"id": "S31641", "stage": "paper", "symbol": "ADA/USDT", "timeframe": "4h",
+           "metrics": {"in_sample": _is_block(), "out_of_sample": last, "scored_window": "split"}}
+    with get_db() as conn:
+        conn.execute("INSERT INTO strategies (id, name) VALUES ('S31641', 'ADA test')")
+    for mode, saved, expected in [
+        ("whole", {"scored_window": "whole", "in_sample": first, "out_of_sample": last}, 3.6),
+        ("split", {"scored_window": "split", "in_sample": first, "out_of_sample": last}, None),
+        ("split", {"scored_window": "split", "in_sample": {**first, "backtest_months": 8.4},
+                   "out_of_sample": last}, 12),
+        (None, {"total_trades": 20, "total_return_pct": 0.05}, None),
+    ]:
+        row["metrics"]["scored_window"] = "split" if mode == "whole" else "whole"
+        with get_db() as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO backtest_results
+                   (strategy_id, result_id, result_type, symbol, timeframe, metrics_json, created_at)
+                   VALUES ('S31641','bt-1','backtest','ADA/USDT','4h',?,'2026-05-01')""", (json.dumps(saved),)
+            )
+        enriched, = _enrich_strategy_rows_with_best_backtest([row])
+        result = _compact_strategy_list_row(enriched)["metrics"]
+        assert result.get("scored_window") == mode
+        assert result.get("backtest_months") == expected
+        if not mode:
+            assert not result.get("start_date") and not result.get("in_sample")

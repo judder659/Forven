@@ -167,14 +167,17 @@ def test_trade_snapshot_matches_legacy_membership_order_and_types(forven_db: Pat
     assert list(trade_snapshot("7")) == ["z-first", "a-second", "third", "last"]
 
 
+@pytest.mark.parametrize("legacy_indexes", [False, True])
 def test_trade_snapshot_uses_indexes_for_both_identity_columns(
-    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch, legacy_indexes: bool,
 ) -> None:
     from contextlib import nullcontext
 
     from forven import db
 
     with get_db() as conn:
+        if legacy_indexes:
+            conn.execute("DROP INDEX idx_trades_effective_strategy")
         conn.executemany(
             "INSERT INTO trades(id, strategy_id, strategy, asset, direction, status) "
             "VALUES (?, ?, ?, 'BTC', 'long', 'CLOSED')",
@@ -190,8 +193,11 @@ def test_trade_snapshot_uses_indexes_for_both_identity_columns(
         (query,) = statements
         plan = [row["detail"] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
         assert not any("SCAN trades" in line for line in plan)
-        assert any("strategy_id=?" in line for line in plan)
-        assert any("strategy=?" in line for line in plan)
+        # Current databases can resolve both spellings with a single search.
+        # On an older schema the two original indexes must still suffice.
+        if not any("SEARCH trades USING INDEX idx_trades_effective_strategy" in line for line in plan):
+            assert any("strategy_id=?" in line for line in plan)
+            assert any("strategy=?" in line for line in plan)
 
 
 def test_execution_outcome_uses_fills_and_updates_the_evaluation(forven_db) -> None:

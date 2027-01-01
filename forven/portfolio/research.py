@@ -56,11 +56,22 @@ def job_status(job_id: str) -> dict | None:
     return _public_job(job) if job and job["kind"] == KIND else None
 
 
-def recent_jobs(limit: int) -> list[dict]:
+def recent_jobs(
+    limit: int, *, status: str | list[str] | None = None, order_by_update: bool = False,
+) -> list[dict]:
     try:
-        return [
-            _public_job(j) for j in jobs.list_jobs(kinds=[KIND], limit=limit)["jobs"]
-        ]
+        if not order_by_update:
+            return [_public_job(job) for job in jobs.list_jobs(kinds=[KIND], status=status, limit=limit)["jobs"]]
+        latest = []
+        while len(latest) < limit:
+            page_size = min(limit - len(latest), 500)
+            page = jobs.list_jobs(
+                kinds=[KIND], status=status, limit=page_size, offset=len(latest), order_by_update=order_by_update,
+            )["jobs"]
+            latest.extend(_public_job(job) for job in page)
+            if len(page) < page_size:
+                break
+        return latest
     except sqlite3.OperationalError:
         return []  # old data-manager installations still have their incumbent jobs
 

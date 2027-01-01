@@ -145,6 +145,18 @@ def test_read_daily_pnl_respects_filters_and_net_costs(forven_db) -> None:
     assert drill["trades"][0]["close_reason"] == "take_profit"
 
 
+def test_daily_pnl_trade_detail_prefers_executed_prices_on_both_legs(forven_db: object) -> None:
+    for trade in ("filled", "legacy"):
+        _insert_trade(trade, closed_at="2026-12-10T11:30:00+00:00")
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET exit_price=107, fill_entry_price=NULL WHERE id IN ('legacy','filled')")
+        conn.execute("UPDATE trades SET fill_entry_price=101, fill_exit_price=106 WHERE id='filled'")
+    rows = read_daily_pnl_trades("2026-12-10", execution_type="paper")["trades"]
+    assert {row["id"]: (row["entry_price"], row["exit_price"]) for row in rows} == {
+        "filled": (101.0, 106.0), "legacy": (100.0, 107.0),
+    }
+
+
 def test_read_daily_pnl_rejects_invalid_dates(forven_db) -> None:
     with pytest.raises(ValueError, match="YYYY-MM"):
         read_daily_pnl(month="2026-13")

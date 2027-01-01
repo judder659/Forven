@@ -283,7 +283,8 @@ def test_paper_worker_preserves_cutoff_consent_until_publication(
 
     attempts = []
 
-    def reply(inputs: dict, source: str, data_dir: Path) -> dict:
+    def reply(inputs: dict, source: str, data_dir: Path, retain_to: Path | None = None) -> dict:
+        assert retain_to is None
         attempts.append(inputs["strategy_id"])
         if moment == "publishing":
             save(changed)

@@ -5,6 +5,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
+from forven.evidence_quality import SUSPECT_STOP_SQL
 from forven.execution_results import COST_AMOUNT_FIELDS, UNRESOLVED_COST_FLAGS
 from forven.trade_measurement import (
     MeasurementStatus as MeasurementStatus,
@@ -131,6 +132,10 @@ def reported_trades_sql(
     return f"""
         WITH ledger AS (
           SELECT {fields}, UPPER(status) AS state, id AS ledger_id,
+                 execution_type AS evidence_mode, direction AS evidence_side,
+                 opened_at AS evidence_opened, closed_at AS evidence_closed,
+                 COALESCE(fill_entry_price,entry_price) AS evidence_entry,
+                 COALESCE(fill_exit_price,exit_price) AS evidence_exit,
                  COALESCE(strategy_id, strategy) AS ledger_owner, asset AS ledger_asset,
                  CASE WHEN signal_data IS NULL OR TRIM(signal_data) = '' THEN '{{}}'
                       WHEN json_valid(signal_data) THEN signal_data END AS info,
@@ -139,7 +144,7 @@ def reported_trades_sql(
                  COALESCE(fill_entry_price, entry_price, signal_entry_price) AS basis_price, size
             FROM {source} {where} LIMIT -1 OFFSET 0
         ), receipts AS (
-          SELECT *, CASE WHEN state='CLOSED' AND (
+          SELECT *, {SUSPECT_STOP_SQL} AS disputed_exit, CASE WHEN state='CLOSED' AND (
                     COALESCE(json_extract(info, '$.netting'), 0) != 0
                     OR json_type(info, '$.netting_account') IS NOT NULL
                     OR json_type(info, '$.netting_close_account') IS NOT NULL
@@ -149,7 +154,7 @@ def reported_trades_sql(
             FROM ledger {exclude_tests}
            LIMIT -1 OFFSET 0
         ), amounts AS (
-          SELECT *, CASE WHEN ABS(raw_gross * 1.0) < 1e999 THEN raw_gross END AS gross,
+          SELECT *, CASE WHEN NOT disputed_exit AND ABS(raw_gross * 1.0) < 1e999 THEN raw_gross END AS gross,
                  json_extract(info, '$.pnl_is_equity_fraction') IS 1 AS equity,
                  json_extract(info, '$.gross_pnl_usd') IS NOT NULL AS itemized,
                  CASE WHEN receipt IS NOT NULL THEN json_extract(receipt, '$.funding_usd')
@@ -158,7 +163,7 @@ def reported_trades_sql(
                  json_extract(info, '$.slippage_usd') AS slippage,
                  COALESCE(json_extract(info, '$.total_fees_usd'),
                           json_extract(info, '$.entry_fee_usd') + json_extract(info, '$.exit_fee_usd')) AS fees,
-                 (info IS NULL OR json_type(info) != 'object' OR {unresolved} OR {malformed_cost}
+                 (info IS NULL OR json_type(info) != 'object' OR {unresolved} OR {malformed_cost} OR disputed_exit
                   OR COALESCE(json_extract(info, '$.emergency_ledger_adjustment'), 0) != 0
                   OR COALESCE(json_extract(info, '$.funding_complete'), 1) != 1) AS pending
             FROM receipts

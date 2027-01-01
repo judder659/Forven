@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
+from forven.paper_integrity import increase_hold
 from forven.portfolio.models import identity
 from forven.portfolio.pool_receipts import (
     APPROVALS,
@@ -426,6 +427,10 @@ def _validate_trial(conn: sqlite3.Connection, sid: str, grant: dict, rec: dict) 
 
 def permission(conn: sqlite3.Connection, sid: str) -> tuple:
     grant, contract = _checked_contract(conn, sid)
+    # Also runs during the final order-size recheck. A retained 100% grant
+    # can supersede a smaller historical probation tier.
+    if hold := increase_hold(conn, sid):
+        raise ValueError(hold)
     rec = kv(conn, TRIALS).get(sid)
     if grant.get("kind") == "retained" and grant["size_pct"] == 100 and not rec:
         return None, 1.0, None
@@ -794,7 +799,7 @@ def settle(sid: str, *, operator: str | None = None) -> bool:
                 "holds"
             ]:
                 return False
-            if probation._allocation_block(sid, 100.0, conn=conn):
+            if increase_hold(conn, sid) or probation._allocation_block(sid, 100.0, conn=conn):
                 return False
             if rec["normal_exception_id"]:
                 excs = kv(conn, EXCEPTIONS)

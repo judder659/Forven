@@ -332,6 +332,23 @@ def test_candidate_task_requires_registered_strategy_evidence(context, monkeypat
     assert 'without a registered strategy' in result['reason']
 
 
+def test_creation_stop_reports_attempts_used_during_this_run(context: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent, task = context
+    with get_db() as conn:
+        conn.execute("UPDATE agent_tasks SET type='generate_strategies' WHERE id=?", (task['id'],))
+
+    async def reached_sample_limit(*args: object, **kwargs: object) -> tuple[str, dict]:
+        with get_db() as conn:
+            conn.execute("UPDATE agent_tasks SET input_data=? WHERE id=?", ('{"no_signal_attempts":3}', task['id']))
+        return 'Registered successfully', {}
+
+    monkeypatch.setattr(runner, '_call_with_tools', reached_sample_limit)
+    result = asyncio.run(runner.run_agent_task(agent, status(task)))
+    assert status(task)['status'] == 'blocked'
+    assert 'traded too rarely' in result['reason']
+    assert status(task)['error'] == result['reason']
+
+
 @pytest.mark.parametrize('with_idea', [False, True])
 def test_creation_task_completes_only_with_a_strategy_that_names_its_idea(context, monkeypatch, with_idea):
     from forven.hypotheses import create_hypothesis

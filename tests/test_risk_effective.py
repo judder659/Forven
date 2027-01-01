@@ -11,7 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from forven.db import kv_set
-from forven.exchange.risk import MAINNET_MAX_CONCURRENT_POSITIONS, _PORTFOLIO_BUDGET_DEFAULTS
+from forven.exchange.risk import _PORTFOLIO_BUDGET_DEFAULTS
 from forven.risk_effective import effective_risk_settings
 
 
@@ -49,7 +49,7 @@ def test_mainnet_reports_every_lock_it_applies(forven_db, on_mainnet):
     assert locked["live_portfolio_budget_enabled"]["effective"] is True
     assert locked["live_max_total_open_risk_pct"]["effective"] == _PORTFOLIO_BUDGET_DEFAULTS["live_max_total_open_risk_pct"]
     assert "live_max_asset_exposure_pct" not in locked
-    assert locked["max_concurrent_positions"]["effective"] == MAINNET_MAX_CONCURRENT_POSITIONS
+    assert "max_concurrent_positions" not in locked
     assert locked["max_risk_per_trade_pct"]["effective"] == 1.0
     assert "mainnet" in locked["max_risk_per_trade_pct"]["reason"]
 
@@ -74,10 +74,11 @@ def test_testnet_reports_only_range_clamps(forven_db, on_testnet):
 def test_settings_payload_carries_the_report(forven_db, on_mainnet):
     from forven.routers.system import get_settings
 
-    _saved({"max_concurrent_positions": 25})
+    _saved({"max_concurrent_positions": 25, "live_portfolio_budget_enabled": False})
     payload = get_settings()
     assert payload["risk_effective"]["on_mainnet"] is True
-    assert payload["risk_effective"]["locked"]["max_concurrent_positions"]["effective"] == MAINNET_MAX_CONCURRENT_POSITIONS
+    assert "max_concurrent_positions" not in payload["risk_effective"]["locked"]
+    assert payload["risk_effective"]["locked"]["live_portfolio_budget_enabled"]["effective"] is True
 
 
 @pytest.mark.parametrize("netting", [True, False])
@@ -88,7 +89,7 @@ def test_master_wallet_reports_the_actual_slot_mode_without_altering_fallback_li
     with patch("forven.live_netting.enabled", return_value=netting), patch("forven.live_netting.slot_state") as plan:
         report = effective_risk_settings(saved)
     assert report["master_wallet_uses_slots"] is netting
-    assert report["locked"]["max_concurrent_positions"]["effective"] == MAINNET_MAX_CONCURRENT_POSITIONS
+    assert "max_concurrent_positions" not in report["locked"]
     assert report["locked"]["live_portfolio_budget_enabled"]["effective"] is True
     assert saved["max_concurrent_positions"] == 25
     plan.assert_not_called()

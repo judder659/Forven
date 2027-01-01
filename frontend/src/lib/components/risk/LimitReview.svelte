@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount, tick } from 'svelte';
+	import { onDestroy, onMount, tick } from 'svelte';
 	import { rebaselineEquityAnchors, setLiveNotionalCeiling } from '$lib/api/forven';
 	import { triggerHeartbeat } from '$lib/stores/heartbeat';
 	import { readPositionCap } from '$lib/stores/operatorReview';
@@ -7,6 +7,8 @@
 
 	export let accountScope: string;
 	export let network: 'mainnet' | 'testnet' | null;
+	export let valid: boolean;
+	export let expiresAt: number;
 	export let change: { kind: 'equity' } | { kind: 'cap' | 'clear'; strategy: string; current?: number; slice?: number };
 	export let dismiss: () => void;
 	export let refresh: () => void;
@@ -18,6 +20,11 @@
 	let busy = false;
 	let feedback = '';
 	let complete = false;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const expired = 'Account or risk data changed or expired. Check the latest readings and review the change again.';
+	// A later recovery of the previous wallet or allocator must not revive a stale review.
+	$: if (!busy && !feedback && !valid) feedback = expired;
+	$: if (expiresAt) scheduleExpiry(expiresAt);
 	$: amount = readPositionCap(input);
 	$: title = change.kind === 'equity' ? 'Reset equity baselines' : change.kind === 'clear'
 		? 'Remove the position cap' : 'Set a position cap';
@@ -26,6 +33,14 @@
 		dialog.showModal();
 		back.focus();
 	});
+	onDestroy(() => clearTimeout(timer));
+
+	function scheduleExpiry(deadline: number) {
+		clearTimeout(timer);
+		timer = setTimeout(() => {
+			if (!busy && !feedback) feedback = expired;
+		}, Math.max(0, deadline - Date.now()));
+	}
 
 	function close() {
 		if (busy) return;
@@ -34,7 +49,12 @@
 	}
 
 	async function apply() {
-		if (busy || complete || (change.kind === 'cap' && !amount)) return;
+		if (busy || feedback || (change.kind === 'cap' && !amount)) return;
+		if (!valid || Date.now() >= expiresAt) {
+			feedback = expired;
+			refresh();
+			return;
+		}
 		if (editing) {
 			editing = false;
 			await tick();

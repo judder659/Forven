@@ -2,6 +2,7 @@
 	import { createEventDispatcher, onDestroy, onMount } from 'svelte';
 	import DeskConfirmDialog, { type ConfirmSpec } from '$lib/components/trading/desk/DeskConfirmDialog.svelte';
 	import { runReview } from '$lib/utils/agentsHub/runReview';
+	import { PROVIDER_RECEIPT_HOLD } from '$lib/utils/resumableTasks';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import {
@@ -49,7 +50,7 @@
 	}
 
 	function canResume(row: AgentRun): boolean {
-		return row.status === 'blocked' && !missionOwned(row);
+		return row.status === 'blocked' && !missionOwned(row) && !row.brain_mission_hold && !row.provider_receipt_hold;
 	}
 
 	function canDismiss(row: AgentRun): boolean {
@@ -66,22 +67,39 @@
 	let search = '';
 	let rows: AgentRun[] = [];
 	let loading = true;
+	let checking = false;
 	let error: string | null = null;
 	let selected = new Set<number>();
 	let inspect: AgentRun | null = null;
 	let busy: string | null = null;
+	let mounted = false;
+	let routeSearch: string | null = null;
+	$: actionsBusy = busy !== null || checking;
 
-	function readUrl() {
-		const params = $page.url.searchParams;
+	function readUrl(url: URL) {
+		const params = url.searchParams;
+		if (!['tasks', 'runs'].includes((params.get('tab') ?? '').trim().toLowerCase())) return;
 		const status = (params.get('status') || '').trim().toLowerCase();
-		const fromStatus = (BUCKETS.find((item) => item.id === status)?.id ?? STATUS_ALIASES[status]) as Bucket | undefined;
-		if (fromStatus) bucket = fromStatus;
-		else if (!status) bucket = 'all';
-		agentFilter = (params.get('agent') || '').trim();
+		const nextBucket = BUCKETS.find((item) => item.id === status)?.id
+			?? (Object.hasOwn(STATUS_ALIASES, status) ? STATUS_ALIASES[status] : 'all');
+		const nextAgent = (params.get('agent') || '').trim();
 		const model = (params.get('model') || '').trim();
 		const role = (params.get('role') || '').trim();
-		if (model || role) search = model || role;
+		const nextSearch = model || role;
+		const initial = routeSearch === null;
+		if (routeSearch !== nextSearch) {
+			routeSearch = nextSearch;
+			search = nextSearch;
+		}
+		if (initial || bucket !== nextBucket || agentFilter !== nextAgent) {
+			bucket = nextBucket;
+			agentFilter = nextAgent;
+			loading = true;
+			void load();
+		}
 	}
+
+	$: if (mounted) readUrl($page.url);
 
 	function syncUrl() {
 		const url = new URL($page.url);
@@ -90,8 +108,6 @@
 		else url.searchParams.set('status', bucket);
 		if (agentFilter) url.searchParams.set('agent', agentFilter);
 		else url.searchParams.delete('agent');
-		url.searchParams.delete('model');
-		url.searchParams.delete('role');
 		void goto(`${url.pathname}${url.search}`, { replaceState: true, keepFocus: true, noScroll: true });
 	}
 
@@ -109,6 +125,7 @@
 	async function load() {
 		const request = ++revision;
 		if (loading) { invalidate(); refusal = ''; }
+		checking = true;
 		const spec = BUCKETS.find((item) => item.id === bucket) ?? BUCKETS[0];
 		error = null;
 		try {
@@ -123,8 +140,15 @@
 			invalidate();
 			error = err instanceof Error ? err.message : 'Could not load runs.';
 		} finally {
-			if (request === revision) loading = false;
+			if (request === revision) {
+				loading = false;
+				checking = false;
+			}
 		}
+	}
+
+	export async function refresh() {
+		await load();
 	}
 
 	function pick(next: Bucket) {
@@ -145,14 +169,14 @@
 	}
 
 	const realtime = createRealtimeRefresh(load, {
+		seeded: true,
 		fallbackMs: 20_000,
 		wsDebounceMs: 1500,
 		wsEvents: ['task_queued', 'task_status_changed', 'task_completed', 'task_failed'],
 	});
 
 	onMount(() => {
-		readUrl();
-		void load();
+		mounted = true;
 		realtime.start();
 	});
 	onDestroy(() => { revision++; realtime.stop(); });
@@ -231,7 +255,7 @@
 	}
 
 	function run(kind: 'resume' | 'dismiss', ids: number[]) {
-		if (!ids.length || busy || loading || error) return;
+		if (!ids.length || busy || checking || loading || error) return;
 		const eligible = kind === 'resume' ? canResume : canDismiss;
 		const snapshot = shown.filter(row => ids.includes(row.id) && eligible(row));
 		if (snapshot.length !== ids.length) return;
@@ -242,7 +266,7 @@
 			row.display_id || '#' + row.id,
 			[agentName(row, names), row.error || statusLabel(row.status), 'Spent so far ' + runCost(row)].join(' · '),
 		]), async () => {
-			if (busy) return;
+			if (busy || checking) return;
 			const current = shown.filter(row => ids.includes(row.id) && eligible(row)).map(key);
 			if (loading || error || keys.some(value => !current.includes(value))) {
 				refusal = 'The runs changed. Review the current list before trying again.';
@@ -298,8 +322,8 @@
 	{#if selectedRows.length > 0}
 		<div class="sticky top-0 z-10 flex flex-wrap items-center gap-2 rounded-md border border-sc-line2 bg-sc-panel2 px-3 py-2 text-[12px]" data-testid="agents-runs-bulk">
 			<span class="text-sc-ink">{plural(selectedRows.length, 'run')} selected</span>
-			<button type="button" class="rounded border border-[#7fb2ff]/45 px-2 py-0.5 text-[11.5px] text-[#a9cbff] hover:border-[#7fb2ff] disabled:opacity-40" disabled={busy !== null || resumableSelected.length === 0} on:click={() => run('resume', resumableSelected)}>{busy === 'resume' ? 'Resuming…' : `Resume ${resumableSelected.length}`}</button>
-			<button type="button" class="rounded border border-sc-line2 px-2 py-0.5 text-[11.5px] text-sc-ink2 hover:border-sc-ink3 hover:text-sc-ink disabled:opacity-40" disabled={busy !== null || dismissibleSelected.length === 0} on:click={() => run('dismiss', dismissibleSelected)}>{busy === 'dismiss' ? 'Dismissing…' : `Dismiss ${dismissibleSelected.length}`}</button>
+			<button type="button" class="rounded border border-[#7fb2ff]/45 px-2 py-0.5 text-[11.5px] text-[#a9cbff] hover:border-[#7fb2ff] disabled:opacity-40" disabled={actionsBusy || resumableSelected.length === 0} on:click={() => run('resume', resumableSelected)}>{busy === 'resume' ? 'Resuming…' : `Resume ${resumableSelected.length}`}</button>
+			<button type="button" class="rounded border border-sc-line2 px-2 py-0.5 text-[11.5px] text-sc-ink2 hover:border-sc-ink3 hover:text-sc-ink disabled:opacity-40" disabled={actionsBusy || dismissibleSelected.length === 0} on:click={() => run('dismiss', dismissibleSelected)}>{busy === 'dismiss' ? 'Dismissing…' : `Dismiss ${dismissibleSelected.length}`}</button>
 			<button type="button" class="ml-auto text-[11.5px] text-sc-ink3 hover:text-sc-ink" on:click={() => (selected = new Set())}>Clear</button>
 		</div>
 	{/if}
@@ -346,7 +370,11 @@
 								<td class="whitespace-nowrap px-2 py-2 text-sc-ink2">{agentName(row, names)}</td>
 								<td class="max-w-[360px] px-2 py-2">
 									<span class="block truncate text-sc-ink" title={row.title}>{row.title || typeLabel(String(row.type ?? ''))}</span>
-									{#if row.error && (status === 'failed' || status === 'blocked' || status === 'error')}
+									{#if row.brain_mission_hold}
+										<span class="block truncate text-[11px] text-[#f2956f]" title={row.brain_mission_hold}>{row.brain_mission_hold}</span>
+									{:else if row.provider_receipt_hold}
+										<span class="block truncate text-[11px] text-[#f2956f]" title={PROVIDER_RECEIPT_HOLD}>{PROVIDER_RECEIPT_HOLD}</span>
+									{:else if row.error && (status === 'failed' || status === 'blocked' || status === 'error')}
 										<span class="block truncate font-plex-mono text-[11px] text-[#f2956f]" title={String(row.error)}>{row.error}</span>
 									{:else}
 										<span class="block truncate text-[11px] text-sc-ink3">{typeLabel(String(row.type ?? ''))}{row.strategy_display_id || row.strategy_id ? ` · ${row.strategy_display_id || row.strategy_id}` : ''}</span>
@@ -360,10 +388,10 @@
 									{#if missionOwned(row)}
 										<a class="text-[11.5px] text-[#a9cbff] hover:underline" href={missionHref(row.mission_id)}>Open mission</a>
 									{:else if canResume(row)}
-										<button type="button" class="text-[11.5px] text-[#a9cbff] hover:underline disabled:opacity-40" disabled={busy !== null} on:click={() => run('resume', [row.id])}>Resume</button>
+										<button type="button" class="text-[11.5px] text-[#a9cbff] hover:underline disabled:opacity-40" disabled={actionsBusy} on:click={() => run('resume', [row.id])}>Resume</button>
 									{/if}
 									{#if canDismiss(row)}
-										<button type="button" class="ml-2 text-[11.5px] text-sc-ink3 hover:text-sc-ink disabled:opacity-40" disabled={busy !== null} on:click={() => run('dismiss', [row.id])}>Dismiss</button>
+										<button type="button" class="ml-2 text-[11.5px] text-sc-ink3 hover:text-sc-ink disabled:opacity-40" disabled={actionsBusy} on:click={() => run('dismiss', [row.id])}>Dismiss</button>
 									{/if}
 								</td>
 							</tr>
@@ -400,6 +428,12 @@
 						<dt class="text-sc-ink3">Usage</dt><dd class="m-0 text-sc-ink2">{fmtTokens(Number(inspect.total_tokens ?? 0))} tokens · {runCost(inspect)}</dd>
 						{#if Number(inspect.retry_count ?? 0) > 0}<dt class="text-sc-ink3">Retries</dt><dd class="m-0 text-sc-ink2">{inspect.retry_count}</dd>{/if}
 					</dl>
+					{#if inspect.brain_mission_hold && inspect.brain_mission_hold !== inspect.error}
+						<p class="m-0 text-[#f2956f]">{inspect.brain_mission_hold}</p>
+					{/if}
+					{#if inspect.provider_receipt_hold && inspect.error !== PROVIDER_RECEIPT_HOLD}
+						<p class="m-0 text-[#f2956f]">{PROVIDER_RECEIPT_HOLD}</p>
+					{/if}
 					{#if inspect.error}
 						<div>
 							<div class="mb-1 text-[11px] text-sc-ink3">{status === 'blocked' ? 'Why it stopped' : 'Error'}</div>
@@ -419,10 +453,10 @@
 						{#if missionOwned(inspect)}
 							<a class="rounded-md border border-[#7fb2ff]/45 px-3 py-1 text-[12px] text-[#a9cbff] hover:border-[#7fb2ff]" href={missionHref(inspect.mission_id)}>Open mission</a>
 						{:else if canResume(inspect)}
-							<button type="button" class="rounded-md border border-[#7fb2ff]/45 px-3 py-1 text-[12px] text-[#a9cbff] hover:border-[#7fb2ff] disabled:opacity-40" disabled={busy !== null} on:click={() => inspect && run('resume', [inspect.id])}>Resume</button>
+							<button type="button" class="rounded-md border border-[#7fb2ff]/45 px-3 py-1 text-[12px] text-[#a9cbff] hover:border-[#7fb2ff] disabled:opacity-40" disabled={actionsBusy} on:click={() => inspect && run('resume', [inspect.id])}>Resume</button>
 						{/if}
 						{#if canDismiss(inspect)}
-							<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:border-sc-ink3 hover:text-sc-ink disabled:opacity-40" disabled={busy !== null} on:click={() => inspect && run('dismiss', [inspect.id])}>Dismiss</button>
+							<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:border-sc-ink3 hover:text-sc-ink disabled:opacity-40" disabled={actionsBusy} on:click={() => inspect && run('dismiss', [inspect.id])}>Dismiss</button>
 						{/if}
 					</div>
 				</div>
@@ -432,5 +466,5 @@
 </div>
 
 {#if review}
-	<DeskConfirmDialog spec={review} busy={busy !== null} on:cancel={() => review = null} on:confirm={() => review?.run()} />
+	<DeskConfirmDialog spec={review} busy={actionsBusy} on:cancel={() => review = null} on:confirm={() => review?.run()} />
 {/if}

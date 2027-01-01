@@ -46,6 +46,13 @@
 			</div>
 		{/if}
 		{#if budget}{@render warnings()}{/if}
+	{:else if snapshot && !mismatch && (snapshot.entry_permission === 'held' || snapshot.exit_health === 'review')}
+		<div role="status" class="flex flex-wrap gap-x-2 text-xs text-amber-300">
+			<span>Current portfolio status unavailable.</span>
+			{#if snapshot.entry_permission === 'held'}<span>Last report held entries for review.</span>{/if}
+			{#if snapshot.exit_health === 'review'}<span>Last report flagged exits for review.</span>{/if}
+			<a class="underline" href={viewLink('exposure')}>Review portfolio</a>
+		</div>
 	{/if}
 {:else}
 <div class="min-w-0 text-xs text-sc-ink2 {compact ? 'rounded-md border border-sc-line bg-sc-panel' : ''}" data-testid="portfolio-budget">

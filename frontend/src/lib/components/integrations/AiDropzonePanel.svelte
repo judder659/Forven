@@ -292,9 +292,6 @@
 		const r = await listAiDropzoneSessions({ limit: 40, includeClosed: true });
 		if (request !== sessionRevision) return;
 		sessions = r.sessions || [];
-		if (activeSessionId && !sessions.some((s) => s.id === activeSessionId)) {
-			await selectSession('');
-		}
 	}
 
 	async function loadActiveDetail() {
@@ -685,13 +682,13 @@
 	$: closedSessions = sessions.filter((s) => s.status === 'closed');
 </script>
 
-<div class="h-full overflow-y-auto bg-sc-bg text-sc-ink font-mono">
+<div class="work-stack">
 	<!-- Header ─────────────────────────────────────────────────────────── -->
-	<div class="border-b border-sc-line px-4 py-3 sticky top-0 bg-sc-bg z-10">
+	<div class="work-card connection-header">
 		<div class="flex items-center justify-between gap-4 flex-wrap">
 			<div class="flex flex-wrap items-center gap-x-5 gap-y-2">
 				<div>
-					<h1 class="text-sm tracking-widest uppercase text-sc-ink">AI Drop Zone</h1>
+					<h2 class="font-semibold">AI Drop Zone</h2>
 					<p class="text-[10px] text-sc-ink3 mt-0.5">Connect a research client and follow its work.</p>
 				</div>
 				<div class="flex flex-wrap items-center gap-3">
@@ -709,16 +706,19 @@
 			</div>
 
 			<!-- Session picker -->
-			<div class="flex items-center gap-2 flex-wrap">
-				<label for="adz-session-select" class="text-[10px] text-sc-ink3 uppercase tracking-widest">Session</label>
+			<div class="flex max-w-full items-center gap-2 flex-wrap">
+				<label for="adz-session-select" class="work-sub">Session</label>
 				<select
 					id="adz-session-select"
-					class="bg-sc-panel2 border border-sc-line2 text-sc-ink text-xs px-2 py-1 rounded min-w-0 max-w-full flex-1 sm:flex-none sm:min-w-[220px]"
+					class="work-select flex-1 sm:flex-none"
 					disabled={sessionBusy || registerBusy || backtestBusy}
 					value={activeSessionId}
 					on:change={(e) => selectSession((e.currentTarget as HTMLSelectElement).value)}
 				>
 					<option value="">— none —</option>
+					{#if activeSessionId && !sessions.some(s => s.id === activeSessionId)}
+						<option value={activeSessionId}>{activeSessionId}{activeDetail?.label ? ` · ${activeDetail.label}` : ''}</option>
+					{/if}
 					{#if openSessions.length > 0}
 						<optgroup label="Open">
 							{#each openSessions as s}
@@ -735,7 +735,8 @@
 					{/if}
 				</select>
 				<button
-					class="text-[12px] px-2 py-1 border border-sc-line2 hover:border-emerald-500 hover:text-emerald-400 rounded"
+					class="work-button action"
+					aria-expanded={showNewSessionForm}
 					on:click={() => (showNewSessionForm = !showNewSessionForm)}
 				>+ New</button>
 				{#if activeSessionId && !sessionUnavailable}
@@ -761,7 +762,7 @@
 					bind:value={newSessionObjective}
 				/>
 				<button
-					class="text-[12px] px-3 py-1 bg-emerald-600 hover:bg-emerald-500 text-black font-semibold rounded"
+					class="work-button action"
 					on:click={createSession}
 					disabled={sessionBusy}
 				>Create</button>
@@ -774,19 +775,19 @@
 	</div>
 
 	{#if failedSections.length > 0 || detailError}
-		<div class="mx-4 mt-3 rounded border border-[#e7b24a]/40 px-3 py-2 text-xs text-[#e7b24a]" role="alert">
+		<div class="rounded border border-[#e7b24a]/40 px-3 py-2 text-xs text-[#e7b24a]" role="alert">
 			Could not refresh {[...failedSections, ...(detailError ? ['selected session'] : [])].join(', ')}. Displayed activity may be out of date.
 			<button type="button" class="underline" disabled={refreshing} on:click={() => void refreshAll()}>Retry</button>
 		</div>
 	{/if}
 	{#if error}
-		<div role="alert" class="mx-4 mt-3 border border-red-900 bg-red-950/40 text-red-300 text-xs px-3 py-2 rounded flex items-center justify-between">
+		<div role="alert" class="border border-red-900 bg-red-950/40 text-red-300 text-xs px-3 py-2 rounded flex items-center justify-between">
 			<span>{error}</span>
 			<button class="text-red-500 hover:text-red-300" on:click={() => (error = null)}>×</button>
 		</div>
 	{/if}
 	{#if success}
-		<div role="status" class="mx-4 mt-3 border border-emerald-900 bg-emerald-950/40 text-emerald-300 text-xs px-3 py-2 rounded flex items-center justify-between">
+		<div role="status" class="border border-emerald-900 bg-emerald-950/40 text-emerald-300 text-xs px-3 py-2 rounded flex items-center justify-between">
 			<span>{success}</span>
 			<button class="text-emerald-500 hover:text-emerald-300" on:click={() => (success = null)}>×</button>
 		</div>
@@ -796,9 +797,10 @@
 		<div class="p-6 text-center text-sc-ink3 text-xs">Loading…</div>
 	{:else}
 		<!-- MCP connect card ─────────────────────────────────────────── -->
-		<div class="mx-4 mt-4 border border-sc-line rounded bg-sc-panel">
+		<div class="work-card">
 			<button
 				class="w-full px-4 py-3 flex items-center justify-between hover:bg-sc-panel2"
+				aria-expanded={showMcpConfig}
 				on:click={() => (showMcpConfig = !showMcpConfig)}
 			>
 				<div class="flex flex-col items-start gap-1 text-left md:flex-row md:items-center md:gap-3">
@@ -842,7 +844,7 @@
 					</div>
 
 					<!-- Per-client location hint -->
-					<div class="border border-sc-line rounded bg-sc-panel px-3 py-2 mb-3">
+					<div class="work-card px-3 py-2 mb-3">
 						<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3 mb-1">Where to paste</div>
 						<ul class="text-[11px] text-sc-ink2 space-y-0.5">
 							{#each selectedClient.paths as p}
@@ -883,9 +885,10 @@
 		</div>
 
 		<!-- HTTP harness connect card (no MCP) ──────────────────────── -->
-		<div class="mx-4 mt-4 border border-sc-line rounded bg-sc-panel">
+		<div class="work-card">
 			<button
 				class="w-full px-4 py-3 flex items-center justify-between hover:bg-sc-panel2"
+				aria-expanded={showHttpConfig}
 				on:click={() => (showHttpConfig = !showHttpConfig)}
 			>
 				<div class="flex flex-col items-start gap-1 text-left md:flex-row md:items-center md:gap-3">
@@ -942,7 +945,7 @@
 					<!-- Endpoint reference -->
 					<div>
 						<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3 mb-1">Endpoints (any language)</div>
-						<div class="border border-sc-line rounded bg-sc-panel overflow-hidden">
+						<div class="work-card overflow-hidden">
 							{#each HTTP_ENDPOINTS as ep}
 								<div class="flex items-center gap-3 px-3 py-1.5 border-b border-sc-line last:border-b-0 text-[11px]">
 									<span class="w-12 shrink-0 font-semibold {ep.method === 'GET' ? 'text-emerald-400' : 'text-yellow-400'}">{ep.method}</span>
@@ -954,7 +957,7 @@
 					</div>
 
 					<p class="text-[10px] text-sc-ink3">
-						Auth is only needed if the backend is exposed beyond localhost: send
+						On a protected installation, including localhost, send the configured
 						<code class="bg-sc-panel2 px-1 rounded">x-api-key</code> /
 						<code class="bg-sc-panel2 px-1 rounded">x-operator-key</code> headers, or set
 						<code class="bg-sc-panel2 px-1 rounded">FORVEN_API_KEY</code> /
@@ -966,12 +969,12 @@
 		</div>
 
 		<!-- Main grid ─────────────────────────────────────────────────── -->
-		<div class="mx-4 mt-4 grid grid-cols-1 lg:grid-cols-3 gap-4">
+		<div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
 			<!-- Active session (2 cols) -->
-			<div class="lg:col-span-2 border border-sc-line rounded bg-sc-panel">
+			<div class="lg:col-span-2 work-card">
 				<div class="px-4 py-3 border-b border-sc-line flex items-center justify-between">
 					<div>
-						<h2 class="text-[14px] font-semibold text-sc-ink2">Active Session</h2>
+						<h2 class="font-semibold text-sc-ink">Active Session</h2>
 						{#if activeDetail}
 							<p class="text-[10px] text-sc-ink3 mt-0.5">
 								{activeDetail.id} · {activeDetail.label || 'unlabeled'} · {activeDetail.status}
@@ -1000,7 +1003,7 @@
 				{:else}
 					<!-- Strategies -->
 					<div class="px-4 py-3">
-						<div class="text-[10px] text-sc-ink3 uppercase tracking-widest mb-2">Strategies tagged to this session</div>
+						<div class="work-sub mb-2">Strategies tagged to this session</div>
 						{#if activeDetail.strategies.length === 0}
 							<div class="text-[11px] text-sc-ink3 italic">None yet</div>
 						{:else}
@@ -1022,7 +1025,7 @@
 
 					<!-- Runs -->
 					<div class="px-4 py-3 border-t border-sc-line">
-						<div class="text-[10px] text-sc-ink3 uppercase tracking-widest mb-2">Backtests in this session</div>
+						<div class="work-sub mb-2">Backtests in this session</div>
 						{#if activeDetail.runs.length === 0}
 							<div class="text-[11px] text-sc-ink3 italic">None yet</div>
 						{:else}
@@ -1044,13 +1047,13 @@
 			</div>
 
 			<!-- Activity feed -->
-			<div class="border border-sc-line rounded bg-sc-panel">
+			<div class="work-card">
 				<div class="px-4 py-3 border-b border-sc-line">
-					<h2 class="text-[14px] font-semibold text-sc-ink2">Recent Activity</h2>
+					<h2 class="font-semibold text-sc-ink">Recent Activity</h2>
 					<p class="text-[10px] text-sc-ink3 mt-0.5">Across all sessions · refreshes every {REFRESH_MS / 1000}s</p>
 				</div>
 				<div class="px-4 py-3">
-					<div class="text-[10px] text-sc-ink3 uppercase tracking-widest mb-2">Latest intake</div>
+					<div class="work-sub mb-2">Latest intake</div>
 					{#if !recentIntake || recentIntake.strategies.length === 0}
 						<div class="text-[11px] text-sc-ink3 italic">No recent intake</div>
 					{:else}
@@ -1065,7 +1068,7 @@
 					{/if}
 				</div>
 				<div class="px-4 py-3 border-t border-sc-line">
-					<div class="text-[10px] text-sc-ink3 uppercase tracking-widest mb-2">Latest runs</div>
+					<div class="work-sub mb-2">Latest runs</div>
 					{#if recentRuns.length === 0}
 						<div class="text-[11px] text-sc-ink3 italic">No recent runs</div>
 					{:else}
@@ -1086,11 +1089,11 @@
 		</div>
 
 		<!-- Manual fallback ──────────────────────────────────────────── -->
-		<div class="mx-4 mt-4 mb-8 border border-sc-line rounded bg-sc-panel">
+		<div class="mb-8 work-card">
 			<div class="px-4 py-3 border-b border-sc-line">
-				<h2 class="text-[14px] font-semibold text-sc-ink2">Manual Fallback</h2>
+				<h2 class="font-semibold text-sc-ink">Manual Fallback</h2>
 				<p class="text-[10px] text-sc-ink3 mt-0.5">
-					For when you're not driving via MCP. Tags to the active session if one is selected.
+					Register a file or run a backtest here. Work is linked to the selected session.
 				</p>
 			</div>
 			{#if sessionUnavailable}
@@ -1099,7 +1102,7 @@
 			<div class="grid grid-cols-1 md:grid-cols-2 gap-0">
 				<!-- Register file -->
 				<div class="px-4 py-3 border-b md:border-b-0 md:border-r border-sc-line">
-					<div class="text-[10px] text-sc-ink3 uppercase tracking-widest mb-2">Register strategy file</div>
+					<div class="work-sub mb-2">Register strategy file</div>
 					<div class="flex gap-2 flex-wrap">
 						<input
 							class="flex-1 min-w-[220px] bg-sc-panel2 border border-sc-line2 text-sc-ink text-xs px-2 py-1.5 rounded font-mono"
@@ -1167,7 +1170,7 @@
 
 				<!-- Run backtest -->
 				<div class="px-4 py-3">
-					<div class="text-[10px] text-sc-ink3 uppercase tracking-widest mb-2">Run backtest</div>
+					<div class="work-sub mb-2">Run backtest</div>
 					<div class="flex gap-2 flex-wrap">
 						<input
 							class="flex-1 min-w-[140px] bg-sc-panel2 border border-sc-line2 text-sc-ink text-xs px-2 py-1.5 rounded font-mono"

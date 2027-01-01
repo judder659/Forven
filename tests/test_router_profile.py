@@ -83,3 +83,21 @@ def test_put_body_only(client):
     r = client.put("/api/profile", json={"body": "just notes"})
     assert r.status_code == 200
     assert r.json()["body"].strip() == "just notes"
+
+
+@pytest.mark.parametrize("field", ["starting_capital_usd", "risk_per_trade_pct"])
+def test_put_nullable_number_distinguishes_zero_null_and_omission(client: TestClient, field: str) -> None:
+    saved = client.put("/api/profile", json={"structured": {"name": "Trader", field: 0}})
+    assert saved.status_code == 200
+    assert saved.json()["structured"][field] == 0
+
+    updated = client.put("/api/profile", json={"structured": {"timezone": "UTC"}})
+    assert updated.status_code == 200
+    assert updated.json()["structured"][field] == 0
+
+    cleared = client.put("/api/profile", json={"structured": {field: None}})
+    assert cleared.status_code == 200
+    stored = client.get("/api/profile").json()["structured"]
+    assert stored[field] is None
+    assert stored["name"] == "Trader"
+    assert stored["timezone"] == "UTC"

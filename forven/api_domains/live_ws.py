@@ -16,7 +16,7 @@ from forven.api_security import WS_PROTOCOL, require_api_access_ws
 from forven.async_utils import spawn
 from forven.db import get_open_trades, kv_read_scope
 from forven.notification_catalog import category_for_event, normalize_severity
-from forven.notifications import is_actionable_notification
+from forven.notifications import is_actionable_notification, notification_ack_token, notification_scope
 from forven.price_snapshot import finite_number, fresh_prices
 
 WS_TICK_SECONDS = 1.0
@@ -131,7 +131,7 @@ def _snapshot(log_id: int | None, notification_id: int | None) -> _Snapshot:
             ))
         else:
             frame.notifications = _read(lambda: rows(
-                "SELECT id, event_type, severity, source, title, summary, status, metadata, created_at "
+                "SELECT id, event_type, severity, source, title, summary, body, dedupe_key, status, metadata, created_at "
                 "FROM notifications WHERE id > ? ORDER BY id LIMIT 25", (notification_id,)
             ))
             if frame.notifications:
@@ -204,6 +204,8 @@ def _notification_event(row: dict) -> dict:
     severity = normalize_severity(row.get("severity"))
     return {
         "id": int(row["id"]),
+        "ack_token": notification_ack_token(row),
+        "notification_scope": notification_scope(),
         "event_type": str(row.get("event_type") or ""),
         "category": category_for_event(row.get("event_type"), severity, metadata),
         "severity": severity,

@@ -5,6 +5,7 @@
 		originalValues,
 		pendingValues,
 		savingSettings,
+		walletSettingsWrites,
 		acceptSavedSection,
 		clearDirty,
 		groupDirtyByBackendSection,
@@ -61,12 +62,20 @@
 			entry.id in snapshot && realMoneyWarnings([entry.id], snapshot).length > 0
 		).map((entry) => entry.backendSection));
 		const sections = Object.entries(grouped).sort(([a], [b]) => Number(sensitive.has(a)) - Number(sensitive.has(b)));
+		const changesWallet = 'hyperliquid' in grouped || ['live_books_enabled', 'hyperliquid_long_book_address',
+			'hyperliquid_short_book_address'].some((key) => key in (grouped.risk ?? {}));
 		let written = 0;
 		$savingSettings = true;
+		if (changesWallet) walletSettingsWrites.update((count) => count + 1);
 		try {
 			for (const [section, payload] of sections) {
 				try {
-					await updateSettingsSection(section, payload);
+					const result = await updateSettingsSection(section, payload);
+					const stamp = section === 'pipeline' ? result?.created_at : result?.updated_at;
+					const stamped = result?.status === undefined && typeof stamp === 'string' && Number.isFinite(Date.parse(stamp));
+					if (result?.status !== 'ok' && !stamped) {
+						throw new Error('The server did not confirm the settings write.');
+					}
 				} catch (reason) {
 					const message = reason instanceof Error ? reason.message : String(reason);
 					error = `${written ? 'Some settings were saved. ' : ''}Could not save ${section}. ${message} Review the remaining changes and retry.`;
@@ -80,6 +89,7 @@
 		} finally {
 			$savingSettings = false;
 			if (written) refreshSettings();
+			if (changesWallet) walletSettingsWrites.update((count) => count - 1);
 		}
 	}
 

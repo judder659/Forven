@@ -174,7 +174,7 @@
 			{#if replay && replay.status !== 'passed'}
 				<p class="text-[12px] text-sc-ink2" data-testid="execution-recheck-status">
 					Paper recheck · {{ queued: 'Queued', running: 'Running', retry: 'Waiting to retry', held: 'Needs review' }[replay.status]}
-					{#if replay.next_attempt_at} · Next attempt {timeUTC(replay.next_attempt_at)}{/if}
+					{#if !replay.automatic_paused && replay.next_attempt_at} · Next attempt {timeUTC(replay.next_attempt_at)}{/if}
 				</p>
 			{/if}
 			<p class="text-[12.5px] leading-relaxed text-sc-ink2">{explanation.body}</p>
@@ -210,7 +210,7 @@
 			<p class="text-[12px] text-sc-ink2">{explanation.fix}</p>
 		{/if}
 		{#if replay && replay.status !== 'passed'}
-			<a href="/pipeline" class="w-fit text-[12px] text-sc-accent underline">View the revalidation queue</a>
+			<a href="/pipeline#paper-rechecks" class="w-fit text-[12px] text-sc-accent underline">View the revalidation queue</a>
 		{/if}
 
 		{#if step === 'idle'}
@@ -292,7 +292,7 @@
 		{/if}
 
 		{#if actionError}<p class="text-[12px] text-[#f3a39d]" role="alert">{actionError}</p>{/if}
-		{#if check.reason}<p class="font-plex-mono text-[11px] text-sc-ink4" title="The check's own words">{check.reason}</p>{/if}
+		{#if check.reason && check.reason !== explanation.body}<p class="font-plex-mono text-[11px] text-sc-ink4" title="The check's own words">{check.reason}</p>{/if}
 	</section>
 {:else if check && showOk && check.executing && check.executable}
 	<p class="text-[12px] text-sc-ink3" data-testid="execution-check-ok">Execution check: trading at its validated settings{check.accepted?.result_id ? ` (evidence ${check.accepted.result_id})` : ''}.</p>

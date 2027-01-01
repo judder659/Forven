@@ -63,6 +63,31 @@ it('requires revalidation after code edits and does not submit the previous code
  expect(api.submitBacktest).not.toHaveBeenCalled();
  expect(target.textContent).toContain('Validate & load your custom strategy first');
 });
+
+it('keeps reopened library parameters when an abandoned code validation arrives', async () => {
+ await fireEvent.click(button('Validate & load')); await settle();
+ await fireEvent.click(button('Save to library')); await settle();
+ await fireEvent.click(button('Save as new')); await settle();
+ expect(stored[0].params.period).toBe(14);
+
+ let finish!: (value: unknown) => void;
+ api.registerCustomStrategy.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+ await fireEvent.input(target.querySelector('[aria-label="strategy code"]')!, { target: { value: 'different code' } });
+ await settle();
+ await fireEvent.click(button('Validate & load')); await settle();
+ const dialog = target.querySelector('dialog')!;
+ dialog.showModal = () => dialog.setAttribute('open', '');
+ dialog.close = () => dialog.removeAttribute('open');
+ await fireEvent.click(button('Open…')); await settle();
+ await fireEvent.click(document.querySelector('[data-testid="library-open-lib_test"]')!); await settle();
+ await fireEvent.click(button('Discard changes')); await settle();
+ expect(button('Send to Forge →').disabled).toBe(false);
+
+ finish({ valid: true, registered: true, strategy_name: 'other', default_params: { unrelated: 99 } });
+ await settle();
+ expect(button('Send to Forge →').disabled).toBe(false);
+ expect(target.querySelector('.titlebar .badge.changed')).toBeNull();
+});
 it('saves execution context and blocks sending unsaved edits',async () => {
  await fireEvent.click(button('Save to library'));await settle();
  const buttons=[...document.querySelectorAll('button')];
@@ -89,6 +114,21 @@ it('does not mark the saved draft tested when the run uses unsaved edits',async 
  await fireEvent.click(button('Run Backtest'));await settle();
  expect(api.submitBacktest).toHaveBeenCalled();
  expect(api.updateLibraryStrategy).not.toHaveBeenCalled();
+});
+
+it('retries a failed result read without submitting a second backtest', async () => {
+ await fireEvent.click(button('Validate & load')); await settle();
+ api.submitBacktest.mockResolvedValue({ status: 'succeeded', result_id: 'result-resume' });
+ api.getResult.mockRejectedValueOnce(new Error('Connection interrupted'));
+ api.getResult.mockResolvedValueOnce({ id: 'result-resume', strategy_id: 'S0042', metrics: {}, config: {}, trades: [], equity_curve: [] });
+ await fireEvent.click(button('Run Backtest')); await settle();
+ expect(target.textContent).toContain('Connection interrupted');
+ expect(target.querySelector('a[href*="resultId=result-resume"]')).not.toBeNull();
+ await fireEvent.click(button('Retry loading result')); await settle();
+ expect(target.textContent).toContain('Backtest result');
+ expect(target.textContent).not.toContain('Connection interrupted');
+ expect(api.submitBacktest).toHaveBeenCalledTimes(1);
+ expect(api.getResult.mock.calls).toEqual([['result-resume'], ['result-resume']]);
 });
 it('restores saved execution settings when reopening a library strategy', async () => {
  const advanced=[...target.querySelectorAll('button')].find(b=>b.textContent?.includes('Execution Settings'))!;

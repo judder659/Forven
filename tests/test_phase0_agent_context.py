@@ -160,7 +160,7 @@ def _run_brain(path: str, monkeypatch: pytest.MonkeyPatch) -> None:
 
         bot = ForvenBot(agent_id=None)
         monkeypatch.setattr(bot, "_maybe_recover_stale_tasks", AsyncMock())
-        monkeypatch.setattr(db, "claim_pending_tasks", lambda *a, **kw: [task])
+        monkeypatch.setattr(db, "claim_pending_tasks", lambda *a, **kw: [] if task["id"] in kw["exclude_ids"] else [task])
         asyncio.run(bot._process_pending_tasks())
     else:
         asyncio.run(runtime_worker._run_brain_task(task))

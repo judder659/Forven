@@ -1,0 +1,487 @@
+{
+  "date_utc": "2026-12-30",
+  "decision": "Hold local unattended handoff",
+  "source": {
+    "base": "36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7",
+    "type": "working copy including uncommitted changes",
+    "paths": [
+      "forven",
+      "frontend/src",
+      "frontend/e2e",
+      "frontend/paper-research",
+      "scripts",
+      "tests",
+      "templates",
+      "pyproject.toml",
+      "frontend/package.json",
+      "frontend/package-lock.json",
+      "packaging/requirements-frozen.txt"
+    ],
+    "files": 2853,
+    "algorithm": "SHA-256 of concatenated UTF-8 lines in sorted relative path order. Each line has the lowercase SHA-256 hex digest of file bytes, two spaces, path and LF. Include existing files reported by git ls-files -co --exclude-standard under paths.",
+    "sha256": "e8aee49e1e0f822da634ef927b5b6aebea62c9b3a7e484e0b93a05e7c1f9e001",
+    "replay_sha256": "68f2cba665e931da9e049de67bf62270c995b8f587a4e57b0686f994ede0ac50"
+  },
+  "environment": {
+    "platform": "Linux",
+    "python": "3.12.3",
+    "pytest": "9.2.0",
+    "node": "24.24.0",
+    "npm": "9.2.0",
+    "profile": "Separate disposable copies, isolated homes and paper data paths, no inherited credentials, disarmed. See local-handoff.md."
+  },
+  "first_runs": [
+    {
+      "command": "python -m pytest -n 5 --dist loadfile -q --tb=short -ra --junitxml=../results.xml tests/test_policy_settings_preservation.py tests/test_risk_network_profiles.py tests/test_paper_admission_requirements.py tests/test_pool_dispatch_recheck.py tests/test_scored_artifacts.py tests/test_shared_position_reporting.py tests/test_pinned_research_inputs.py tests/test_agent_billing.py tests/test_finish_db_layering.py tests/test_finish_manifest.py tests/test_order_reconciliation_guards.py tests/test_migrations.py tests/test_db_migration_safety.py tests/test_research_mission_*.py tests/test_research_phase2.py tests/test_research_review*.py tests/test_research_settings*.py tests/test_research_guidance.py tests/test_research_findings.py tests/test_research_finding_evidence.py tests/test_research_prior_evidence.py tests/test_research_portfolio_proposals.py tests/test_research_assignments.py tests/test_research_deleg*.py tests/test_research_creation_owner.py tests/test_research_capability_inventory.py tests/test_research_cohort_report.py tests/test_research_coordination.py tests/test_research_outbox.py tests/test_research_policy.py tests/test_research_routes.py tests/test_research_selection.py tests/test_research_paper_windows.py tests/test_research_queue_freshness.py tests/test_research_remediation.py tests/test_research_shadow*.py tests/test_research_scanner_marks.py tests/test_brain_decision_wiring.py",
+      "passed": 1081,
+      "failed": [
+        "tests.test_pool_dispatch_recheck::test_sizing_uses_matching_evidence_and_priced_inventory[rejected_429]",
+        "tests.test_finish_db_layering::test_largest_import_cycle_does_not_grow"
+      ],
+      "skipped": 0,
+      "tests_by_module": {
+        "test_agent_billing": 69,
+        "test_brain_decision_wiring": 3,
+        "test_db_migration_safety": 10,
+        "test_finish_db_layering": 8,
+        "test_finish_manifest": 15,
+        "test_migrations": 13,
+        "test_order_reconciliation_guards": 43,
+        "test_paper_admission_requirements": 31,
+        "test_pinned_research_inputs": 23,
+        "test_policy_settings_preservation": 15,
+        "test_pool_dispatch_recheck": 49,
+        "test_research_assignments": 21,
+        "test_research_capability_inventory": 4,
+        "test_research_cohort_report": 12,
+        "test_research_coordination": 10,
+        "test_research_creation_owner": 10,
+        "test_research_delegated_cancellation": 2,
+        "test_research_delegated_candidate": 4,
+        "test_research_delegated_ledger": 1,
+        "test_research_delegated_paper": 30,
+        "test_research_delegation": 18,
+        "test_research_finding_evidence": 21,
+        "test_research_findings": 18,
+        "test_research_guidance": 10,
+        "test_research_mission_api": 5,
+        "test_research_mission_budgets": 16,
+        "test_research_mission_candidates": 27,
+        "test_research_mission_commands": 25,
+        "test_research_mission_dispatch": 27,
+        "test_research_mission_dispatch_runtime": 7,
+        "test_research_mission_experiments": 27,
+        "test_research_mission_handoff": 12,
+        "test_research_mission_local_sources": 4,
+        "test_research_mission_recovery": 1,
+        "test_research_mission_registered": 2,
+        "test_research_mission_samples": 14,
+        "test_research_mission_timing": 9,
+        "test_research_mission_worker": 26,
+        "test_research_outbox": 9,
+        "test_research_paper_windows": 2,
+        "test_research_phase2": 4,
+        "test_research_policy": 36,
+        "test_research_portfolio_proposals": 20,
+        "test_research_prior_evidence": 9,
+        "test_research_queue_freshness": 5,
+        "test_research_remediation": 9,
+        "test_research_review_boundaries": 10,
+        "test_research_review_cases": 18,
+        "test_research_review_sources": 7,
+        "test_research_reviews": 31,
+        "test_research_routes": 62,
+        "test_research_scanner_marks": 21,
+        "test_research_selection": 13,
+        "test_research_settings": 2,
+        "test_research_settings_study": 30,
+        "test_research_shadow_backlog": 48,
+        "test_research_shadow_clock": 9,
+        "test_research_shadow_decisions": 12,
+        "test_research_shadow_readiness": 16,
+        "test_research_shadow_signals": 8,
+        "test_risk_network_profiles": 19,
+        "test_scored_artifacts": 22,
+        "test_shared_position_reporting": 19
+      }
+    },
+    {
+      "command": "python -m pytest -q -n 3 --dist loadfile -ra --tb=short --junitxml=../extra.xml tests/test_mission_paper*.py tests/test_discovery_comparisons.py tests/test_historical_research.py tests/test_local_restore_rehearsal.py tests/test_idea_submissions.py tests/test_agent_dispatch_recovery.py tests/test_agent_recovery.py tests/test_bot_replay_recovery.py tests/test_portfolio_rechecks.py tests/test_scheduler_writer_contention.py tests/test_research_replay_cadence.py tests/test_brain_retry_recovery.py tests/test_smart_approval.py tests/test_model_routing_updates.py tests/test_research_operator_projection.py tests/test_agent_toolsets.py tests/test_retired_agent_history.py tests/test_agent_provider_health.py tests/test_scanner_pool_sizing.py tests/test_netting_crossing_authority.py tests/test_pool_evidence.py tests/test_gate_measurement_integrity.py tests/test_trial_admission.py",
+      "passed": 515,
+      "failed": [],
+      "skipped": 0,
+      "tests_by_module": {
+        "test_agent_dispatch_recovery": 37,
+        "test_agent_provider_health": 5,
+        "test_agent_recovery": 17,
+        "test_agent_toolsets": 28,
+        "test_bot_replay_recovery": 8,
+        "test_brain_retry_recovery": 9,
+        "test_discovery_comparisons": 8,
+        "test_gate_measurement_integrity": 44,
+        "test_historical_research": 8,
+        "test_idea_submissions": 12,
+        "test_local_restore_rehearsal": 1,
+        "test_mission_paper_decision_inputs": 12,
+        "test_mission_paper_observation": 68,
+        "test_model_routing_updates": 20,
+        "test_netting_crossing_authority": 33,
+        "test_pool_evidence": 11,
+        "test_portfolio_rechecks": 7,
+        "test_research_operator_projection": 6,
+        "test_research_replay_cadence": 12,
+        "test_retired_agent_history": 22,
+        "test_scanner_pool_sizing": 31,
+        "test_scheduler_writer_contention": 4,
+        "test_smart_approval": 10,
+        "test_trial_admission": 102
+      }
+    }
+  ],
+  "repeats_do_not_sum": [
+    {
+      "command": "python -m pytest --tb=short -q --junitxml=../retry.xml 'tests/test_pool_dispatch_recheck.py::test_sizing_uses_matching_evidence_and_priced_inventory[rejected_429]' tests/test_finish_db_layering.py::test_largest_import_cycle_does_not_grow",
+      "passed": 1,
+      "failed": [
+        "tests.test_finish_db_layering::test_largest_import_cycle_does_not_grow"
+      ],
+      "skipped": 0,
+      "tests_by_module": {
+        "test_finish_db_layering": 1,
+        "test_pool_dispatch_recheck": 1
+      }
+    },
+    {
+      "command": "python -m pytest --tb=short -q --junitxml=../dispatch.xml tests/test_pool_dispatch_recheck.py",
+      "passed": 49,
+      "failed": [],
+      "skipped": 0,
+      "tests_by_module": {
+        "test_pool_dispatch_recheck": 49
+      }
+    }
+  ],
+  "dispatch_first_result": {
+    "fake": true,
+    "expected_sizes": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "observed_sizes": [
+      1.0,
+      1.0
+    ],
+    "status": "FAILED",
+    "pending": null,
+    "reason": "arrival_quote_unavailable"
+  },
+  "import_cluster": {
+    "base": 180,
+    "snapshot": 222,
+    "limit": 180,
+    "added": [
+      "forven.agent_queue",
+      "forven.dataeng.contracts",
+      "forven.execution_results",
+      "forven.gate_report",
+      "forven.migrations",
+      "forven.netted_costs",
+      "forven.pipeline_explain",
+      "forven.receipt_recovery",
+      "forven.research_missions.assignments",
+      "forven.research_missions.authority",
+      "forven.research_missions.budgets",
+      "forven.research_missions.candidate",
+      "forven.research_missions.coordination",
+      "forven.research_missions.creation_owner",
+      "forven.research_missions.declarations",
+      "forven.research_missions.dispatch",
+      "forven.research_missions.events",
+      "forven.research_missions.experiment_inputs",
+      "forven.research_missions.experiments",
+      "forven.research_missions.ledger",
+      "forven.research_missions.lifecycle",
+      "forven.research_missions.lineage",
+      "forven.research_missions.mandates",
+      "forven.research_missions.paper_observation",
+      "forven.research_missions.paper_records",
+      "forven.research_missions.paper_scenarios",
+      "forven.research_missions.paper_windows",
+      "forven.research_missions.policy",
+      "forven.research_missions.portfolio",
+      "forven.research_missions.references",
+      "forven.research_missions.repository",
+      "forven.research_missions.research_policy",
+      "forven.research_missions.research_routes",
+      "forven.research_missions.review_sources",
+      "forven.research_missions.settings_study",
+      "forven.research_missions.shadow_backlog",
+      "forven.research_missions.shadow_clock",
+      "forven.research_missions.shadow_decisions",
+      "forven.research_missions.shadow_readiness",
+      "forven.research_missions.shadow_signals",
+      "forven.research_missions.strategy_checks",
+      "forven.strategies.execution_check"
+    ],
+    "removed": []
+  },
+  "frontend": {
+    "command": "cd frontend && npm ci --offline && npm run check && npm test -- --maxWorkers=3 src/tests/research*.test.ts src/tests/brain*.test.ts src/tests/agentsRoute.test.ts src/tests/historicalImport.test.ts src/tests/priorEvidence.test.ts src/tests/settingsBounds.test.ts",
+    "svelte_errors": 0,
+    "svelte_warnings": 0,
+    "files": {
+      "src/tests/researchFindings.test.ts": 30,
+      "src/tests/researchMissions.test.ts": 33,
+      "src/tests/agentsRoute.test.ts": 18,
+      "src/tests/brainManagement.test.ts": 9,
+      "src/tests/researchPolicy.test.ts": 21,
+      "src/tests/researchReviews.test.ts": 46,
+      "src/tests/researchSettings.test.ts": 11,
+      "src/tests/researchPortfolio.test.ts": 8,
+      "src/tests/researchCoordination.test.ts": 8,
+      "src/tests/researchMissionsApi.test.ts": 6,
+      "src/tests/brainResearch.test.ts": 6,
+      "src/tests/priorEvidence.test.ts": 3,
+      "src/tests/historicalImport.test.ts": 6,
+      "src/tests/settingsBounds.test.ts": 8,
+      "src/tests/researchTaskDetail.test.ts": 4
+    },
+    "passed": 217
+  },
+  "inventory": {
+    "command": "python scripts/research_capabilities.py",
+    "workflows": 22
+  },
+  "archive_only": {
+    "command": "python -m scripts.verify_skeptic_qualification",
+    "counts": {
+      "measurements": {
+        "cases": 24,
+        "accepted": 4,
+        "malformed": 0,
+        "input_tokens": 28237,
+        "output_tokens": 434,
+        "elapsed_ms": 1751914,
+        "provider_microusd": 0,
+        "correct_outcomes": 10,
+        "exact_material_reviews": 4,
+        "expected_flags": 20,
+        "correct_flags": 7,
+        "missed_flags": 13,
+        "unsupported_flags": 13,
+        "expected_notes": 24,
+        "correct_notes": 0,
+        "missed_notes": 24,
+        "unsupported_notes": 0,
+        "accepted_flags": 1,
+        "accepted_notes": 0
+      },
+      "with_checks": {
+        "cases": 24,
+        "accepted": 8,
+        "malformed": 0,
+        "input_tokens": 28479,
+        "output_tokens": 402,
+        "elapsed_ms": 1722918,
+        "provider_microusd": 0,
+        "correct_outcomes": 11,
+        "exact_material_reviews": 8,
+        "expected_flags": 20,
+        "correct_flags": 10,
+        "missed_flags": 10,
+        "unsupported_flags": 0,
+        "expected_notes": 24,
+        "correct_notes": 0,
+        "missed_notes": 24,
+        "unsupported_notes": 0,
+        "accepted_flags": 4,
+        "accepted_notes": 0
+      }
+    }
+  },
+  "rehearsal": {
+    "command": "python -m pytest -qs --tb=short tests/local_handoff.py",
+    "passed": 4,
+    "fixture": "Synthetic comparison and virtual dates. Scripted reviewer. No provider, production profile or exchange.",
+    "observations": {
+      "runtime_with_all_research_switches": {
+        "control_only": {
+          "agent_guidance": false,
+          "coordination": true,
+          "missions": true,
+          "portfolio": true,
+          "proposals": true,
+          "shadow": true
+        },
+        "regular_paper": {
+          "agent_guidance": false,
+          "coordination": false,
+          "missions": true,
+          "portfolio": true,
+          "proposals": false,
+          "shadow": false
+        }
+      },
+      "directed": {
+        "agent_guidance": false,
+        "control": {
+          "marked_open": 1,
+          "net_pct": -6.437,
+          "trades": 80
+        },
+        "difference_pp": -7.787,
+        "operator_history_saved": true,
+        "outcome": "contradicted",
+        "proposed": {
+          "marked_open": 1,
+          "net_pct": -14.224,
+          "trades": 32
+        },
+        "review_after_operator_request": "reviewed",
+        "review_before_operator_request": "unreviewed",
+        "review_eligible": false,
+        "review_holds": [
+          "Observation only. Review quality has not been verified.",
+          "An independent model review is unavailable."
+        ],
+        "review_mode": "observation",
+        "review_tokens": 40,
+        "state": "completed",
+        "usage": {
+          "cost_microusd": 0,
+          "experiments": 1,
+          "pending_microusd": 0,
+          "pending_tokens": 0,
+          "tokens": 16
+        }
+      },
+      "research_scope_alone": {
+        "calls": 0,
+        "decision": false,
+        "mode": "autonomous",
+        "reason": "No new evidence warrants another comparison."
+      },
+      "autonomous": {
+        "actions_at_end": [],
+        "after_stop": "stopped",
+        "checkpoints": [
+          {
+            "active": 1,
+            "day": 0,
+            "decisions": [
+              [
+                "paper_gap",
+                "dispatched",
+                "active"
+              ]
+            ],
+            "forward": {
+              "not_repeated": 0,
+              "persisted": 0,
+              "truncated": false,
+              "unresolved": 0,
+              "unverified": 0
+            },
+            "used": 1,
+            "weekly_decisions": 1
+          },
+          {
+            "active": 1,
+            "day": 4,
+            "decisions": [
+              [
+                "paper_gap",
+                "dispatched",
+                "active"
+              ]
+            ],
+            "forward": {
+              "not_repeated": 0,
+              "persisted": 0,
+              "truncated": false,
+              "unresolved": 0,
+              "unverified": 0
+            },
+            "used": 1,
+            "weekly_decisions": 1
+          },
+          {
+            "active": 1,
+            "day": 7,
+            "decisions": [
+              [
+                "paper_gap",
+                "dispatched",
+                "active"
+              ]
+            ],
+            "forward": {
+              "not_repeated": 0,
+              "persisted": 0,
+              "truncated": false,
+              "unresolved": 0,
+              "unverified": 0
+            },
+            "used": 1,
+            "weekly_decisions": 1
+          },
+          {
+            "active": 0,
+            "day": 8,
+            "decisions": [
+              [
+                "paper_gap",
+                "completed",
+                "persisted"
+              ]
+            ],
+            "forward": {
+              "not_repeated": 0,
+              "persisted": 1,
+              "truncated": false,
+              "unresolved": 0,
+              "unverified": 0
+            },
+            "used": 1,
+            "weekly_decisions": 0
+          },
+          {
+            "active": 0,
+            "day": 9,
+            "decisions": [
+              [
+                "paper_gap",
+                "completed",
+                "persisted"
+              ]
+            ],
+            "forward": {
+              "not_repeated": 0,
+              "persisted": 1,
+              "truncated": false,
+              "unresolved": 0,
+              "unverified": 0
+            },
+            "used": 1,
+            "weekly_decisions": 0
+          }
+        ],
+        "counts_at_end": {
+          "agent_model_calls": 0,
+          "agent_tasks": 0,
+          "gauntlet_workflows": 0,
+          "idea_submissions": 0,
+          "research_acceptance_receipts": 0,
+          "research_handoffs": 0,
+          "research_planning_calls": 0,
+          "research_proposal_outcomes": 1,
+          "research_reviews": 0,
+          "strategies": 3
+        },
+        "duration_days": 9,
+        "question": "Investigate shared exposure in S81001 and S81002"
+      }
+    }
+  }
+}

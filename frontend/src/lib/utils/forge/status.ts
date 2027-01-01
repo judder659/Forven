@@ -113,6 +113,14 @@ export const STATUS_META: Record<ForgeStatusKey, StatusMeta> = {
 	},
 };
 
+/** The workflow requires a manual restart later, but there is no approval to sign. */
+export function needsFreshHistory(entry: PipelineExplainStrategy | null | undefined): boolean {
+	return !!entry && !entry.pending_approval
+		&& (entry.stage === 'quick_screen' || entry.stage === 'gauntlet')
+		&& (entry.status === 'awaiting_operator' || entry.status === 'waiting_evidence')
+		&& (entry.blockers?.[0]?.code ?? entry.gate_reason_code) === 'prior_research_overlap';
+}
+
 /**
  * The words for one strategy, specific to where it is. Paper strategies are
  * waiting on the probation entry checks, so they read as the check that holds
@@ -125,6 +133,21 @@ export function entryStatusMeta(
 ): StatusMeta {
 	const base = statusMeta(entry?.status ?? fallbackStatus);
 	if (!entry) return base;
+	if (entry.stage === 'gauntlet' && entry.status === 'waiting_evidence'
+		&& (entry.blockers?.[0]?.code ?? entry.gate_reason_code) === 'peer_coverage') {
+		return {
+			...base, label: 'Peer comparison blocked', short: 'peer hold', tone: 'caution',
+			help: 'The paper gate needs comparable returns for every active peer. Eligible historical reports are rebuilt automatically. Check peer settings and overlapping dates if coverage stays incomplete.',
+		};
+	}
+	if (needsFreshHistory(entry)) {
+		return {
+			...STATUS_META.waiting_evidence,
+			label: 'Waiting for fresh data',
+			short: 'waiting',
+			help: 'Earlier research used part of the confirmation period. Restart the full screen in Gauntlet once the entire confirmation window uses new bars.',
+		};
+	}
 	const probation = entry.evidence?.probation;
 	if (entry.stage === 'paper' && probation?.failing?.includes('held_back') && probation.codes?.held_back === 'holdout_review') {
 		return {
@@ -399,6 +422,15 @@ export function statusLine(entry: PipelineExplainStrategy | null | undefined): S
 		return { text, full: approval.reason ? `${text} — ${approval.reason}` : text };
 	}
 	const reason = entry.gate_reason || entry.blockers?.[0]?.reason || '';
+	if (needsFreshHistory(entry)) {
+		// Older holds carry the close only in their message. Keep intraday
+		// precision and never present this boundary as a scheduled retry.
+		const close = /^Earlier research used bars through (\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}):00(?:\+00:00|Z)\./.exec(reason);
+		const text = close
+			? `Confirmation must start on or after ${close[1]} ${close[2]} UTC`
+			: 'Restart the full screen once confirmation uses only new bars';
+		return { text, full: reason || text };
+	}
 	const hold = entry.evidence?.live_entry_block;
 	if (entry.stage === 'live_graduated' && hold) {
 		const text = hold === 'Shared capital approval held (account_unverified)'

@@ -22,6 +22,8 @@ _CHECKS = (
     ("portfolio_correlation", "Peer correlation", "redundant_correlated_twin"),
     ("side_expectancy", "Side expectancy", "losing_side_leg"),
 )
+# The workflow consumes these codes only when the gate enforces a measured failure.
+MEASURED_REJECTION_CODES = frozenset(code for _, _, code in _CHECKS)
 _OBSERVED = {"FAIL", "LOW", "HIGH"}
 _INAPPLICABLE = {"portfolio_correlation": "empty_peer_set", "side_expectancy": "single_direction"}
 

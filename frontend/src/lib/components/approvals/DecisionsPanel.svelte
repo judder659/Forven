@@ -6,6 +6,10 @@
 	import { createEventDispatcher, onMount, tick } from 'svelte';
 	import { createRealtimeRefresh } from '$lib/utils/realtime';
 	import { approveApproval, denyApproval, getApprovals, type ApprovalRecord } from '$lib/api/forven';
+	import { listResearchMissions } from '$lib/api/researchMissions';
+	import { ApiError } from '$lib/api/core';
+	import { triggerHeartbeat } from '$lib/stores/heartbeat';
+	import ResearchCoordination from '$lib/components/agents/missions/ResearchCoordination.svelte';
 	import GoLiveApprovalDialog from './GoLiveApprovalDialog.svelte';
 	import DenyReasonPicker from './DenyReasonPicker.svelte';
 	import SkillUpdateProposalCard from './SkillUpdateProposalCard.svelte';
@@ -16,6 +20,26 @@
 	/** Approval to open and scroll to, e.g. from a notification link. */
 	export let focusId: number | null = null;
 	export let showEmpty = false;
+	export let researchLink = false;
+
+	let researchEnabled = false;
+	let pilot: ResearchCoordination | undefined;
+	let researchRevision = 0;
+	let mounted = false;
+	$: if (mounted) void checkResearch(researchLink);
+
+	async function checkResearch(enabled: boolean) {
+		const request = ++researchRevision;
+		if (!enabled) { researchEnabled = false; return; }
+		try {
+			const page = await listResearchMissions(undefined, null, 1);
+			if (request !== researchRevision) return;
+			researchEnabled = page.enabled && page.capability.coordination_policy === true;
+			if (researchEnabled) await pilot?.refresh();
+		} catch {
+			if (request === researchRevision) researchEnabled = false;
+		}
+	}
 
 	const dispatch = createEventDispatcher<{ count: number | null }>();
 
@@ -25,7 +49,7 @@
 	let message: string | null = null;
 	let busyId: number | null = null;
 	let open = new Set<number>();
-	let denyPickerId: number | null = null;
+	let denyReview: ApprovalRecord | null = null;
 	let goLive: ApprovalRecord | null = null;
 	let goLiveError: string | null = null;
 
@@ -33,20 +57,47 @@
 	let revision = 0;
 	let loading = false;
 	let checkedAt = Date.now();
+	const resolved = new Map<number, ApprovalRecord>();
 
 	function expired(a: ApprovalRecord, now: number) {
 		return Boolean(a.expires_at) && !(Date.parse(a.expires_at ?? '') > now);
 	}
 
+	function sameRequest(row: ApprovalRecord, a: ApprovalRecord): boolean {
+		return row.id === a.id && row.created_at === a.created_at && row.updated_at === a.updated_at
+			&& row.approval_type === a.approval_type && row.requested_status === a.requested_status
+			&& row.target_type === a.target_type && row.target_id === a.target_id
+			&& row.actor === a.actor && row.owner === a.owner && row.reason === a.reason
+			&& row.expires_at === a.expires_at && needsGoLive(row) === needsGoLive(a);
+	}
+
 	function current(a: ApprovalRecord, rows = approvals) {
 		return rows.some((row) =>
-			row.id === a.id && row.status === 'pending_approval' && row.updated_at === a.updated_at
-			&& row.approval_type === a.approval_type && row.requested_status === a.requested_status
-			&& row.target_id === a.target_id && row.expires_at === a.expires_at && !expired(row, Date.now())
+			row.status === 'pending_approval' && sameRequest(row, a) && !expired(row, Date.now())
 		);
 	}
 
+	function accessDenied(error: unknown): boolean {
+		return error instanceof ApiError && [401, 403].includes(error.status);
+	}
+
+	function clearPrivateDecisions(): void {
+		resolved.clear();
+		approvals = [];
+		open = new Set();
+		focused = null;
+		denyReview = null;
+		goLive = null;
+		goLiveError = null;
+		message = null;
+	}
+
+	function publishCount(): void {
+		dispatch('count', loadError ? null : approvals.filter((row) => !expired(row, checkedAt)).length);
+	}
+
 	export async function refresh(): Promise<void> {
+		if (!mounted) return;
 		const request = ++revision;
 		loading = true;
 		try {
@@ -60,22 +111,31 @@
 				if (page.length < 100) break;
 				if (rows.size === before) throw new Error('Pending requests changed during loading. Refresh decisions.');
 			}
+			// Only the complete read can retire a suppression. A restored
+			// profile can later return the same ID for a pending request.
+			for (const [id, acknowledged] of resolved) {
+				const row = rows.get(id);
+				if (row && sameRequest(row, acknowledged)) rows.delete(id);
+				else resolved.delete(id);
+			}
 			approvals = Array.from(rows.values());
 			checkedAt = Date.now();
 			loadError = null;
-			dispatch('count', approvals.filter((row) => !expired(row, checkedAt)).length);
+			publishCount();
 		} catch (e) {
 			if (request !== revision) return;
-			dispatch('count', null);
+			if (accessDenied(e)) clearPrivateDecisions();
 			loadError = e instanceof Error ? e.message : 'Could not load decisions.';
+			publishCount();
 		} finally {
 			if (request === revision) {
 				if (busyId === null && goLive && (loadError || !current(goLive))) {
 					goLive = null;
 					error = 'This request changed or could not be verified. Review the updated list before confirming.';
 				}
-				if (denyPickerId !== null && (loadError || !approvals.some((row) => row.id === denyPickerId && !expired(row, checkedAt)))) {
-					denyPickerId = null;
+				if (denyReview && (loadError || !current(denyReview))) {
+					denyReview = null;
+					error = 'This request changed or could not be verified. Review the updated list before confirming.';
 				}
 				loading = false;
 				loaded = true;
@@ -96,13 +156,14 @@
 	}
 
 	onMount(() => {
+		mounted = true;
 		void refresh();
 		const updates = createRealtimeRefresh(refresh, {
 			seeded: true, fallbackMs: 45_000, pollWhenWsOfflineOnly: false,
 			wsEvents: ['approval_created', 'approval_resolved'],
 		});
 		updates.start();
-		return () => { revision++; updates.stop(); };
+		return () => { mounted = false; revision++; researchRevision++; updates.stop(); };
 	});
 
 	function isDethrone(a: ApprovalRecord): boolean {
@@ -148,7 +209,7 @@
 		reason?: string,
 		extra: Record<string, unknown> = {},
 	): Promise<boolean> {
-		if (busyId !== null || loadError) return false;
+		if (!mounted || busyId !== null || loading || loadError) return false;
 		if (!current(a)) {
 			goLive = null;
 			error = 'This request changed or expired. Review the updated list before confirming.';
@@ -161,17 +222,31 @@
 		try {
 			const body = { actor: 'operator', reason: reason || `Operator ${action === 'approve' ? 'approved' : 'denied'} from Needs you`, ...extra };
 			const result = action === 'approve' ? await approveApproval(a.id, body) : await denyApproval(a.id, body);
-			if (result.ok === false || (result.approval_id != null && result.approval_id !== a.id)) {
+			const expected = action === 'approve' ? 'approved' : 'denied';
+			if (result?.ok !== true || result.approval_id !== a.id || result.status !== expected) {
 				throw new Error('The server did not confirm this decision. Review the updated list before retrying.');
 			}
+			triggerHeartbeat();
+			if (!mounted) return true;
+			resolved.set(a.id, a);
+			approvals = approvals.filter((row) => !sameRequest(row, a));
+			publishCount();
+			if (goLive?.id === a.id) goLive = null;
 			message = a.approval_type === 'strategy_live_graduation_recommendation' && action === 'approve'
 				? 'Agreement recorded. Trading permissions and position limits are unchanged.'
 				: `${friendlyTitle(a.approval_type)}${a.target_id ? ` for ${a.target_id}` : ''}: ${action === 'approve' ? approveLabel(a).replace('…', '').toLowerCase() : denyLabel(a).toLowerCase()}.`;
 			await refresh();
 			return true;
 		} catch (e) {
+			if (!mounted) return false;
 			const text = e instanceof Error ? e.message : `Could not ${action} #${a.id}.`;
+			if (accessDenied(e)) {
+				clearPrivateDecisions();
+				loadError = text;
+				publishCount();
+			}
 			await refresh();
+			if (!mounted) return false;
 			if (goLive && !loadError && current(goLive)) goLiveError = text;
 			else {
 				goLive = null;
@@ -195,10 +270,17 @@
 	function onDeny(a: ApprovalRecord): void {
 		// Denying a strategy move arms an escalating cooldown, so it takes a reason.
 		if (isStrategyLifecycleType(a.approval_type)) {
-			denyPickerId = denyPickerId === a.id ? null : a.id;
+			denyReview = denyReview?.id === a.id ? null : a;
 			return;
 		}
 		void decide(a, 'deny');
+	}
+
+	function confirmDeny(reason: string): void {
+		if (!denyReview || busyId !== null || loading || loadError) return;
+		const reviewed = denyReview;
+		denyReview = null;
+		void decide(reviewed, 'deny', reason);
 	}
 
 	async function confirmGoLive(ceilingUsd: number): Promise<void> {
@@ -234,7 +316,10 @@
 		{#if message}
 			<p class="m-0 border-b border-sc-line px-3.5 py-2 text-[12px] text-sc-ink2" data-testid="decisions-message">{message}</p>
 		{/if}
-		{#if approvals.length === 0 && !loadError}
+		{#if researchLink && researchEnabled}
+			<ResearchCoordination bind:this={pilot} decisionsOnly onDenied={() => researchEnabled = false} />
+		{/if}
+		{#if approvals.length === 0 && !loadError && !researchEnabled}
 			<p class="m-0 px-3.5 py-3 text-[12px] text-sc-ink3">No pending decisions. New requests from agents will appear here.</p>
 		{:else if approvals.length > 0}
 			<ul class="m-0 list-none divide-y divide-sc-line p-0">
@@ -260,34 +345,35 @@
 								<button
 									type="button"
 									class="rounded border border-[#7fb2ff]/45 px-2 py-0.5 text-[11px] text-[#a9cbff] hover:border-[#7fb2ff] hover:bg-[#7fb2ff]/10 disabled:opacity-50"
-									disabled={busyId !== null || Boolean(loadError) || expired(a, checkedAt)}
+									disabled={busyId !== null || loading || Boolean(loadError) || expired(a, checkedAt)}
 									data-testid="decision-approve"
 									on:click={() => onApprove(a)}
 								>{busyId === a.id ? 'Working…' : approveLabel(a)}</button>
 								<button
 									type="button"
 									class="rounded border border-sc-line2 px-2 py-0.5 text-[11px] text-sc-ink2 hover:border-sc-ink hover:text-sc-ink disabled:opacity-50"
-									disabled={busyId !== null || Boolean(loadError) || expired(a, checkedAt)}
+									disabled={busyId !== null || loading || Boolean(loadError) || expired(a, checkedAt)}
 									data-testid="decision-deny"
 									on:click={() => onDeny(a)}
 								>{denyLabel(a)}</button>
 							</div>
 						</div>
-						{#if denyPickerId === a.id}
+						{#if denyReview?.id === a.id}
 							<div class="mt-2">
 								<DenyReasonPicker
-									busy={busyId === a.id}
-									on:confirm={(event) => { denyPickerId = null; void decide(a, 'deny', event.detail.reason); }}
-									on:cancel={() => (denyPickerId = null)}
+									busy={busyId !== null || loading || Boolean(loadError)}
+									on:confirm={(event) => confirmDeny(event.detail.reason)}
+									on:cancel={() => (denyReview = null)}
 								/>
 							</div>
 						{/if}
 						{#if open.has(a.id)}
+							{@const renderer = payloadRenderer(a.approval_type)}
 							<div class="mt-2 text-xs">
 								{#if a.approval_type === 'skill_update_proposal' && a.payload && typeof a.payload === 'object'}
 									<SkillUpdateProposalCard payload={a.payload} />
-								{:else if payloadRenderer(a.approval_type) && a.payload && typeof a.payload === 'object'}
-									<svelte:component this={payloadRenderer(a.approval_type)} approval={a} />
+								{:else if renderer && (a.linked_task || (a.payload && typeof a.payload === 'object'))}
+									<svelte:component this={renderer} approval={a} />
 								{:else}
 									<pre class="max-h-40 overflow-auto whitespace-pre-wrap rounded-md border border-sc-line bg-sc-bg p-2 text-[11px] text-sc-ink2">{JSON.stringify(a.payload ?? {}, null, 2)}</pre>
 								{/if}
@@ -306,7 +392,7 @@
 {#if goLive}
 	<GoLiveApprovalDialog
 		approval={goLive}
-		busy={busyId === goLive.id}
+		busy={busyId === goLive.id || loading}
 		errorMessage={goLiveError}
 		on:cancel={() => (goLive = null)}
 		on:confirm={(event) => void confirmGoLive(event.detail.ceilingUsd)}

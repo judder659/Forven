@@ -49,3 +49,20 @@ def install_schema(conn: sqlite3.Connection) -> None:
                 CREATE TRIGGER IF NOT EXISTS {table}_deny_{operation} BEFORE {operation} ON {table}
                 BEGIN SELECT RAISE(ABORT,'Research history is append-only'); END
             """)
+
+
+def install_corrections(conn: sqlite3.Connection) -> None:
+    """An operator flag concerns one immutable version. It grants no review authority."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS research_finding_corrections (
+            finding_id TEXT PRIMARY KEY NOT NULL REFERENCES research_findings(id),
+            reason TEXT NOT NULL CHECK(reason IN ('measurement','scope','source')),
+            created_at TEXT NOT NULL
+        )
+    """)
+    for operation in ("UPDATE", "DELETE"):
+        conn.execute(f"""
+            CREATE TRIGGER IF NOT EXISTS research_finding_corrections_deny_{operation}
+            BEFORE {operation} ON research_finding_corrections
+            BEGIN SELECT RAISE(ABORT,'Research corrections are append-only'); END
+        """)

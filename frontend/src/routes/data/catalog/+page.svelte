@@ -302,10 +302,10 @@
 
 <svelte:head><title>Data · Catalog | Forven</title></svelte:head>
 
-<div class="flex h-full min-h-0 flex-col gap-2 p-4 pb-3">
+<div class="data-grid flex h-full min-h-0 flex-col gap-3">
 	<!-- Search, views, sort and columns -->
-	<div class="flex flex-wrap items-center gap-2">
-		<div class="relative">
+	<div class="data-filters flex flex-wrap items-center gap-2">
+		<div class="relative max-w-full">
 			<input bind:this={searchInput} bind:value={searchText} on:input={onSearch} on:keydown={onSearchKey} type="search"
 				placeholder="Symbol or alias (BTC, btcusdt, BTC/USDT)" aria-label="Search the catalog" spellcheck="false"
 				class="rounded-md w-72 border border-sc-line2 bg-sc-bg py-1 pl-2 pr-7 font-mono text-[12px] text-sc-ink outline-none placeholder:text-sc-ink4 focus:border-sc-ink" />
@@ -335,7 +335,7 @@
 					class="rounded-md border border-dashed border-sc-line2 px-2 py-1 text-[12px] text-sc-ink3 hover:border-sc-line2 hover:text-sc-ink">+ Save view</button>
 			{/if}
 		</div>
-		<div class="ml-auto flex items-center gap-1.5">
+		<div class="ml-auto flex flex-wrap items-center gap-1.5">
 			<label class="sr-only" for="dm-sort">Sort by</label>
 			<select id="dm-sort" value={filters.sort} on:change={(e) => setFilters({ ...filters, sort: e.currentTarget.value as SortKey, order: defaultOrder(e.currentTarget.value as SortKey) })}
 				class="rounded-md border border-sc-line2 bg-sc-bg px-1.5 py-1 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink outline-none focus:border-sc-ink">
@@ -351,7 +351,7 @@
 	</div>
 
 	<!-- Filters -->
-	<div class="flex flex-wrap items-center gap-1.5">
+	<div class="data-filters flex flex-wrap items-center gap-1.5">
 		{#each ['tier', 'state', 'stream', 'timeframe', 'venue', 'asset_class'] as key (key)}
 			{@const facet = key as FacetKey}
 			<ChoiceMenu label={FACET_LABEL[facet]} items={facetItems(facet, facets?.[facet])} selected={filters[facet]}
@@ -361,9 +361,9 @@
 			<button type="button" on:click={() => { searchText = ''; setFilters({ ...EMPTY_FILTERS, sort: filters.sort, order: filters.order }); }}
 				class="px-1.5 text-[12px] text-sc-ink3 hover:text-sc-ink">Clear filters</button>
 		{/if}
-		<span class="ml-auto text-[10px] text-sc-ink3" aria-live="polite">
+		<span class="ml-auto text-[12px] text-sc-ink3" aria-live="polite">
 			{#if state.status === 'ready'}
-				<span class="font-mono tabular-nums text-sc-ink2">{formatCount(fullTotal)}</span> {fullTotal === 1 ? 'series' : 'series'}
+				<span class="font-mono tabular-nums text-sc-ink2">{formatCount(fullTotal)}</span> series
 				{#if loadingMore}· loading {formatCount(rows.length)} of {formatCount(total)}…{/if}
 				{#if fullTotal > MAX_ROWS}· showing the first {formatCount(MAX_ROWS)}; narrow the filters{/if}
 				{#if generatedAt}· as of {formatRelative(generatedAt, $clock)}{/if}
@@ -413,7 +413,7 @@
 	{:else if state.status === 'ready'}
 		<CatalogTable {rows} {total} {columns} selected={selectedIds} sort={filters.sort} order={filters.order} {resetToken}
 			on:open={openRow} on:toggle={toggle} on:sort={(e) => setSort(e.detail)} on:selectAll={selectAll} on:clearSelection={clearSelection} />
-		<p class="shrink-0 text-[10px] text-sc-ink3">
+		<p class="shrink-0 text-[12px] text-sc-ink3">
 			↑↓ move · Enter opens · Space selects · Shift-click selects a range · Ctrl+A selects all loaded · Esc clears · / search. Dates are UTC.
 		</p>
 		{#if state.error}<p class="text-[10px] text-amber-500/80" role="status">Refresh failed ({state.error}); showing the last results.</p>{/if}

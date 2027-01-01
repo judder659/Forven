@@ -255,12 +255,14 @@ describe('schedules', () => {
 	});
 
 	it('never hides a failure and treats an OK run’s message as a note', () => {
-		expect(jobHealth({ enabled: true, last_status: 'error', last_run_at: iso(4) }).key).toBe('failing');
+		for (const status of ['error', ' failed ', 'TIMEOUT']) {
+			expect(jobHealth({ enabled: true, last_status: status, last_run_at: iso(4) }).key).toBe('failing');
+			expect(jobNote({ last_status: status, last_error: 'Job execution failed' })).toBe('');
+		}
 		expect(jobHealth({ enabled: false, last_status: 'error', last_run_at: iso(4) }).key).toBe('off');
 		expect(jobHealth({ enabled: true, last_status: 'ok', last_run_at: iso(4), running_since: iso(1) }).key).toBe('running');
 		expect(jobHealth({ enabled: true, last_status: null, last_run_at: null }).key).toBe('never');
 		expect(jobNote({ last_status: 'ok', last_error: '0 eligible of 18 scanned' })).toBe('0 eligible of 18 scanned');
-		expect(jobNote({ last_status: 'error', last_error: 'Job execution timed out' })).toBe('');
 	});
 });
 
@@ -279,6 +281,23 @@ describe('run actions', () => {
 		const result = await forEachRun([1, 2, 3], (id) => dismissAgentRun(id));
 		expect(result.ok).toBe(2);
 		expect(result.failed).toEqual([{ id: 2, error: '409: No safe checkpoint' }]);
+		vi.doUnmock('$lib/api/core');
+	});
+
+	it('requires confirmations for agent state changes and bulk run results', async () => {
+		vi.resetModules();
+		const fetchApi = vi.fn()
+			.mockResolvedValueOnce({ id: 'brain', enabled: 0 })
+			.mockResolvedValueOnce({ id: 'brain', enabled: true });
+		vi.doMock('$lib/api/core', () => ({ fetchApi }));
+		const { setAgentEnabled, forEachRun } = await import('$lib/api/agentsHub');
+		await expect(setAgentEnabled('brain', false)).resolves.toBeUndefined();
+		await expect(setAgentEnabled('brain', false)).rejects.toThrow('did not confirm the agent state');
+		const results = new Map<number, unknown>([[1, { ok: true }], [2, { ok: false, error: 'No checkpoint' }]]);
+		const result = await forEachRun([1, 2, 3], id => Promise.resolve(results.get(id)), 1);
+		expect(result).toEqual({ ok: 1, failed: [
+			{ id: 2, error: 'No checkpoint' }, { id: 3, error: 'The server did not confirm this action.' },
+		] });
 		vi.doUnmock('$lib/api/core');
 	});
 });

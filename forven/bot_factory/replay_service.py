@@ -588,9 +588,9 @@ def api_list_arenas(limit: int = 10) -> list[dict]:
     with get_db() as conn:
         rows = conn.execute(
             """SELECT arena_id, MIN(created_at) AS created_at, MIN(window_start) AS window_start,
-                      MIN(window_end) AS window_end, COUNT(*) AS bots
+                      MIN(window_end) AS window_end, COUNT(*) AS bots, SUM(status = 'running') AS running
                  FROM bot_replays WHERE arena_id IS NOT NULL
-             GROUP BY arena_id ORDER BY created_at DESC LIMIT ?""",
+             GROUP BY arena_id ORDER BY (running > 0) DESC, created_at DESC, arena_id DESC LIMIT ?""",
             (int(limit),),
         ).fetchall()
     return [dict(r) | {"id": r["arena_id"]} for r in rows]

@@ -314,6 +314,7 @@ def close_trade_record(
         if reconcile_guard is not None and not reconcile_guard(conn, trade):
             return None
         signal_data = parse_trade_signal_data(trade.get("signal_data"))
+        original_signal = dict(signal_data)
         claim = signal_data.get(maker_close.KEY)
         if expected_close_client_id is not None and (
             not isinstance(claim, dict) or claim.get("client_id") != expected_close_client_id
@@ -368,6 +369,21 @@ def close_trade_record(
             conn.execute("UPDATE trades SET exit_slippage_bps=NULL, exit_lag_bps=NULL WHERE id=?", (normalized_trade_id,))
         if isinstance(extra_signal_data, dict) and extra_signal_data:
             signal_data.update(extra_signal_data)
+        # Preserve both sides of identifier changes, including manual and
+        # emergency closes. This log has no settlement authority.
+        if trade.get("execution_type") == "live":
+            history = original_signal.get("fill_order_history")
+            history = list(history) if isinstance(history, list) else []
+            for source in (original_signal, signal_data):
+                for kind in ("entry", "exit"):
+                    identifier = source.get(kind + "_exchange_order_id")
+                    client = source.get(kind + "_exchange_client_order_id")
+                    if identifier or client:
+                        item = {"kind": kind, "order_id": identifier, "client_id": client}
+                        if item not in history:
+                            history.append(item)
+            if history:
+                signal_data["fill_order_history"] = history
         if "pending_maker_close" in signal_data:
             signal_data["last_maker_close"] = signal_data.pop("pending_maker_close")
         for stale_key in (

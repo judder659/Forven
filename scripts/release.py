@@ -56,6 +56,10 @@ FIX_WORDS = re.compile(
     re.IGNORECASE,
 )
 SECTIONS = ("New", "Fixes", "Safety")
+_APSW_UPGRADE = (
+    "Before updating, back up your profile and follow docs/UPGRADE.md. "
+    "Installations without APSW need a fresh Python environment for verified database snapshots."
+)
 
 CI_WORKFLOW = "ci.yml"
 WINDOWS_WORKFLOW = "windows-full.yml"
@@ -139,13 +143,17 @@ def tag_message(version: str, grouped: dict[str, list[str]], urgent: bool) -> st
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _needs_maintenance(version: str, grouped: dict[str, list[str]]) -> bool:
+    return version == "1.0.0" or _APSW_UPGRADE in grouped.get("Safety", [])
+
+
 def release_markdown(
     version: str, grouped: dict[str, list[str]], urgent: bool, *, announcement: str | None = None,
 ) -> str:
     lines: list[str] = []
-    if version == "1.0.0":
+    if _needs_maintenance(version, grouped):
         lines.append("**Before upgrading**, follow the [maintenance and backup guide]"
-                     "(https://github.com/judder659/Forven/blob/v1.0.0/docs/UPGRADE.md). "
+                     f"(https://github.com/judder659/Forven/blob/v{version}/docs/UPGRADE.md). "
                      "Use a fresh environment and verify the restore before restarting.\n")
     if urgent:
         lines += ["**Urgent update.** Install it as soon as you can.", ""]
@@ -159,7 +167,7 @@ def release_markdown(
             lines.append("")
     if announcement is not None:
         lines.append("</details>")
-    if version != "1.0.0":
+    if not _needs_maintenance(version, grouped):
         lines.append("Update from the pill in Forven's top bar, or Settings > System > Updates.")
     return "\n".join(lines)
 
@@ -198,8 +206,8 @@ def discord_payload(
                 "url": url,
                 "description": description,
                 "color": 0xF59E0B if urgent else 0x34D399,
-                "footer": {"text": ("Read the 1.0.0 upgrade guide and back up before updating."
-                                    if version == "1.0.0" else "Update from the pill in Forven's top bar")},
+                "footer": {"text": (f"Read the {version} upgrade guide and back up before updating."
+                                    if _needs_maintenance(version, grouped) else "Update from the pill in Forven's top bar")},
             }
         ],
     }
@@ -413,6 +421,11 @@ def _declared_version(sha: str) -> str:
     return tomllib.loads(git("show", f"{sha}:pyproject.toml"))["project"]["version"]
 
 
+def _requires_apsw(ref: str) -> bool:
+    project = tomllib.loads(git("show", f"{ref}:pyproject.toml"))["project"]
+    return any(re.match(r"^apsw(?![\w.-])", spec.strip(), re.IGNORECASE) for spec in project.get("dependencies", []))
+
+
 def _aligned_major(sha: str, version: str) -> bool:
     package = json.loads(git("show", f"{sha}:frontend/package.json"))
     lock = json.loads(git("show", f"{sha}:frontend/package-lock.json"))
@@ -571,6 +584,10 @@ def main(argv: list[str] | None = None) -> int:
         print("Using notes written by the AI model from the merged PRs")
     else:
         grouped = group_titles([title for title, _ in prs])
+    # An older updater reads the tag before it can load the new code. A stock
+    # environment without APSW will refuse this update at preflight.
+    if previous_tag and _requires_apsw(sha) and not _requires_apsw(previous_tag):
+        grouped["Safety"] = [_APSW_UPGRADE, *grouped.get("Safety", [])]
     message = tag_message(version, grouped, urgent)
     print(f"Releasing v{version} at {sha[:9]} (previous: {previous_tag or 'none'})\n")
     print(message)

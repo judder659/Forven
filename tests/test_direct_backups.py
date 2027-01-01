@@ -12,6 +12,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -205,17 +206,47 @@ def test_failed_copy_never_replaces_good_backup_or_dispatches_cleanup(
         assert report["state"] == "error" and report["verified_at"] == verified
 
 
-def test_stream_rejects_wrong_page_order_and_extra_bytes() -> None:
+def test_stream_requires_successful_check_after_last_page() -> None:
     page = b"SQLite format 3\0\x02\x00".ljust(512, b"x")
     encoded = page.hex().encode()
+    valid = b"1|" + encoded + b"\n"
+    assert list(snapshot._blocks(io.BytesIO(valid + b"ok\n"), 512, 1)) == [page]
     for corrupt in (
-        b"2|" + encoded,
-        b"1|" + encoded[:-1],
-        b"1|" + encoded + b"\n2|bad",
-        b"1|" + b"0" * 1024,
+        b"2|" + encoded + b"\nok\n",
+        b"1|" + encoded[:-1] + b"\nok\n",
+        b"1|" + b"0" * 1024 + b"\nok\n",
+        valid,
+        valid + b"CHECK constraint failed\n",
+        valid + b"ok\nextra",
     ):
         with pytest.raises(codec.ArchiveError):
             list(snapshot._blocks(io.BytesIO(corrupt), 512, 1))
+
+
+def test_failed_final_check_blocks_upgrade_and_discards_pending_archive(
+    drive: Path, forven_db: Path,
+) -> None:
+    with closing(sqlite3.connect(forven_db)) as conn:
+        conn.execute("CREATE TABLE invalid_data (n INTEGER)")
+        page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name='invalid_data'").fetchone()[0]
+        width = conn.execute("PRAGMA page_size").fetchone()[0]
+        conn.execute("DELETE FROM schema_migrations WHERE name='2026_12_portfolio_evidence_v2'")
+        conn.commit()
+        assert conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    # Damage only the unused test table's page. The schema and all pages
+    # can still be streamed, but the final SQLite check must reject it.
+    with forven_db.open("r+b") as file:
+        file.seek((page - 1) * width)
+        file.write(b"\x00")
+    with pytest.raises(RuntimeError, match="failed its SQLite checks"):
+        db.init_db()
+    with closing(sqlite3.connect(forven_db)) as conn:
+        assert not conn.execute(
+            "SELECT 1 FROM schema_migrations WHERE name='2026_12_portfolio_evidence_v2'"
+        ).fetchone()
+    assert not list(drive.glob("*.fva"))
+    assert not list(drive.glob(".pending-*"))
+    _no_local()
 
 
 def test_wal_reader_released_if_network_writer_stalls(
@@ -261,6 +292,14 @@ def test_manual_requests_and_selected_destinations_stay_local(
         and manual.suffix == alternate.suffix == ".db"
     )
     assert not list(drive.glob("*.fva"))
+
+
+def test_only_large_pre_migration_archives_get_a_longer_bounded_deadline() -> None:
+    source = Mock(spec=Path)
+    for gib, timeout in [(1, 540), (3, 540), (9, 1620), (20, 1800)]:
+        source.lstat.return_value.st_size = gib * 1024**3
+        assert direct._backup_timeout("pre-migration", source) == timeout
+        assert direct._backup_timeout("scheduled", source) == 540
 
 
 def test_stalled_mount_releases_caller_but_blocks_overlapping_work(

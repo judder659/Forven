@@ -93,3 +93,44 @@ def test_failed_queue_transition_cannot_leave_the_mode_changed(forven_db: Path) 
     assert system_pause.is_generation_paused()
     with db.get_db() as conn:
         assert conn.execute("SELECT status FROM agent_tasks WHERE title = 'frozen'").fetchone()[0] == "paused_manual"
+
+
+def test_reviewed_mode_change_checks_version_before_unfreezing_work(forven_db: Path) -> None:
+    from fastapi import HTTPException
+
+    from forven.control_plane.models import SystemModeBody
+    from forven.routers.ops import post_system_mode
+
+    # An operator reads Manual, then another operator changes the mode twice
+    # before the first confirmation reaches the server.
+    first = system_pause.set_system_mode("manual", changed_at="2026-01-01T00:00:00Z")
+    request = SystemModeBody(mode="auto", reviewed={"system_mode": "manual", "system_mode_at": first["system_mode_at"]})
+    system_pause.set_system_mode("semi_auto")
+    latest = system_pause.set_system_mode("manual", changed_at="2026-01-01T00:00:02Z")
+    with db.get_db() as conn:
+        conn.execute(
+            """INSERT INTO agent_tasks(type, status, source, title, description)
+               VALUES ('research', 'paused_manual', 'system', 'held', 'keep this task paused')"""
+        )
+    with pytest.raises(HTTPException) as exc:
+        post_system_mode(request)
+    assert exc.value.status_code == 409
+    assert system_pause.get_system_pause_state()["system_mode_at"] == latest["system_mode_at"]
+    with db.get_db() as conn:
+        assert conn.execute("SELECT status FROM agent_tasks WHERE title='held'").fetchone()[0] == "paused_manual"
+
+
+def test_reviewed_mode_accepts_first_run_and_preserves_legacy_writes(forven_db: Path) -> None:
+    from fastapi import HTTPException
+
+    from forven.control_plane.models import SystemModeBody
+    from forven.routers.ops import post_system_mode
+
+    db.kv_set("system_state", {})
+    review = {"system_mode": "manual", "system_mode_at": None}
+    changed = post_system_mode(SystemModeBody(mode="semi_auto", reviewed=review))
+    assert changed["system_mode"] == "semi_auto"
+    with pytest.raises(HTTPException) as exc:
+        post_system_mode(SystemModeBody(mode="auto", reviewed=review))
+    assert exc.value.status_code == 409
+    assert post_system_mode(SystemModeBody(mode="manual"))["system_mode"] == "manual"

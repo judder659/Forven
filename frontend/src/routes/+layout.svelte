@@ -12,6 +12,8 @@
 	import { onMount, onDestroy, tick } from 'svelte';
 	import { get } from 'svelte/store';
 	import { checkHealth } from '$lib/api';
+	import { ApiError } from '$lib/api/core';
+	import { checkAccess, type DashboardAccess as AccessStatus } from '$lib/api/browserAccess';
 	import DashboardAccess from '$lib/components/DashboardAccess.svelte';
 	import type { LayoutData } from './$types';
 	import { readSettings, refreshSettings, settingsRevision } from '$lib/settings/read';
@@ -21,7 +23,7 @@
 	import { connectForvenWs, disconnectForvenWs, forvenWsConnected } from '$lib/stores/forvenWebSocket';
 	import { startNotificationRouter, stopNotificationRouter } from '$lib/stores/notificationRouter';
 	import { loadNotificationPrefs } from '$lib/stores/notificationPrefs';
-	import { hydrateBackendNotifications } from '$lib/stores/toasts';
+	import { hydrateBackendNotifications, invalidateNotificationConnection } from '$lib/stores/toasts';
 	import { shouldMarkBackendDisconnected } from '$lib/utils/connectionHealth';
 	import Sidebar from '$lib/components/Sidebar.svelte';
 	import GlobalControlStrip from '$lib/components/forven/GlobalControlStrip.svelte';
@@ -46,6 +48,10 @@
 	let noticesOpen = false;
 	let providerWarning = false;
 	let interruptedRuns = false;
+	// Reading comparison history needs no provider. Global service warnings
+	// still apply to other work running on this profile.
+	$: readingHistory = $page.url.pathname === '/agents'
+		&& $page.url.searchParams.get('tab')?.trim().toLowerCase() === 'discoveries';
 	$: noticeCount = Number(providerWarning) + Number(interruptedRuns);
 	$: if (!noticeCount) noticesOpen = false;
 	let connectionStatus = 'checking';
@@ -58,6 +64,26 @@
 	let settingsReadFailed = false;
 	let latestRead = 0;
 	let settingsLoaded: Promise<void> = Promise.resolve();
+	let deniedAccess: AccessStatus | null = null;
+	let checkingAccess = false;
+	let accessCheckStartedAt = -Infinity;
+
+	async function recheckOperatorAccess(minInterval = 0): Promise<void> {
+		const now = Date.now();
+		if (disposed || deniedAccess || checkingAccess || now - accessCheckStartedAt < minInterval) return;
+		checkingAccess = true;
+		accessCheckStartedAt = now;
+		try {
+			const access = await checkAccess();
+			if (!disposed && access && !access.granted) {
+				deniedAccess = access;
+				resetNotificationConnection();
+				stopNotificationRouter();
+			}
+		} finally {
+			checkingAccess = false;
+		}
+	}
 
 	async function reloadWizardSettings(): Promise<void> {
 		const id = ++latestRead;
@@ -68,8 +94,10 @@
 			settingsReadFailed = false;
 			if (!setupChecked && wizardSettings.setup_wizard_completed_at == null) openWizard();
 			setupChecked = true;
-		} catch {
-			if (!disposed && id === latestRead) settingsReadFailed = true;
+		} catch (error) {
+			if (disposed || id !== latestRead) return;
+			settingsReadFailed = true;
+			if (error instanceof ApiError && [401, 403].includes(error.status)) void recheckOperatorAccess();
 		}
 	}
 
@@ -270,17 +298,37 @@
 	let healthFailureCount = 0;
 	let lastHealthyAt = 0;
 	let healthSequence = 0;
+	let healthInFlight = false;
+	let notificationSocketReady = false;
+	let notificationsNeedRefresh = false;
+
+	function notificationSocketConnected() {
+		notificationSocketReady = true;
+	}
+
+	function resetNotificationConnection() {
+		if (notificationsNeedRefresh) return;
+		notificationsNeedRefresh = true;
+		invalidateNotificationConnection();
+	}
 
 	async function attemptHealthCheck() {
 		const seq = ++healthSequence;
+		healthInFlight = true;
 		if (healthRetryTimer !== null) clearTimeout(healthRetryTimer);
 		healthRetryTimer = null;
 		try {
 			const health = await checkHealth();
 			if (disposed || seq !== healthSequence) return;
+			const recovered = connectionStatus === 'disconnected';
 			supervisedPaper = health?.supervised_paper === true && health.mainnet_armed === false;
 			backendConnected.set(true);
-			if (settingsReadFailed) refreshSettings();
+			if (settingsReadFailed || recovered) refreshSettings();
+			if (recovered || notificationsNeedRefresh) {
+				notificationsNeedRefresh = false;
+				void loadNotificationPrefs();
+				void hydrateBackendNotifications();
+			}
 			connectionStatus = 'connected';
 			healthRetryAttempts = 0;
 			healthFailureCount = 0;
@@ -294,6 +342,7 @@
 				consecutiveFailures: healthFailureCount,
 				lastHealthyAt,
 			})) {
+				if (connectionStatus !== 'disconnected') resetNotificationConnection();
 				backendConnected.set(false);
 				connectionStatus = 'disconnected';
 			} else {
@@ -308,12 +357,27 @@
 					attemptHealthCheck();
 				}, delay);
 			}
+		} finally {
+			if (seq === healthSequence) healthInFlight = false;
 		}
+	}
+
+	function handleDisconnect() {
+		if (disposed) return;
+		if (notificationSocketReady) {
+			notificationSocketReady = false;
+			resetNotificationConnection();
+		}
+		if (!healthInFlight && healthRetryTimer === null) void attemptHealthCheck();
+		// The liveness endpoint is public. A failed socket can also mean that
+		// the server restarted with different keys.
+		void recheckOperatorAccess(10_000);
 	}
 
 	function handleReconnect() {
 		// On WS reconnect, re-check health and restart pollers
 		connectionStatus = 'checking';
+		notificationsNeedRefresh = false;
 		attemptHealthCheck();
 		refreshSettings();
 		// The backend may have restarted with switches changed elsewhere.
@@ -332,6 +396,8 @@
 			settingsLoaded = reloadWizardSettings();
 		});
 		if (typeof window !== 'undefined') {
+			window.addEventListener('forven:connected', notificationSocketConnected);
+			window.addEventListener('forven:disconnected', handleDisconnect);
 			window.addEventListener('forven:reconnected', handleReconnect);
 			window.addEventListener('keydown', handleGlobalKeydown);
 		}
@@ -348,6 +414,8 @@
 			healthRetryTimer = null;
 		}
 		if (typeof window !== 'undefined') {
+			window.removeEventListener('forven:connected', notificationSocketConnected);
+			window.removeEventListener('forven:disconnected', handleDisconnect);
 			window.removeEventListener('forven:reconnected', handleReconnect);
 			window.removeEventListener('keydown', handleGlobalKeydown);
 		}
@@ -399,15 +467,22 @@
 						<span>Simulated trades · Held-back tests stay sealed</span>
 					</div>
 				{/if}
-				{#if settingsReadFailed}
+				{#if deniedAccess}
+					<div role="alert" class="flex flex-wrap items-center gap-2 px-3 py-2 text-xs text-amber-300">
+						<span>Dashboard operator access has changed.</span>
+						<button type="button" class="terminal-button" on:click={() => window.location.reload()}>
+							{deniedAccess.configured ? 'Sign in again' : 'Review access keys'}
+						</button>
+					</div>
+				{:else if settingsReadFailed}
 					<div role="alert" class="flex flex-wrap items-center gap-2 px-3 py-2 text-xs text-amber-300">
 						<span>Setup and exchange status are unavailable. Check your connection before trading.</span>
 						<button type="button" class="terminal-button" on:click={refreshWizard}>Retry setup</button>
 					</div>
 				{/if}
-				<RiskDisclaimerBanner armed={!settingsReadFailed && typeof wizardSettings?.mainnet_armed === 'boolean' ? wizardSettings.mainnet_armed : null} />
+				<RiskDisclaimerBanner armed={!deniedAccess && !settingsReadFailed && typeof wizardSettings?.mainnet_armed === 'boolean' ? wizardSettings.mainnet_armed : null} />
 				<UpdateBanner />
-				{#if ['/agents', '/brain'].includes($page.url.pathname) && $page.url.searchParams.get('tab') !== 'providers'}
+				{#if !readingHistory && ['/agents', '/brain'].includes($page.url.pathname) && !['providers', 'health'].includes($page.url.searchParams.get('tab') ?? '')}
 					<AgentProviderBanner />
 				{/if}
 				<ThroughputSuggestionBanner />

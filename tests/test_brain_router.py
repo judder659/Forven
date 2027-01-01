@@ -9,7 +9,12 @@ Asserts:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from collections.abc import Iterator
+from pathlib import Path
+import sqlite3
 
+import pytest
 from fastapi.testclient import TestClient
 
 from forven.api import app
@@ -340,6 +345,64 @@ def test_overview_includes_runtime_status_and_ignores_negated_memory_flags(forve
     assert len(memory_alerts2) == 1
     assert memory_alerts2[0]["severity"] == "critical"
     assert memory_alerts2[0]["href"] == "/brain?tab=memory"
+
+
+def test_overview_does_not_rescan_archived_work_on_every_poll(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.api_domains import brain_console
+
+    with get_db() as conn:
+        conn.execute("INSERT INTO activity_log(level,source,message) VALUES('info','Agent:Brain','Earlier cycle')")
+        conn.execute("""
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000)
+            INSERT INTO activity_log(level,source,message) SELECT 'info','scanner','background' FROM n
+        """)
+        conn.execute("""
+            INSERT INTO agent_tasks(agent_id,assigned_by,type,status)
+            SELECT 'other','operator','research','done' FROM activity_log
+        """)
+        conn.execute("""
+            INSERT INTO agent_tasks(agent_id,assigned_by,type,status,created_at,completed_at)
+            SELECT 'other','brain','review','FAILED',datetime('now','-90 days'),datetime('now','-90 days')
+            FROM activity_log
+        """)
+        conn.execute("""
+            INSERT INTO agent_tasks(agent_id,assigned_by,type,status) VALUES
+                ('brain',NULL,'analysis','BLOCKED'), ('other','brain','review','FAILED'),
+                ('brain',NULL,'analysis','rUnNiNg'),
+                ('other','operator','RECALL','done')
+        """)
+        conn.execute("""
+            INSERT INTO brain_decisions(cycle_id,created_at) SELECT 'C'||id,'2026-01-01' FROM activity_log
+        """)
+        latest = conn.execute("SELECT max(id) FROM brain_decisions").fetchone()[0]
+
+    # Count VM instructions instead of timing the machine. One full historical
+    # scan of the unrelated log alone takes more than this whole read budget.
+    steps = 0
+
+    def count() -> int:
+        nonlocal steps
+        steps += 100
+        return 0
+
+    @contextmanager
+    def traced() -> Iterator[sqlite3.Connection]:
+        with get_db() as conn:
+            conn.set_progress_handler(count, 100)
+            yield conn
+
+    monkeypatch.setattr(brain_console, "get_db", traced)
+    result = brain_console.overview()
+    assert result["stats"]["decisions"] == 3001
+    assert result["status"]["last_cycle"]["id"] == latest
+    assert [row["message"] for row in result["activity"]] == ["Earlier cycle"]
+    assert [row["status"] for row in result["active_tasks"]] == ["rUnNiNg", "BLOCKED", "FAILED"]
+    assert result["stats"]["active_tasks"] == 3
+    assert result["stats"]["recalls"] == 1
+    assert result["stats"]["failed_tasks"] == result["stats"]["blocked_tasks"] == 1
+    assert steps < 12_000
 
 
 def test_run_now_queues_and_deduplicates(forven_db):

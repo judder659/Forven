@@ -349,6 +349,28 @@ def test_polygon_equity_keeps_writing_canonical(lake, monkeypatch):
     assert _stamp(fdata.parquet_path("AAPL", "1d"), b"forven_source") == "polygon"
 
 
+def test_polygon_trims_whole_date_responses_to_an_intraday_range(lake, monkeypatch):
+    import forven.polygon_client as polygon_client
+
+    day = _hour_now() // D * D - 3 * D
+
+    class FakePolygon:
+        def fetch_aggs(self, symbol, timeframe, from_date, to_date):
+            assert from_date == to_date
+            return _frame(day, 24)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(polygon_client, "PolygonClient", FakePolygon)
+    record = fdata.fetch_ohlcv_chunked(
+        "AAPL", "1h", exchange_id="polygon", since_ms=day + 12 * H, until_ms=day + 16 * H - 1,
+    )
+    assert record["bars_fetched"] == 4
+    frame = fdata.load_parquet("AAPL", "1h")
+    assert frame["timestamp"].tolist() == _frame(day + 12 * H, 4)["timestamp"].tolist()
+
+
 def test_venue_saves_carry_synthetic_and_patched_ranges(lake):
     now = _hour_now()
     start = now - 30 * H
@@ -533,6 +555,32 @@ def test_download_job_runs_with_progress_and_the_legacy_run_view(acquire):
         [{"symbol": "BTC/USDT", "timeframe": "1h", "venue": "canonical", "history": {"mode": "days", "days": 50}}]
     )
     assert _wait(again["id"])["result"]["bars_new"] == 0
+
+
+@pytest.mark.parametrize("mode", ["days", "range"])
+def test_delayed_download_respects_its_original_closed_candle_bound(acquire, monkeypatch, mode):
+    from forven.dataeng import jobs
+
+    now = _hour_now()
+    created = now - 3 * D
+    original_end = created - H
+    original_start = created - D
+    monkeypatch.setattr(jobs, "_now_iso", lambda: pd.Timestamp(created, unit="ms", tz="UTC").isoformat())
+    _seed_canonical(start=original_start, count=20)
+    _exchange("binanceusdm", FakeOHLCV(120.0, original_start, now - H))
+    history = {"mode": "days", "days": 1} if mode == "days" else {
+        "mode": "range",
+        "start": pd.Timestamp(original_start, unit="ms", tz="UTC").isoformat(),
+        "end": pd.Timestamp(original_end, unit="ms", tz="UTC").isoformat(),
+    }
+    (job,) = acquire.start_downloads(
+        [{"symbol": "BTC/USDT", "timeframe": "1h", "venue": "canonical", "history": history}]
+    )
+    done = _wait(job["id"])
+    assert done["status"] == "succeeded", done
+    frame = fdata.load_parquet("BTC-USDT", "1h")
+    assert frame["timestamp"].iloc[-1] == pd.Timestamp(original_end, unit="ms", tz="UTC")
+    assert len(frame) == 24 and done["result"]["bars_new"] == 4
 
 
 def test_download_cancel_stops_paging(acquire):

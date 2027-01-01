@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
+	import { resumeWarning } from '$lib/utils/resumableTasks';
 	import { goto } from '$app/navigation';
 	import {
 		getResumableTasks,
@@ -13,6 +14,8 @@
 	let dismissed = false;
 	let loading = false;
 	let error = '';
+	let actionError = '';
+	let destroyed = false;
 	let resumingAll = false;
 	let pollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -20,13 +23,14 @@
 	const SESSION_KEY = 'forven.launch_banner.dismissed';
 
 	async function refresh() {
-		if (dismissed) return;
+		if (dismissed || destroyed || loading) return;
 		loading = true;
 		error = '';
 		try {
 			const res = await getResumableTasks();
-			tasks = res.tasks ?? [];
+			if (!destroyed) tasks = res.tasks ?? [];
 		} catch (err) {
+			tasks = [];
 			error = err instanceof Error ? err.message : 'Failed to check resumable runs.';
 		} finally {
 			loading = false;
@@ -34,18 +38,21 @@
 	}
 
 	async function handleResumeAll() {
-		if (resumingAll || tasks.length === 0) return;
+		if (loading || resumingAll || needsReview || tasks.length === 0) return;
 		resumingAll = true;
-		error = '';
+		actionError = '';
+		const failures: string[] = [];
 		try {
 			for (const t of tasks) {
+				if (destroyed) break;
 				try {
 					await resumeTask(t.id);
 				} catch (err) {
-					error = err instanceof Error ? err.message : 'Resume failed for one or more tasks.';
+					failures.push(`${t.display_id ?? '#' + t.id} — ${err instanceof Error ? err.message : 'Resume failed.'}`);
 				}
 			}
 			await refresh();
+			actionError = failures.join(' · ');
 		} finally {
 			resumingAll = false;
 		}
@@ -72,18 +79,20 @@
 		}
 		void refresh();
 		pollTimer = setInterval(() => {
-			void refresh();
+			if (!resumingAll) void refresh();
 		}, POLL_MS);
 	});
 
 	onDestroy(() => {
+		destroyed = true;
 		if (pollTimer !== null) {
 			clearInterval(pollTimer);
 			pollTimer = null;
 		}
 	});
 
-	$: visible = !dismissed && tasks.length > 0;
+	$: needsReview = tasks.some(task => Boolean(resumeWarning(task)));
+	$: visible = !dismissed && (tasks.length > 0 || Boolean(actionError));
 	$: countLabel = tasks.length === 1 ? '1 interrupted run' : `${tasks.length} interrupted runs`;
 </script>
 
@@ -98,7 +107,7 @@
 			</svg>
 			<div class="min-w-0">
 				<div class="text-xs font-medium">
-					{countLabel}
+					{tasks.length ? countLabel : 'Review interrupted runs'}{needsReview ? ' · Review individually' : ''}
 				</div>
 			</div>
 		</div>
@@ -106,8 +115,8 @@
 			<button
 				type="button"
 				class="rounded-md text-[11px] border border-sc-line2 text-sc-ink2 px-2.5 py-1 hover:bg-yellow-500/10 transition-colors disabled:opacity-60"
-				title="Re-queue interrupted tasks from the previous session" on:click={handleResumeAll}
-				disabled={resumingAll || loading}
+				title={needsReview ? 'Review these runs individually in Diagnostics' : 'Re-queue interrupted tasks from the previous session'} on:click={handleResumeAll}
+				disabled={resumingAll || loading || needsReview || !tasks.length}
 			>
 				{resumingAll ? 'Resuming…' : 'Resume all'}
 			</button>
@@ -128,9 +137,9 @@
 			</button>
 		</div>
 	</div>
-	{#if error}
-		<div class="border-b border-red-900 bg-red-500/5 text-red-400 px-4 py-1.5 text-[11px]">
-			{error}
+	{#if actionError || error}
+		<div role="alert" class="border-b border-red-900 bg-red-500/5 text-red-400 px-4 py-1.5 text-[11px]">
+			{actionError} {error}
 		</div>
 	{/if}
 {/if}

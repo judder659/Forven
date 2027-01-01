@@ -22,7 +22,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal, NamedTuple, get_args
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, get_args
 
 import psutil
 
@@ -31,11 +31,15 @@ from forven.engine_provenance import BACKTEST_ENGINE_VERSION
 from forven.gauntlet.worker import owner_is_alive, process_owner, spare_slot
 from forven.research_holdout import HoldoutConfigurationError, UNREADABLE_POLICY, protected_cutoff
 from forven.strategies.execution_contract import contract_error
+from forven.system_mode_state import MODE_MANUAL, read_system_mode
 from forven.transition_evidence import (
     VALIDATION_PENDING_STATUSES, VISIBLE_BASELINE_SQL, VISIBLE_EVIDENCE_SQL,
     evidence_timestamp, execution_profile_trials, is_nonresult_validation_row, result_object, validation_artifacts,
     validation_job_status, validation_placeholder_current,
 )
+
+if TYPE_CHECKING:
+    from forven.gauntlet.peer_replay import PeerReplay
 
 log = logging.getLogger(__name__)
 PaperRevalidationStatus = Literal["queued", "running", "retry", "held", "passed"]
@@ -217,7 +221,7 @@ def _retry_token(row: sqlite3.Row, settings: _RetrySettings | None) -> str | Non
     return _fingerprint(binding)
 
 
-def _item(row: sqlite3.Row, settings: _RetrySettings | None) -> dict[str, Any]:
+def _item(row: sqlite3.Row, settings: _RetrySettings | None, *, manual: bool) -> dict[str, Any]:
     code = row["reason_code"] if row["reason_code"] in _CODES else "runtime"
     message, action = _CODES[code]
     token = _retry_token(row, settings)
@@ -226,8 +230,12 @@ def _item(row: sqlite3.Row, settings: _RetrySettings | None) -> dict[str, Any]:
     if token and _needs_cutoff_review(row) and settings:
         prefix = "" if code == "holdout_configuration" else f"{action} "
         action = f"{prefix}Review the restored cutoff of {settings.saved_cutoff} UTC before rechecking in paper."
+    paused = manual and row["status"] in {"queued", "retry"}
+    if paused:
+        action = "Manual mode pauses automatic paper rechecks. Review System mode in Settings → Automation."
     return {
         **{key: row[key] for key in ("strategy_id", "status", "attempts", "next_attempt_at", "updated_at", "result_id")},
+        "automatic_paused": paused,
         "reason_code": code, "message": message, "action": action, "retry_token": token,
     }
 
@@ -240,8 +248,9 @@ def state_by_strategy(
         return {}
     where = " AND q.strategy_id=:sid" if strategy_id is not None else ""
     settings = _retry_settings(conn)
+    manual = read_system_mode(conn) == MODE_MANUAL
     rows = conn.execute(_REVIEW + _ACTIVE + where, {"engine": BACKTEST_ENGINE_VERSION, "sid": strategy_id})
-    return {row["strategy_id"]: _item(row, settings) for row in rows}
+    return {row["strategy_id"]: _item(row, settings, manual=manual) for row in rows}
 
 
 def overview(
@@ -258,8 +267,9 @@ def overview(
             counts[row["status"]] = row["n"]
         where = " AND q.status=:status" if status else ""
         settings = _retry_settings(conn)
+        manual = read_system_mode(conn) == MODE_MANUAL
         rows = conn.execute(_REVIEW + _ACTIVE + where + _ORDER + " LIMIT :limit OFFSET :offset", args)
-        items = [_item(row, settings) for row in rows]
+        items = [_item(row, settings, manual=manual) for row in rows]
     total = sum(counts.values())
     return {"engine_version": BACKTEST_ENGINE_VERSION, "counts": counts, "total": total,
             "filtered_total": counts[status] if status else total, "items": items}
@@ -489,7 +499,7 @@ def _position_open(conn: sqlite3.Connection, sid: str) -> bool:
     ).fetchone() is not None
 
 
-def claim_next(conn: sqlite3.Connection, *, pass_id: str | None = None) -> dict | None:
+def claim_next(conn: sqlite3.Connection, *, pass_id: str | None = None, scheduled: bool = False) -> dict | None:
     """Only two workers from the same locked pass may share a profile."""
     engine = BACKTEST_ENGINE_VERSION
     now = _now().isoformat()
@@ -498,6 +508,11 @@ def claim_next(conn: sqlite3.Connection, *, pass_id: str | None = None) -> dict 
         owner["pass_id"] = pass_id
     peers = 0
     conn.execute("BEGIN IMMEDIATE")
+    # A mode change and a new claim use the same writer lock. An already
+    # claimed replay can finish, even when another claim is now prohibited.
+    if scheduled and read_system_mode(conn) == MODE_MANUAL:
+        conn.rollback()
+        return None
     for row in conn.execute(
         "SELECT * FROM paper_engine_revalidation WHERE status='running' AND engine_version=?", (engine,),
     ).fetchall():
@@ -953,7 +968,7 @@ def replay_activity(conn: sqlite3.Connection, strategy_id: str) -> tuple[datetim
     return (resumed, gap) if gap else None
 
 
-def _run_isolated(inputs: dict, source: str, data_dir: Path) -> dict:
+def _run_isolated(inputs: dict, source: str, data_dir: Path, retain_to: Path | None = None) -> dict:
     """Use the installed interpreter, a clean home, and only local market history."""
     with TemporaryDirectory(prefix="forven-paper-check-") as directory:
         home = Path(directory).resolve()
@@ -999,15 +1014,28 @@ def _run_isolated(inputs: dict, source: str, data_dir: Path) -> dict:
             return {"reason_code": "runtime"}
         if code or not response.is_file() or response.stat().st_size > 1024 * 1024:
             return {"reason_code": "runtime"}
-        return result_object(response.read_text(encoding="utf-8")) or {"reason_code": "runtime"}
+        proof = result_object(response.read_text(encoding="utf-8")) or {"reason_code": "runtime"}
+        if retain_to is not None and proof.get("reason_code") in ("comparison", "passed") and proof.get("result_id") not in (proof.get("reused") or {}):
+            from forven.gauntlet.peer_replay import retain
+
+            try:
+                proof["comparison"] = retain(home, proof["result_id"], retain_to)
+            except (KeyError, ValueError, TypeError, OSError, sqlite3.Error):
+                # Comparison retention is never an execution decision.
+                log.warning("Unable to retain comparison ledgers for %s", inputs.get("strategy_id"), exc_info=True)
+                if proof["reason_code"] == "comparison":
+                    raise
+        return proof
 
 
 def _process_one(
     db: _DB, data_dir: Path, divergence_key: _Key, verify_tests: _VerifyTests, register: Callable[[], None],
-    pass_id: str,
+    pass_id: str, peer_replays: PeerReplay | None = None, scheduled: bool = False,
 ) -> bool:
+    from forven.gauntlet.peer_replay import directory
+
     with db() as conn:
-        claim = claim_next(conn, pass_id=pass_id)
+        claim = claim_next(conn, pass_id=pass_id, scheduled=scheduled)
     if not claim:
         return False
     inputs = {}
@@ -1016,6 +1044,7 @@ def _process_one(
             conn.execute("BEGIN")
             inputs, code = _inputs(conn, claim, divergence_key)
             source = conn.execute("PRAGMA database_list").fetchone()["file"]
+            comparison_dir = directory(conn) if peer_replays else None
             if not code:
                 row = conn.execute("SELECT * FROM strategies WHERE id=?", (claim["strategy_id"],)).fetchone()
         if not code:
@@ -1031,12 +1060,22 @@ def _process_one(
                     settings = _retry_settings(conn)
                     if not settings or settings.holdout_binding != claim["reviewed_holdout"]:
                         code = "holdout_configuration"
-        proof = {"reason_code": code} if code else _run_isolated(inputs, source, data_dir)
+        proof = {"reason_code": code} if code else _run_isolated(inputs, source, data_dir, comparison_dir)
     except Exception as exc:
         log.warning("Paper replay failed for %s (%s)", claim["strategy_id"], type(exc).__name__)
         proof = {"reason_code": "runtime"}
     with db() as conn:
-        finish(conn, claim, inputs, proof, divergence_key, verify_tests)
+        outcome = finish(conn, claim, inputs, proof, divergence_key, verify_tests)
+    if outcome == "passed" and proof.get("comparison") and peer_replays:
+        try:
+            with db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                current = dict(conn.execute("SELECT * FROM strategies WHERE id=?", (claim["strategy_id"],)).fetchone())
+                replay = peer_replays.plan(conn, current)
+                if proof["comparison"]["result_id"] == proof["result_id"] == replay["accepted_id"]:
+                    peer_replays.publish(conn, replay["source"], proof["comparison"])
+        except (ValueError, KeyError, TypeError, OSError, sqlite3.Error):
+            log.warning("Comparison evidence unavailable for %s", claim["strategy_id"], exc_info=True)
     return True
 
 
@@ -1050,7 +1089,8 @@ def _extra_replay_headroom() -> bool:
 
 def start_pass(
     db: _DB, data_dir: Path, divergence_key: _Key, verify_tests: _VerifyTests, register: Callable[[], None],
-    *, replay_slot: Callable[[bool], AbstractContextManager[bool]],
+    *, replay_slot: Callable[[bool], AbstractContextManager[bool]], peer_replays: PeerReplay | None = None,
+    scheduled: bool = False,
 ) -> None:
     """Scan once per scheduler tick and drain a bounded batch without blocking exits."""
     if not _PASS_LOCK.acquire(blocking=False):
@@ -1067,7 +1107,9 @@ def start_pass(
                     if not available:
                         break
                     with replay_slot(extra) as granted:
-                        if not granted or not _process_one(db, data_dir, divergence_key, verify_tests, register, pass_id):
+                        if not granted or not _process_one(
+                            db, data_dir, divergence_key, verify_tests, register, pass_id, peer_replays, scheduled,
+                        ):
                             break
         except Exception as exc:
             log.warning("Paper replay paused until the next scheduler tick (%s)", type(exc).__name__)
@@ -1076,6 +1118,8 @@ def start_pass(
         partner = None
         try:
             with db() as conn:
+                if scheduled and read_system_mode(conn) == MODE_MANUAL:
+                    return
                 discover(conn)
                 backlog = conn.execute(
                     "SELECT 1 " + _ACTIVE + " AND q.status='queued' LIMIT 1 OFFSET 1",
@@ -1089,6 +1133,25 @@ def start_pass(
                 except RuntimeError:
                     partner = None
             _work(deadline, False)
+            # Repair only peers requested by an actual blocked paper gate.
+            # Share the existing worker budget and yield to ordinary research.
+            if peer_replays is None:
+                return
+            from forven.gauntlet.peer_replay import pending
+
+            with db() as conn:
+                peers = pending(conn)
+            for sid in peers:
+                if time.monotonic() >= deadline:
+                    break
+                with spare_slot(first_in_pass=False) as available, replay_slot(False) as granted:
+                    if not available or not granted:
+                        break
+                    if scheduled:
+                        with db() as conn:
+                            if read_system_mode(conn) == MODE_MANUAL:
+                                break
+                    peer_replays.repair_one(db, data_dir, sid)
         except Exception as exc:
             log.warning("Paper replay discovery paused until the next scheduler tick (%s)", type(exc).__name__)
         finally:

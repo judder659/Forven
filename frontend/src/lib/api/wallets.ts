@@ -48,6 +48,8 @@ export interface WalletsSnapshot {
 	};
 	master_wallet: string | null;
 	can_transfer: boolean;
+	wallet_scope?: string;
+	testnet?: boolean;
 }
 
 export interface WalletTransferResult {
@@ -67,34 +69,36 @@ export async function listWallets(light = false): Promise<WalletsSnapshot> {
 }
 
 /** Create a Hyperliquid sub-account named `name` and register it as a wallet. */
-export async function createSubaccount(name: string): Promise<{ label: string; address: string }> {
+export async function createSubaccount(name: string, expectedWalletScope: string): Promise<{ label: string; address: string }> {
 	return fetchApi('/wallets/subaccounts', {
 		method: 'POST',
-		body: JSON.stringify({ name }),
+		body: JSON.stringify({ name, expected_wallet_scope: expectedWalletScope }),
 	});
 }
 
 /** Register an existing sub-account address as a named wallet. */
-export async function registerWallet(label: string, address: string): Promise<{ label: string; address: string }> {
+export async function registerWallet(label: string, address: string, expectedWalletScope: string): Promise<{ label: string; address: string }> {
 	return fetchApi('/wallets/register', {
 		method: 'POST',
-		body: JSON.stringify({ label, address }),
+		body: JSON.stringify({ label, address, expected_wallet_scope: expectedWalletScope }),
 	});
 }
 
-export async function removeWallet(label: string): Promise<{ label: string; removed: boolean }> {
-	return fetchApi(`/wallets/${label}`, { method: 'DELETE' });
+export async function removeWallet(label: string, expectedWalletScope: string): Promise<{ label: string; removed: boolean }> {
+	const query = new URLSearchParams({ expected_wallet_scope: expectedWalletScope });
+	return fetchApi(`/wallets/${encodeURIComponent(label)}?${query}`, { method: 'DELETE' });
 }
 
 /** Move USD master ↔ sub-account. Refused by protocol on agent-wallet setups. */
 export async function transferWallet(
 	label: string,
 	amountUsd: number,
-	direction: 'deposit' | 'withdraw'
+	direction: 'deposit' | 'withdraw',
+	expectedWalletScope: string,
 ): Promise<WalletTransferResult> {
-	return fetchApi(`/wallets/${label}/transfer`, {
+	return fetchApi(`/wallets/${encodeURIComponent(label)}/transfer`, {
 		method: 'POST',
-		body: JSON.stringify({ amount_usd: amountUsd, direction }),
+		body: JSON.stringify({ amount_usd: amountUsd, direction, expected_wallet_scope: expectedWalletScope }),
 	});
 }
 
@@ -103,10 +107,11 @@ export async function transferWallet(
 export async function classTransfer(
 	wallet: string | null,
 	amountUsd: number,
-	toPerp: boolean
+	toPerp: boolean,
+	expectedWalletScope: string,
 ): Promise<{ wallet: string; amount_usd: number; to_perp: boolean; status: string }> {
 	return fetchApi('/wallets/class-transfer', {
 		method: 'POST',
-		body: JSON.stringify({ wallet, amount_usd: amountUsd, to_perp: toPerp }),
+		body: JSON.stringify({ wallet, amount_usd: amountUsd, to_perp: toPerp, expected_wallet_scope: expectedWalletScope }),
 	});
 }

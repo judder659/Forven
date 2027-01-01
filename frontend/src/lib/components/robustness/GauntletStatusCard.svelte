@@ -8,6 +8,7 @@
 		type GauntletTestKey,
 	} from '$lib/api/lifecycle';
 	import { getApprovals } from '$lib/api/forven';
+	import { ApiOutcomeUnknownError } from '$lib/api/core';
 	import { retryGauntletStep } from '$lib/api/gauntlet';
 	import { fmtFraction } from '$lib/utils/strategyContainer/format';
 	import { paperCheckDetail, paperVerdict, peerCoverage } from '$lib/utils/strategyContainer/paperChecks';
@@ -170,8 +171,19 @@
 				await load();
 			}
 		} catch (err) {
-			if (current()) {
-				requestingReview = false;
+			if (!current()) return;
+			requestingReview = false;
+			if (err instanceof ApiOutcomeUnknownError) {
+				// The operator already requested a retry. Check the durable state once
+				// before offering another action, including any approval now pending.
+				const refreshGeneration = generation + 1;
+				await load();
+				const held = status?.paper_review_retry ?? status?.operator_recovery;
+				if (!destroyed && generation === refreshGeneration && strategyId === id && !error &&
+					pendingApprovalId === null && held?.step_id === retry.step_id && held.updated_at === retry.updated_at) {
+					error = 'Could not verify the retry. Refresh to check the current review.';
+				}
+			} else {
 				error = err instanceof Error ? err.message : 'Refresh to check the current review.';
 			}
 		}

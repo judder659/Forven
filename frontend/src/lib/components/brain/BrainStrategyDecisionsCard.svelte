@@ -30,33 +30,47 @@
 		? `/brain?tab=decisions&d_strategy=${encodeURIComponent(strategyId)}`
 		: '/brain?tab=decisions';
 
-	async function load() {
-		if (!strategyId) {
+	let mounted = false;
+	let loadedStrategyId = '';
+	let loadSeq = 0;
+
+	async function load(targetId: string) {
+		const seq = ++loadSeq;
+		if (!targetId) {
+			items = [];
+			total = 0;
 			loaded = true;
 			return;
 		}
 		loading = true;
 		error = null;
 		try {
-			const res = await getBrainDecisions({ strategyId, limit: LIMIT });
+			const res = await getBrainDecisions({ strategyId: targetId, limit: LIMIT });
+			if (seq !== loadSeq) return;
 			items = res.items ?? [];
 			total = res.total ?? items.length;
 		} catch (e) {
+			if (seq !== loadSeq) return;
 			error = e instanceof Error ? e.message : 'Failed to load decisions';
 		} finally {
-			loading = false;
-			loaded = true;
+			if (seq === loadSeq) {
+				loading = false;
+				loaded = true;
+			}
 		}
 	}
 
 	onMount(() => {
-		void load();
+		mounted = true;
+		loadedStrategyId = strategyId;
+		void load(strategyId);
 	});
 
-	$: if (strategyId) {
+	$: if (mounted && strategyId !== loadedStrategyId) {
 		// Reload if the parent navigates to a different strategy without
 		// remounting the component.
-		void load();
+		loadedStrategyId = strategyId;
+		void load(strategyId);
 	}
 
 	function decisionPreview(row: BrainDecisionRow): string {
@@ -144,7 +158,7 @@
 		<button
 			type="button"
 			class="self-start rounded-md border border-[#e5574f]/40 px-2.5 py-1 text-[12px] text-[#f2956f] transition-colors hover:border-[#f2956f]"
-			on:click={load}>Retry</button
+			on:click={() => void load(strategyId)}>Retry</button
 		>
 	</aside>
 {:else if loading && !loaded}

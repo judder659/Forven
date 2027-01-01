@@ -106,7 +106,7 @@ export const SETTINGS_SUBSECTIONS: SettingsSubsection[] = [
   // Overview is hand-built (SettingsHome) and has no subsections.
 
   // Automation
-  { id: 'automation-mode', area: 'automation', label: 'System mode', description: 'How much of the pipeline runs on its own. Changes apply immediately.' },
+  { id: 'automation-mode', area: 'automation', label: 'System mode', description: 'How much of the pipeline runs on its own. A mode change takes effect when you confirm it.' },
   { id: 'automation-probation', area: 'automation', label: 'Probation', description: 'Whether live probation starts, grows and ends by itself. These switches save at once. The thresholds live under Strategy pipeline, Probation.' },
   { id: 'automation-live', area: 'automation', label: 'Going live', description: 'Going live waits for your typed GO LIVE on the strategy page unless you turn on automatic go-live.' },
   { id: 'automation-agents', area: 'automation', label: 'Agents and the scanner', description: 'Whether agent strategies wait for you, and whether the scanner may place live orders.' },

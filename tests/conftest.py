@@ -127,7 +127,6 @@ def _clear_data_manager_caches() -> None:
     for module_name, clear in (
         ("forven.dataeng.consumers", "clear_consumer_cache"),
         ("forven.dataeng.sla", "clear_policy_cache"),
-        ("forven.dataeng.collector", "invalidate_snapshot"),
         ("forven.dataeng.contracts", "clear_caches"),
         ("forven.dataeng.fingerprint", "clear_cache"),
         ("forven.dataeng.storage", "invalidate_inventory"),
@@ -135,6 +134,11 @@ def _clear_data_manager_caches() -> None:
         module = sys.modules.get(module_name)
         if module is not None and hasattr(module, clear):
             getattr(module, clear)()
+    collector = sys.modules.get("forven.dataeng.collector")
+    if collector is not None and hasattr(collector, "invalidate_snapshot"):
+        # No lake writes happened. Broadcasting a cross-worker invalidation
+        # creates an empty database before the fixture can publish its image.
+        collector.invalidate_snapshot(shared=False)
     manager_module = sys.modules.get("forven.data_manager")
     if manager_module is not None and hasattr(manager_module, "_stats_synced_at"):
         # A test that pins the telemetry in memory (_stats_loaded = True) must

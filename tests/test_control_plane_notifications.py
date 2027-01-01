@@ -85,6 +85,72 @@ def test_post_notification_acknowledge_raises_404_for_missing_notification(forve
     assert exc_info.value.status_code == 404
 
 
+def test_acknowledgement_is_bound_to_the_reviewed_profile_and_message(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from forven import db
+    from forven.api_domains.live_ws import _notification_event
+    from forven.routers.notifications import router
+
+    app = FastAPI()
+    app.include_router(router)
+    client = TestClient(app)
+    url = "/api/notifications"
+    with db.get_db() as conn:
+        conn.executemany(
+            """INSERT INTO notifications(event_type,severity,source,title,status,metadata,created_at)
+               VALUES ('system_degraded','warning','test',?,'stored','{}','2026-12-31T12:00:00Z')""",
+            [("First",), ("Second",)],
+        )
+        rows = [dict(r) for r in conn.execute("SELECT * FROM notifications ORDER BY id")]
+    feed = client.get(url).json()
+    grouped = client.get(f"{url}/grouped").json()
+    assert feed["notification_scope"] == grouped["notification_scope"]
+    receipts = {r["id"]: r["ack_token"] for r in feed["items"]}
+    for row in rows:
+        assert _notification_event(row)["ack_token"] == receipts[row["id"]]
+    for group in grouped["groups"]:
+        item = group["latest_item"]
+        assert item["ack_token"] == receipts[item["id"]]
+
+    first, second = (r["id"] for r in rows)
+    query = {"expected_ack_token": receipts[first]}
+    single = f"{url}/{first}/acknowledge"
+    with monkeypatch.context() as patch:
+        # A different installation can issue exactly the same numbered messages.
+        patch.setattr("forven.notifications.notification_scope", lambda: "another-profile")
+        assert client.post(single, params=query).status_code == 409
+    with db.get_db() as conn:
+        conn.execute("UPDATE notifications SET title='New alert' WHERE id=?", (second,))
+    bulk = f"{url}/acknowledge-all"
+    for expected in (receipts, {first: receipts[first]}, {}):
+        response = client.post(bulk, json={"ids": [first, second], "expected_ack_tokens": expected})
+        assert response.status_code == 409
+    fresh = client.get(url).json()["items"]
+    assert all(r["status"] == "stored" for r in fresh)
+    assert client.post(single, params=query).json()["item"]["status"] == "acknowledged"
+    updated = {r["id"]: r["ack_token"] for r in fresh}
+    assert client.post(bulk, json={"ids": [first, second], "expected_ack_tokens": updated}).json()["count"] == 2
+
+
+def test_an_in_flight_delivery_cannot_reopen_an_acknowledged_alert(forven_db: object) -> None:
+    from forven import db, notifications
+
+    with db.get_db() as conn:
+        row_id = conn.execute(
+            """INSERT INTO notifications(event_type,severity,source,title,status,metadata,created_at)
+               VALUES ('alert','critical','test','Delivery','stored','{}','2026-12-31T12:00:00Z')"""
+        ).lastrowid
+    receipt = notifications.acknowledge_notification(row_id)
+    notifications._update_notification_status(row_id, "delivered", delivered_at="2026-12-31T12:00:10Z")
+    row = notifications.get_notification(row_id)
+    assert row["status"] == "acknowledged"
+    assert row["acknowledged_at"] == receipt["acknowledged_at"]
+    assert row["delivered_at"] == "2026-12-31T12:00:10Z"
+
+
 def test_put_notifications_preferences_round_trips(forven_db):
     body = NotificationPreferencesBody(
         updates={

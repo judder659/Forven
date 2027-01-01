@@ -12,6 +12,7 @@
 
 	export let mode: DeskMode;
 	export let items: AttentionItem[] = [];
+	export let visible: AttentionItem[] = [];
 
 	const dispatch = createEventDispatcher<{ show: { strategyId: string; tab?: SideTab } }>();
 

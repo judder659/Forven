@@ -323,6 +323,7 @@ def manual_reconciliation() -> Iterator[ReconcileScope]:
             state = kv_get("daemon_state", {})
             if (
                 is_sim_active() or not wallet.scope or not isinstance(state, dict)
+                or not daemon._exchange_credentials_status()[0]
                 or wallet.testnet is not hl.resolve_configured_testnet()
                 or wallet.testnet is not daemon._get_testnet()
             ):
@@ -332,7 +333,7 @@ def manual_reconciliation() -> Iterator[ReconcileScope]:
                 503, "Could not verify the exchange wallet and network. Check Hyperliquid in Settings "
                 "and review open orders in Live Trades before retrying.",
             ) from exc
-        yield ReconcileScope.capture(wallet, state, held=daemon._recovery_hold(state))
+        yield ReconcileScope.capture(wallet, state, held=daemon._recovery_route_in_use(state))
     finally:
         lock.release()
 
@@ -1145,6 +1146,9 @@ def read_daily_pnl_trades(
         entry_px = _coerce_optional_float(row.get("fill_entry_price"))
         if entry_px is None:
             entry_px = _coerce_optional_float(row.get("entry_price"))
+        exit_px = _coerce_optional_float(row.get("fill_exit_price"))
+        if exit_px is None:
+            exit_px = _coerce_optional_float(row.get("exit_price"))
         trades.append({
             "id": row["id"],
             "display_id": row.get("display_id"),
@@ -1158,7 +1162,7 @@ def read_daily_pnl_trades(
             "size": _coerce_optional_float(row.get("size")),
             "leverage": _coerce_optional_float(row.get("leverage")),
             "entry_price": entry_px,
-            "exit_price": _coerce_optional_float(row.get("exit_price")),
+            "exit_price": exit_px,
             "opened_at": row.get("opened_at"),
             "closed_at": row.get("closed_at"),
             "gross_pnl_usd": round(gross, 4) if gross is not None else None,
@@ -1305,7 +1309,21 @@ def mark_trade_failed(trade_id: str, body) -> dict:
     from forven.scanner import _fail_unfilled_open_trade
 
     _fail_unfilled_open_trade(tid, reason)
-    return {"ok": True, "trade_id": tid, "status": "FAILED", "reason": reason}
+    # The scanner deliberately leaves protected or newly filled rows alone.
+    # It also handles write and release failures internally. A return from
+    # the helper alone cannot serve as the operator's receipt.
+    with get_db() as conn:
+        result = conn.execute(
+            """SELECT t.status, t.failure_reason, t.fill_entry_price,
+                      EXISTS(SELECT 1 FROM portfolio_positions p WHERE p.trade_id=t.id) AS reserved
+               FROM trades t WHERE t.id=?""",
+            (tid,),
+        ).fetchone()
+    if not result or result["status"] != "FAILED" or (_coerce_optional_float(result["fill_entry_price"]) or 0) > 0:
+        return {"ok": False, "error": "Could not confirm the trade as FAILED. Refresh and reconcile the opening order."}
+    if result["reserved"]:
+        return {"ok": False, "error": "Trade marked FAILED, but the risk slot is still reserved. Review Risk."}
+    return {"ok": True, "trade_id": tid, "status": "FAILED", "reason": result["failure_reason"]}
 
 
 def _parse_exchange_backed_trade_id(trade_id: str) -> dict[str, str] | None:
@@ -1739,6 +1757,7 @@ def force_close_trade(trade_id: str, body: "ForceCloseTradeBody") -> dict[str, o
         vault = _resolve_trade_vault_address(trade_id, strict=True)
         route = {"vault_address": vault} if vault else {}
         netted = live_netting.active_for(vault)
+        account = live_netting._stop_account(testnet) if netted else None
     except Exception:
         return {"ok": False, "error": "Cannot verify the position wallet. Check routing and refresh positions."}
 
@@ -1793,8 +1812,11 @@ def force_close_trade(trade_id: str, body: "ForceCloseTradeBody") -> dict[str, o
             **_confirmed_manual_partial(trade, size, confirmed),
         }
     if receipt.outcome == "filled" and actual_exit_price is not None:
+        evidence = live_netting.manual_netted_evidence(close_result, account, testnet)
         closed = close_trade_record(
             trade_id,
+            fill_exit_price=actual_exit_price if evidence.get("netting_close_mode") in ("reduce", "through_zero")
+            and not evidence.get("netting_fill_price_estimated") else None,
             signal_exit_price=actual_exit_price,
             exit_price=actual_exit_price,
             close_reason="manual_force_close",
@@ -1804,6 +1826,7 @@ def force_close_trade(trade_id: str, body: "ForceCloseTradeBody") -> dict[str, o
             extra_signal_data={
                 "manual_close_note": close_note,
                 "exit_exchange_order_id": str(close_order_id) if close_order_id is not None else None,
+                **evidence,
             },
         )
         if not closed or not closed.get("updated"):

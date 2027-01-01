@@ -1,8 +1,10 @@
 <script lang="ts">
+	import DeskIcon from '$lib/components/trading/desk/DeskIcon.svelte';
 	import HistoryStatus from '$lib/components/ui/HistoryStatus.svelte';
 	import { coverageNote, measuredNet } from '$lib/utils/netMeasurement';
 	import { onMount, onDestroy, tick } from 'svelte';
 	import { getForvenAllTrades, getForvenTradesStats, markForvenTradeFailed } from '$lib/api';
+	import { ApiError, asRecord } from '$lib/api/core';
 	import type { ForvenTrade, ForvenTradesPage, ForvenTradesStats, ForvenTradesQuery } from '$lib/api';
 	import { forvenLivePrices } from '$lib/stores/forvenWebSocket';
 	import { toNumber, liveUnrealizedUsd } from '$lib/utils/livePnl';
@@ -12,6 +14,8 @@
 
 	const STATUSES = ['ALL', 'OPEN', 'CLOSED', 'FAILED'] as const;
 	type StatusFilter = (typeof STATUSES)[number];
+	const VIEW_KEY = 'forven.trades.view';
+	const PAGE_SIZES = [50, 100, 200];
 
 	// Server-sortable columns (label is the header text; key is the API sort param).
 	const SORT_LABELS: Record<string, string> = {
@@ -65,7 +69,7 @@
 
 	// Sort + paging
 	let sort = data.initialPage?.sort ?? 'opened_at';
-	let sortDir: 'asc' | 'desc' = (data.initialPage?.sort_dir as 'asc' | 'desc') ?? 'desc';
+	let sortDir: 'asc' | 'desc' = data.initialPage?.sort_dir === 'asc' ? 'asc' : 'desc';
 	let pageSize = 100;
 	let offset = 0;
 
@@ -73,33 +77,68 @@
 	let sequence = 0;
 	let statsSequence = 0;
 	let loading = false;
+	let statsLoading = false;
 	let filtersActive = false;
 	let showStats = false;
 	let showFilters = false;
+	let moreColumns = false;
+	$: extraCount = [assetFilter, strategyFilter, directionFilter, fromDate, toDate].filter(Boolean).length;
+	$: hasActions = trades.some(isOpen);
 	$: filtersActive = !!(statusFilter !== 'ALL' || assetFilter || strategyFilter || directionFilter || execTypeFilter || fromDate || toDate || search);
 
 	function rememberList() {
 		try {
-			sessionStorage.setItem('forven.trades.view', JSON.stringify({
+			sessionStorage.setItem(VIEW_KEY, JSON.stringify({
 				statusFilter, assetFilter, strategyFilter, directionFilter, execTypeFilter, fromDate, toDate, search,
 				sort, sortDir, pageSize, offset, top: list?.scrollTop ?? 0, left: list?.scrollLeft ?? 0
 			}));
 		} catch { /* Storage is optional. */ }
 	}
+
+	function text(value: unknown): string {
+		return typeof value === 'string' ? value : '';
+	}
+
+	function nonnegativeInteger(value: unknown): number {
+		return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+	}
+
+	function dateFilter(value: unknown): string {
+		if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return '';
+		const timestamp = Date.parse(value);
+		return Number.isFinite(timestamp) && new Date(timestamp).toISOString().startsWith(value + 'T') ? value : '';
+	}
+
 	onMount(() => {
 		try {
-			const raw = sessionStorage.getItem('forven.trades.view');
+			const raw = sessionStorage.getItem(VIEW_KEY);
 			if (!raw) return;
-			const state = JSON.parse(raw);
-			({statusFilter, assetFilter, strategyFilter, directionFilter, execTypeFilter, fromDate, toDate, search,
-				sort, sortDir, pageSize, offset} = state);
-			void Promise.all([loadTrades(),loadStats()]).then(async () => {
+			const state = asRecord(JSON.parse(raw));
+			if (!state) return;
+			statusFilter = STATUSES.find(status => status === state.statusFilter) ?? 'ALL';
+			assetFilter = text(state.assetFilter);
+			strategyFilter = text(state.strategyFilter);
+			directionFilter = state.directionFilter === 'long' || state.directionFilter === 'short' ? state.directionFilter : '';
+			execTypeFilter = state.execTypeFilter === 'paper' || state.execTypeFilter === 'live' ? state.execTypeFilter : '';
+			fromDate = dateFilter(state.fromDate);
+			toDate = dateFilter(state.toDate);
+			search = text(state.search);
+			if (typeof state.sort === 'string' && Object.hasOwn(SORT_LABELS, state.sort)) sort = state.sort;
+			if (state.sortDir === 'asc' || state.sortDir === 'desc') sortDir = state.sortDir;
+			pageSize = PAGE_SIZES.find(size => size === state.pageSize) ?? pageSize;
+			offset = nonnegativeInteger(state.offset);
+			const restoring = refreshHistory();
+			const restoredSequence = sequence;
+			void restoring.then(async () => {
 				await tick();
-				if (list) { list.scrollTop = state.top; list.scrollLeft = state.left; }
+				if (list && sequence === restoredSequence) {
+					list.scrollTop = nonnegativeInteger(state.top);
+					list.scrollLeft = nonnegativeInteger(state.left);
+				}
 			});
 		} catch { /* Ignore unreadable view state. */ }
 	});
-	onDestroy(() => { clearTimeout(searchTimer); rememberList(); });
+	onDestroy(() => { sequence++; statsSequence++; clearTimeout(searchTimer); rememberList(); });
 	let error = data.initialPage ? '' : 'Trade history unavailable.';
 	let actionError = '';
 	let notice = '';
@@ -140,22 +179,38 @@
 			trades = page.trades;
 			total = page.total;
 		} catch (e) {
-			if (id === sequence) error = e instanceof Error ? e.message : 'Failed to load trades';
+			if (id !== sequence) return;
+			if (e instanceof ApiError && [401, 403].includes(e.status)) {
+				trades = [];
+				total = 0;
+				expandedId = '';
+				statsSequence++;
+				stats = null;
+				statsLoading = false;
+			}
+			error = e instanceof Error ? e.message : 'Failed to load trades';
 		} finally {
 			if (id === sequence) loading = false;
 		}
 	}
 
 	async function loadStats(): Promise<void> {
+		const id = ++statsSequence;
+		statsLoading = true;
 		stats = null;
 		try {
 			const { limit, offset: _o, sort: _s, sort_dir: _sd, ...filters } = buildQuery();
-			const id = ++statsSequence;
 			const next = await getForvenTradesStats(filters);
 			if (id === statsSequence) stats = next;
 		} catch {
 			/* stat bar is best-effort; the table is the source of truth */
+		} finally {
+			if (id === statsSequence) statsLoading = false;
 		}
+	}
+
+	async function refreshHistory(): Promise<void> {
+		await Promise.all([loadTrades(), loadStats()]);
 	}
 
 	/** Filter change → reset to page 1 and refresh BOTH the table and the stat bar. */
@@ -178,6 +233,7 @@
 		sequence++;
 		statsSequence++;
 		loading = true;
+		statsLoading = true;
 		stats = null;
 		trades = [];
 		searchTimer = setTimeout(() => void applyFilters(), 300);
@@ -229,23 +285,30 @@
 
 	async function handleMarkFailed(trade: ForvenTrade): Promise<void> {
 		const tradeId = (trade.id ?? '').trim();
-		if (!tradeId) return;
+		if (!tradeId || loading || busyTradeId || error || !trades.some(row => row.id === tradeId && isOpen(row))) return;
 		const confirmed = window.confirm(
 			`Mark trade ${tradeId} as FAILED and release its risk slot?\n\n` +
 				'Use this only for a phantom open that never filled — it does NOT send any ' +
-				'exchange order. For a real position, use Force Close on the Live Trading page.'
+				'exchange order. For a real position, use Close on the Live Trading page.'
 		);
 		if (!confirmed) return;
 		busyTradeId = tradeId;
 		actionError = '';
 		notice = '';
 		try {
-			await markForvenTradeFailed(tradeId);
-			notice = `Trade ${tradeId} marked FAILED and its position released.`;
-			await Promise.all([loadTrades(), loadStats()]);
+			const receipt = await markForvenTradeFailed(tradeId);
+			if (!receipt.ok || receipt.trade_id !== tradeId || String(receipt.status).toUpperCase() !== 'FAILED') {
+				throw new Error(`Marking ${tradeId} failed could not be verified. Review its current state before retrying.`);
+			}
+			const latest = await getForvenAllTrades({ search: tradeId, limit: 100 });
+			if (!latest.trades.some(row => row.id === tradeId && String(row.status).toUpperCase() === 'FAILED')) {
+				throw new Error(`Could not confirm the FAILED status of trade ${tradeId}. Review its current state before retrying.`);
+			}
+			notice = `Trade ${tradeId} is marked FAILED.`;
 		} catch (e) {
 			actionError = e instanceof Error ? e.message : `Failed to mark ${tradeId} failed`;
 		} finally {
+			await refreshHistory();
 			busyTradeId = '';
 		}
 	}
@@ -259,7 +322,7 @@
 		if (sd && typeof sd === 'object') return sd as Record<string, unknown>;
 		if (typeof sd === 'string' && sd.trim()) {
 			try {
-				return JSON.parse(sd) as Record<string, unknown>;
+				return asRecord(JSON.parse(sd)) ?? {};
 			} catch {
 				return {};
 			}
@@ -313,6 +376,7 @@
 	 * Live Trades page (selecting its session), NOT the strategy-lab container. */
 	function tradeHref(t: ForvenTrade): string {
 		const sid = strategyId(t);
+		if (sid.startsWith('bot:')) return '/bot-factory';
 		const live = String(t.execution_type ?? '').toLowerCase() === 'live';
 		return `${live ? '/live-trades' : '/paper-trades'}?select=${encodeURIComponent(sid)}`;
 	}
@@ -354,7 +418,7 @@
 		return value.toLocaleString(undefined, { maximumFractionDigits: 8 });
 	}
 	function fmtUsd(value: number | null, signed = true): string {
-		if (value === null) return '—';
+		if (value == null || !Number.isFinite(value)) return '—';
 		const abs = Math.abs(value).toLocaleString(undefined, {
 			minimumFractionDigits: 2,
 			maximumFractionDigits: 2
@@ -373,7 +437,7 @@
 		return `${value >= 0 ? '+' : ''}${value.toFixed(digits)}%`;
 	}
 	function fmtRatio(value: number | null): string {
-		if (value === null) return '—';
+		if (value == null || Number.isNaN(value)) return '—';
 		if (!Number.isFinite(value)) return '∞';
 		return value.toFixed(2);
 	}
@@ -409,7 +473,7 @@
 
 	$: showingFrom = total === 0 ? 0 : offset + 1;
 	$: showingTo = Math.min(offset + trades.length, total);
-	$: winRatePct = stats && stats.win_rate !== null ? stats.win_rate * 100 : null;
+	$: winRatePct = stats && stats.win_rate != null && Number.isFinite(stats.win_rate) ? stats.win_rate * 100 : null;
 	// Assets seen on the current page — a convenience datalist for the asset filter.
 	$: assetOptions = Array.from(
 		new Set(trades.map((t) => String(t.asset ?? '').toUpperCase()).filter(Boolean))
@@ -417,28 +481,36 @@
 </script>
 <svelte:window on:pagehide={rememberList} />
 
-<div class="flex h-full flex-col overflow-auto">
-	<div class="flex flex-wrap items-center justify-between gap-2 border-b border-sc-line bg-sc-panel px-4 py-3">
-		<div class="flex flex-col items-baseline gap-0 sm:flex-row sm:gap-3">
-			<h1 class="text-[22px] font-semibold">All Trades</h1>
-			<span class="text-xs text-sc-ink2 sm:text-sm">{execTypeFilter === 'live' ? 'Live trades' : execTypeFilter === 'paper' ? 'Simulated paper trades' : 'Paper and live trades combined'}</span>
-		</div>
-		<button class="terminal-button text-[12px]" on:click={() => applyFilters()} disabled={loading}>
-			{loading ? 'Loading…' : 'Refresh'}
-		</button>
-	</div>
+<svelte:head><title>All Trades | Forven</title></svelte:head>
 
-	<!-- Stat bar -->
-	<div class="flex gap-2 border-b border-sc-line px-4 py-2 sm:hidden">
-		<button class="terminal-button" aria-expanded={showStats} aria-controls="trade-stats" on:click={() => showStats = !showStats}>
-			{showStats ? 'Hide summary' : 'Show summary'}
-		</button>
-		<button class="terminal-button" aria-expanded={showFilters} aria-controls="trade-filters" on:click={() => showFilters = !showFilters}>
-			{showFilters ? 'Hide filters' : 'Filters'}{filtersActive ? ' · active' : ''}
-		</button>
-	</div>
-	<div id="trade-stats" class="{showStats ? 'flex' : 'hidden sm:flex'} flex-wrap items-stretch gap-x-5 gap-y-2 px-4 py-2 border-b border-sc-line text-xs">
+<div class="ledger" data-testid="all-trades">
+	<header>
+		<div class="heading">
+			<h1>All Trades</h1>
+			<span>{execTypeFilter === 'live' ? 'Live trades' : execTypeFilter === 'paper' ? 'Simulated paper trades' : 'Paper and live trades combined'}</span>
+		</div>
+		<div class="actions">
+			<button type="button" aria-label={loading ? 'Loading…' : 'Refresh'} title="Refresh" on:click={refreshHistory} disabled={loading}>
+				<DeskIcon name="reset" />
+			</button>
+			<button type="button" class="summary-switch" aria-expanded={showStats} aria-controls="trade-stats" on:click={() => showStats = !showStats}>
+				{showStats ? 'Hide summary' : 'Show summary'}
+			</button>
+			<a href={`/pnl-calendar?scope=${execTypeFilter || 'all'}`}><DeskIcon name="clock" /> P&amp;L calendar</a>
+		</div>
+	</header>
+	<div id="trade-stats" class:visible={showStats}>
 		{#if stats}
+			<div class="stat">
+				<span class="stat-label">Net P&L</span>
+				<span class="stat-value {pnlClass(stats.net_pnl)}">{fmtUsd(stats.net_pnl)}</span>
+				<span class="stat-sub">{coverageNote(stats) || 'realized'}</span>
+			</div>
+			<div class="stat">
+				<span class="stat-label">Open exposure</span>
+				<span class="stat-value">{fmtUsd(stats.open_exposure, false)}</span>
+				<span class="stat-sub">{stats.open_count} {stats.open_count === 1 ? 'position' : 'positions'}</span>
+			</div>
 			<div class="stat">
 				<span class="stat-label">Trades</span>
 				<span class="stat-value">{stats.total}</span>
@@ -448,15 +520,11 @@
 				<span class="stat-label">Win rate</span>
 				<span class="stat-value">{winRatePct === null ? '—' : `${winRatePct.toFixed(1)}%`}</span>
 				<span class="stat-sub">{stats.wins}W / {stats.losses}L{#if stats.incomplete_count} · measured{/if}</span>
+				{#if winRatePct !== null}<div class="meter" aria-hidden="true"><i style:width={Math.min(100, Math.max(0, winRatePct)) + '%'}></i></div>{/if}
 			</div>
 			<div class="stat">
 				<span class="stat-label">Profit factor</span>
 				<span class="stat-value">{fmtRatio(stats.profit_factor)}</span>
-			</div>
-			<div class="stat">
-				<span class="stat-label">Net P&L</span>
-				<span class="stat-value {pnlClass(stats.net_pnl)}">{fmtUsd(stats.net_pnl)}</span>
-				<span class="stat-sub">{coverageNote(stats) || 'realized'}</span>
 			</div>
 			<div class="stat">
 				<span class="stat-label">Avg win / loss</span>
@@ -475,34 +543,36 @@
 					<span class="text-red-400">{fmtUsd(stats.worst)}</span>
 				</span>
 			</div>
-			<div class="stat">
-				<span class="stat-label">Open exposure</span>
-				<span class="stat-value">{fmtUsd(stats.open_exposure, false)}</span>
-				<span class="stat-sub">{stats.open_count} position(s)</span>
-			</div>
 		{:else}
-			<span class="text-sc-ink3">No stats</span>
+			<span class="stat-sub">{statsLoading ? 'Loading summary…' : 'Trade summary unavailable'}</span>
 		{/if}
 	</div>
 
-	<!-- Filters -->
-	<div class="flex flex-col gap-2 px-4 py-2 border-b border-sc-line text-xs">
-		<div class="flex flex-wrap items-center gap-2" role="group" aria-label="Trade status">
-			{#each STATUSES as s}
-				<button
-					class="rounded-md px-3 py-1 border {statusFilter === s
-						? 'border-sc-ink text-sc-ink'
-						: 'border-sc-line2 text-sc-ink3 hover:text-sc-ink2'}"
-					aria-pressed={statusFilter === s} on:click={() => setStatus(s)}
-				>
-					{s}
-				</button>
+	<section aria-label="Trade history" class:moreColumns class:hasActions>
+	<div class="toolbar">
+		<div class="statuses" role="group" aria-label="Trade status">
+			{#each STATUSES as status}
+				<button type="button" aria-pressed={statusFilter === status} on:click={() => setStatus(status)}>{status}</button>
 			{/each}
-			{#if !error && !loading}<span class="ml-auto text-sc-ink3">{showingFrom}–{showingTo} of {total}</span>{/if}
 		</div>
-		<div id="trade-filters" class="{showFilters ? 'flex' : 'hidden sm:flex'} flex-wrap items-center gap-2">
+		<input type="search" class="filter-input search" placeholder="Search ID or strategy" aria-label="Search by ID or strategy"
+			bind:value={search} on:input={onSearchInput} />
+		<select class="filter-input" aria-label="Execution type" bind:value={execTypeFilter} on:change={() => applyFilters()}>
+			<option value="">Any type</option>
+			<option value="paper">Paper</option>
+			<option value="live">Live</option>
+		</select>
+		<button type="button" class="filters" aria-expanded={showFilters} aria-controls="trade-filters" on:click={() => showFilters = !showFilters}>
+			<DeskIcon name="filter" />{showFilters ? 'Hide filters' : 'Filters'}{extraCount ? ' · ' + extraCount : ''}
+		</button>
+		{#if filtersActive}<button type="button" class="clear" on:click={clearFilters}>Clear</button>{/if}
+		<button type="button" class="columns" aria-pressed={moreColumns} on:click={() => moreColumns = !moreColumns}>
+			{moreColumns ? 'Fewer columns' : 'More columns'}
+		</button>
+	</div>
+	<div id="trade-filters" hidden={!showFilters}>
 			<input
-				class="filter-input w-24"
+				class="filter-input"
 				placeholder="Asset" aria-label="Asset"
 				list="asset-options"
 				bind:value={assetFilter}
@@ -512,7 +582,7 @@
 				{#each assetOptions as a}<option value={a}></option>{/each}
 			</datalist>
 			<input
-				class="filter-input w-32"
+				class="filter-input"
 				placeholder="Strategy" aria-label="Strategy"
 				bind:value={strategyFilter}
 				on:change={() => applyFilters()}
@@ -522,26 +592,27 @@
 				<option value="long">Long</option>
 				<option value="short">Short</option>
 			</select>
-			<select class="filter-input" aria-label="Execution type" bind:value={execTypeFilter} on:change={() => applyFilters()}>
-				<option value="">Any type</option>
-				<option value="paper">Paper</option>
-				<option value="live">Live</option>
-			</select>
 			<label class="flex items-center gap-1 text-sc-ink3">
 				from <input class="filter-input" type="date" bind:value={fromDate} on:change={() => applyFilters()} />
 			</label>
 			<label class="flex items-center gap-1 text-sc-ink3">
 				to <input class="filter-input" type="date" bind:value={toDate} on:change={() => applyFilters()} />
 			</label>
-			<input
-				class="filter-input w-40"
-				placeholder="Search id / strategy…" aria-label="Search by ID or strategy"
-				bind:value={search}
-				on:input={onSearchInput}
-			/>
-			<button class="terminal-button text-[12px]" on:click={clearFilters}>Clear</button>
-		</div>
 	</div>
+
+	{#if !error && !loading && trades.length}
+		<div class="mobile-sort">
+			<select class="filter-input" aria-label="Sort trades by" value={sort}
+				on:change={event => toggleSort(COLUMNS.find(col => col.sortKey === event.currentTarget.value)!)}>
+				{#each COLUMNS.filter(col => col.sortKey) as col}
+					<option value={col.sortKey}>{SORT_LABELS[col.sortKey!]}</option>
+				{/each}
+			</select>
+			<button type="button" aria-label={sortDir === 'desc' ? 'Sort ascending' : 'Sort descending'}
+				on:click={() => toggleSort({ key: sort, sortKey: sort, label: sort })}>{sortDir === 'desc' ? '↓' : '↑'}</button>
+			<span>{showingFrom}–{showingTo} of {total}</span>
+		</div>
+	{/if}
 
 	{#if actionError}
 		<div role="alert" class="px-4 py-2 text-xs text-red-400 border-b border-red-900 bg-red-500/5">{actionError}</div>
@@ -552,15 +623,15 @@
 
 	{#if error || !trades.length}
 		<HistoryStatus kind="trades" {loading} {error} filtered={filtersActive} clear={clearFilters}
-			retry={() => { void loadTrades(); void loadStats(); }} />
+			retry={refreshHistory} />
 	{:else}
 	<!-- Blotter -->
-	<div bind:this={list} class="min-h-56 flex-1 overflow-auto">
-		<table aria-busy={loading} class="w-full text-xs">
+	<div bind:this={list} class="table-scroll">
+		<table aria-busy={loading} class="w-full" aria-label="Trades">
 			<thead class="text-sc-ink3 border-b border-sc-line bg-sc-panel sticky top-0 z-10">
 				<tr>
 					{#each COLUMNS as col}
-						<th class="px-2 py-2 {col.align === 'right' ? 'text-right' : 'text-left'}"
+						<th data-col={col.key} class="px-2 py-2 {col.align === 'right' ? 'text-right' : 'text-left'}"
 							aria-sort={col.sortKey && sort === col.sortKey ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}>
 							{#if col.sortKey}
 								<button class="hover:text-sc-ink" on:click={() => toggleSort(col)}>{col.label}
@@ -578,35 +649,39 @@
 						{@const usd = effectiveUsd(trade, $forvenLivePrices)}
 						{@const pct = effectivePct(trade, $forvenLivePrices)}
 						{@const rowOpen = isOpen(trade)}
-						<tr class="border-b border-sc-line hover:bg-sc-panel2">
-							<td class="px-2 py-1.5 text-center">
+						<tr class="record" class:active={expandedId === trade.id}>
+							<td data-col="expand" data-label="" class="px-2 py-1.5 text-center">
 								<button
 									class="text-sc-ink3 hover:text-sc-ink"
 									on:click={() => toggleExpand(trade.id)}
-									aria-label="Toggle trade {trade.id} detail"
+									aria-label="Toggle trade {trade.id} detail" aria-expanded={expandedId === trade.id}
 								>
-									{expandedId === trade.id ? '▾' : '▸'}
+									<DeskIcon name={expandedId === trade.id ? 'down' : 'right'} />
 								</button>
 							</td>
-							<td class="px-2 py-1.5 text-sc-ink2 whitespace-nowrap">{fmtTs(trade.opened_at)}</td>
-							<td class="px-2 py-1.5 font-mono">
+							<td data-col="opened_at" data-label="Opened" class="px-2 py-1.5 text-sc-ink2 whitespace-nowrap">{fmtTs(trade.opened_at)}</td>
+							<td data-col="strategy" data-label="Strategy" class="px-2 py-1.5 font-mono">
 								{#if strategyId(trade)}
 									<a
-										class="text-sc-ink hover:underline"
+										class="text-sc-accent hover:underline"
 										href={tradeHref(trade)}
 										title="Hop into {strategyId(trade)}'s trade on the {String(trade.execution_type ?? '').toLowerCase() === 'live' ? 'Live' : 'Paper'} Trades page"
 									>{strategyId(trade)}</a>
 								{:else}
 									<span class="text-sc-ink3">—</span>
 								{/if}
+								{#if trade.strategy_name}<small title={trade.strategy_name}>{trade.strategy_name}</small>{/if}
 							</td>
-							<td class="px-2 py-1.5 text-sc-ink font-bold">{String(trade.asset ?? '—').toUpperCase()}</td>
-							<td class="px-2 py-1.5 font-bold {String(trade.direction ?? '').toLowerCase() === 'short' ? 'text-red-400' : 'text-emerald-400'}">
+							<td data-col="asset" data-label="Asset" class="px-2 py-1.5 text-sc-ink font-bold">
+								{String(trade.asset ?? '—').toUpperCase()}
+								<small class="combined">{String(trade.direction ?? '—').toUpperCase()}</small>
+							</td>
+							<td data-col="side" data-label="Side" class="px-2 py-1.5 font-bold {String(trade.direction ?? '').toLowerCase() === 'short' ? 'text-red-400' : 'text-emerald-400'}">
 								{String(trade.direction ?? '—').toUpperCase()}
 							</td>
-							<td class="px-2 py-1.5">
+							<td data-col="type" data-label="Type" class="px-2 py-1.5">
 								<span
-									class="px-1.5 py-0.5 border text-[10px] uppercase {String(trade.execution_type ?? '').toLowerCase() === 'live'
+									class="rounded-md px-1.5 py-0.5 border text-[11px] uppercase {String(trade.execution_type ?? '').toLowerCase() === 'live'
 										? 'border-red-900 text-red-400'
 										: 'border-sc-line2 text-sc-ink2'}"
 									title={String(trade.execution_type ?? '—')}
@@ -614,28 +689,31 @@
 									{execTypeLabel(trade.execution_type)}
 								</span>
 							</td>
-							<td class="px-2 py-1.5 text-center">
+							<td data-col="regime" data-label="Regime" class="px-2 py-1.5 text-center">
 								{#if trade.regime}
 									<RegimeChip mini regime={trade.regime} />
 								{:else}
 									<span class="text-sc-ink4">—</span>
 								{/if}
 							</td>
-							<td class="px-2 py-1.5 font-bold {statusClass(trade.status)}">{String(trade.status ?? '—').toUpperCase()}</td>
-							<td class="px-2 py-1.5 text-right text-sc-ink2">{fmtPrice(toNumber(trade.fill_entry_price) ?? toNumber(trade.entry_price))}</td>
-							<td class="px-2 py-1.5 text-right text-sc-ink2">{fmtPrice(toNumber(trade.fill_exit_price) ?? toNumber(trade.exit_price))}</td>
-							<td class="px-2 py-1.5 text-right text-sc-ink2">{fmtUsd(notional(trade), false)}</td>
-							<td class="px-2 py-1.5 text-right font-bold {pnlClass(usd)}">
-								{usd === null && String(trade.status).toUpperCase() === 'CLOSED' ? 'Unavailable' : fmtUsd(usd)}{#if rowOpen && usd !== null}<span class="text-sc-ink3 text-[9px] ml-0.5">●</span>{/if}
+							<td data-col="status" data-label="Status" class="px-2 py-1.5 font-bold {statusClass(trade.status)}">{String(trade.status ?? '—').toUpperCase()}</td>
+							<td data-col="entry" data-label="Entry / exit" class="px-2 py-1.5 text-right text-sc-ink2">{fmtPrice(toNumber(trade.fill_entry_price) ?? toNumber(trade.entry_price))}
+								<small class="combined">→ {fmtPrice(toNumber(trade.fill_exit_price) ?? toNumber(trade.exit_price))}</small>
 							</td>
-							<td class="px-2 py-1.5 text-right font-bold {pnlClass(pct)}">{fmtPct(pct)}</td>
-							<td class="px-2 py-1.5 text-right text-sc-ink2 whitespace-nowrap">{fmtDuration(durationMs(trade))}</td>
-							<td class="px-2 py-1.5 text-right">
+							<td data-col="exit" data-label="Exit" class="px-2 py-1.5 text-right text-sc-ink2">{fmtPrice(toNumber(trade.fill_exit_price) ?? toNumber(trade.exit_price))}</td>
+							<td data-col="notional" data-label="Notional" class="px-2 py-1.5 text-right text-sc-ink2">{fmtUsd(notional(trade), false)}</td>
+							<td data-col="pnl_usd" data-label="P&L" class="px-2 py-1.5 text-right font-bold {pnlClass(usd)}">
+								{usd === null && String(trade.status).toUpperCase() === 'CLOSED' ? 'Unavailable' : fmtUsd(usd)}{#if rowOpen && usd !== null}<span class="text-sc-ink3 text-[9px] ml-0.5">●</span>{/if}
+								<small class="combined">{fmtPct(pct)} of notional</small>
+							</td>
+							<td data-col="pnl_pct" data-label="P&L / notional" class="px-2 py-1.5 text-right font-bold {pnlClass(pct)}">{fmtPct(pct)}</td>
+							<td data-col="duration" data-label="Held" class="px-2 py-1.5 text-right text-sc-ink2 whitespace-nowrap">{fmtDuration(durationMs(trade))}</td>
+							<td data-col="actions" data-label="" class="px-2 py-1.5 text-right">
 								{#if rowOpen}
 									<button
 										class="terminal-button-danger text-[12px] py-0.5"
 										on:click={() => handleMarkFailed(trade)}
-										disabled={busyTradeId === trade.id}
+										disabled={Boolean(busyTradeId)}
 									>
 										{busyTradeId === trade.id ? '…' : 'Mark Failed'}
 									</button>
@@ -645,12 +723,13 @@
 							</td>
 						</tr>
 						{#if expandedId === trade.id}
-							<tr class="bg-sc-panel border-b border-sc-line">
+							<tr class="details">
 								<td colspan={COLUMNS.length} class="px-6 py-3">
-									<div class="grid grid-cols-2 md:grid-cols-4 gap-x-8 gap-y-1.5 text-[11px]">
+									<div class="facts">
 										<div class="detail"><span class="detail-k">Trade ID</span><span class="detail-v font-mono">{trade.id ?? '—'}</span></div>
 										<div class="detail"><span class="detail-k">Strategy</span><span class="detail-v font-mono">{trade.strategy_id ?? trade.strategy ?? '—'}{trade.strategy_name ? ` · ${trade.strategy_name}` : ''}</span></div>
 										<div class="detail"><span class="detail-k">Source</span><span class="detail-v">{trade.source ?? '—'}{trade.book ? ` · book ${trade.book}` : ''}</span></div>
+										<div class="detail"><span class="detail-k">Regime</span><span class="detail-v">{#if trade.regime}<RegimeChip mini regime={trade.regime} />{:else}—{/if}</span></div>
 										<div class="detail"><span class="detail-k">Timeframe</span><span class="detail-v">{trade.timeframe ?? '—'}</span></div>
 
 										<div class="detail"><span class="detail-k">Size</span><span class="detail-v">{toNumber(trade.size) === null ? '—' : trade.size} units</span></div>
@@ -684,7 +763,7 @@
 	</div>
 
 	<!-- Pagination -->
-	<div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-t border-sc-line text-xs">
+	<div class="pagination">
 		<div class="flex items-center gap-2">
 			<button class="terminal-button text-[12px]" on:click={prevPage} disabled={offset === 0 || loading}>Prev</button>
 			<button
@@ -699,57 +778,125 @@
 		<label class="flex items-center gap-1 text-sc-ink3">
 			rows
 			<select class="filter-input" value={pageSize} on:change={changePageSize}>
-				<option value={50}>50</option>
-				<option value={100}>100</option>
-				<option value={200}>200</option>
+				{#each PAGE_SIZES as size}<option value={size}>{size}</option>{/each}
 			</select>
 		</label>
 	</div>
 	{/if}
+	</section>
 </div>
 
 <style>
-	.stat {
-		display: flex;
-		flex-direction: column;
-		justify-content: center;
-		line-height: 1.2;
+	.ledger {
+		max-width:1440px; height:100%; margin:auto; padding:clamp(12px,1.65vw,26px);
+		container:ledger / inline-size; display:flex; flex-direction:column; gap:15px;
+		color:#e4edfc; font-size:14px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere;
+		--line:#253146; --sub:#a4b5cc; --accent:#8dbfff;
 	}
-	.stat-label {
-		color: var(--text-secondary);
-		font-size: 11px;
-		text-transform: uppercase;
-		letter-spacing: 0.03em;
+	header,.heading,.actions,.actions > *,.toolbar,.filters,.pagination,.statuses,.mobile-sort {
+		display:flex; align-items:center; gap:8px; flex-wrap:wrap;
 	}
-	.stat-value {
-		color: #e5e7eb;
-		font-weight: 700;
+	header,.pagination { justify-content:space-between; }
+	.heading { gap:3px 12px; }
+	h1 { font-weight:600; font-size:24px; letter-spacing:-.65px; line-height:1.3; }
+	.heading span,.stat-sub,.detail-k,.mobile-sort,.pagination,small { font-size:12px; color:var(--sub); }
+	.actions > *,.toolbar > button,.filter-input,.mobile-sort button,.pagination button {
+		background:#111a28; color:#c1d3ec; font-weight:500; border-radius:8px; min-height:36px;
+		font-size:13px; border:1px solid #2b3b52; padding:7px 11px; max-width:100%; min-width:0;
 	}
-	.stat-sub {
-		color: var(--text-secondary);
-		font-size: 11px;
+	.actions > *:hover,.toolbar button:is(:hover,[aria-expanded=true],[aria-pressed=true]),.mobile-sort button:hover,.pagination button:hover {
+		background:#20314a; color:white;
 	}
-	.filter-input {
-		background: var(--bg-secondary);
-		border: 1px solid var(--border-color);
-		border-radius: 0.375rem;
-		color: var(--text-primary);
-		padding: 0.375rem 0.5rem;
-		font-size: 12px;
+	button:disabled {opacity:.5}
+	.actions .summary-switch,.mobile-sort { display:none; }
+	#trade-stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)) .8fr 1.35fr 1.35fr; gap:1px; background:var(--line); border:1px solid var(--line); border-radius:14px; overflow:hidden; flex-shrink:0; }
+	#trade-stats > .stat-sub { grid-column:1/-1; padding:16px; background:#101824; }
+	.stat { background:#101824; padding:15px clamp(12px,1.25cqi,18px); display:flex; flex-direction:column; gap:5px; }
+	.stat:first-child { background:linear-gradient(120deg,#182c44,#101824); }
+	.stat-label { font-size:13px; color:var(--sub); }
+	.stat-value { font-size:clamp(17px,1.5cqi,21px); font-weight:600; letter-spacing:-.45px; line-height:1.2; }
+	.stat:nth-last-child(-n+2) .stat-value { font-size:15px; }
+	.meter { margin-top:3px; background:#ff94a1; height:4px; border-radius:5px; overflow:hidden; max-width:110px; }
+	.meter i { display:block; height:100%; background:#59dabc; }
+	section { border:1px solid var(--line); border-radius:14px; background:#101824; display:flex; flex-direction:column; min-height:280px; overflow:hidden; }
+	.toolbar { padding:14px 16px; }
+	.toolbar .clear { color:var(--accent); background:none; border:none; }
+	.filter-input { background:#0b121d; color:#dce9fc; font-weight:400; }
+	.filter-input:focus { border-color:var(--accent); }
+	.search { flex:1 1 175px; }
+	.statuses { flex-wrap:nowrap; background:#0b121d; border:1px solid #2b3b52; padding:3px; gap:3px; border-radius:9px; font-size:12px; font-weight:500; }
+	.statuses button { color:var(--sub); border-radius:6px; padding:5px 11px; }
+	#trade-filters:not([hidden]) { display:grid; gap:8px; grid-template-columns:repeat(3,minmax(0,1fr)) auto auto; padding:0 16px 14px; font-size:13px; }
+	.table-scroll { overflow:auto; min-height:150px; border-top:1px solid var(--line); }
+	table { font-size:13px; }
+	thead { background:#0d1521; color:var(--sub); }
+	th { font-size:12px; font-weight:500; white-space:nowrap; }
+	th[aria-sort] { color:var(--accent); }
+	.record { border-bottom:1px solid var(--line); }
+	.record td { padding-block:10px; }
+	.record:hover,.record.active { background:#162234; }
+	.record.active { box-shadow: inset 2px 0 var(--accent); }
+	small { display:block; margin-top:3px; font-weight:400; font-size:11.5px; }
+	[data-col=strategy] small { max-width:160px; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; }
+	[data-col=expand] button { padding:6px; display:flex; align-items:center; justify-content:center; border-radius:7px; }
+	[data-col=expand] button:hover,[data-col=expand] button[aria-expanded=true] { background:#20314a; color:var(--accent); }
+	[data-col=expand] { width:42px; }
+	[data-col=actions] button { white-space:nowrap; }
+	section:not(.moreColumns) [data-col]:is([data-col=side],[data-col=regime],[data-col=exit],[data-col=pnl_pct]),
+	section:not(.hasActions) [data-col=actions],.moreColumns .combined {display:none}
+	.details { background:#0e1622; border-bottom:1px solid var(--line); box-shadow:inset 2px 0 var(--accent); }
+	.facts { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px 18px; padding:4px 0; }
+	.detail { display:grid; gap:3px; align-content:start; }
+	.pagination { padding:10px 16px; }
+	.pagination button,.pagination .filter-input { padding:5px 10px; min-height:32px; }
+	@container ledger (max-width:1170px) {
+		#trade-stats {grid-template-columns:repeat(4,minmax(0,1fr))}
+		.stat {padding:12px 14px}
+		.stat:nth-last-child(2) {grid-column:span 2}
+		#trade-filters:not([hidden]) {grid-template-columns:repeat(3,minmax(0,1fr))}
 	}
-	.filter-input:focus {
-		border-color: var(--text-secondary);
+	@container ledger (max-width:950px) {
+		section {flex-shrink:0}
+		.table-scroll {max-height:70dvh}
+		.actions .summary-switch,.mobile-sort {display:flex}
+		#trade-stats:not(.visible),thead,.columns,.record [data-col=actions]:not(:has(button)),.record [data-col=regime],.record [data-col=side],.record [data-col=exit],.record [data-col=pnl_pct] {display:none}
+		.mobile-sort {padding:0 12px 12px}
+		.mobile-sort span {margin-left:auto}
+		.mobile-sort button {font-size:16px; line-height:1}
+		.mobile-sort select {flex:1;max-width:180px}
+		table,tbody,.details,.details td,.moreColumns .combined {display:block}
+		.record {display:grid;grid-template-columns:repeat(4,minmax(0,1fr)) 38px;gap:14px 8px; padding:14px}
+		.record td {padding:0; text-align:left; min-width:0; white-space:normal}
+		.record td::before {content:attr(data-label);display:block;color:var(--sub);line-height:1.4;margin-bottom:4px;font-size:12px;font-weight:400}
+		.record [data-col=expand] {grid-area:1/5}
+		.record [data-col=asset] {grid-area:1/1}
+		.record [data-col=strategy] {grid-area:1/2}
+		.record [data-col=strategy] small {white-space:normal}
+		.record [data-col=type] {grid-area:1/3}
+		.record [data-col=status] {grid-area:1/4}
+		.record [data-col=actions] {grid-column:3/5; text-align:right}
+		.facts {grid-template-columns:repeat(3,minmax(0,1fr))}
 	}
-	.detail {
-		display: flex;
-		flex-direction: column;
+	@container ledger (max-width:640px) {
+		h1 {font-size:21px}
+		.toolbar {padding:12px}
+		#trade-stats {grid-template-columns:repeat(2,minmax(0,1fr))}
+		.stat:nth-last-child(2) {grid-column:auto}
+		.stat:last-child {grid-column:span 2}
+		.statuses {width:100%}
+		.statuses button {flex:1; padding-inline:3px}
+		#trade-filters:not([hidden]) {grid-template-columns:repeat(2,minmax(0,1fr));padding-inline:12px}
+		#trade-filters label {grid-column:1/-1}
+		#trade-filters label input {margin-left:auto; width:78%}
+		.record {grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px}
+		.record [data-col=expand] {grid-area:1/3; justify-self:end}
+		.record [data-col=strategy] {grid-column:2/-1; padding-right:30px}
+		.record [data-col=type] {grid-area:2/1}
+		.record [data-col=status] {grid-area:2/2}
+		.record [data-col=opened_at] {grid-area:2/3}
+		.record [data-col=actions] {grid-column:2/-1}
+		.details td {padding:14px}
+		.facts {grid-template-columns:repeat(2,minmax(0,1fr))}
 	}
-	.detail-k {
-		color: var(--text-secondary);
-		font-size: 11px;
-		text-transform: uppercase;
-	}
-	.detail-v {
-		color: #d1d5db;
-	}
+	@media (max-height:780px) {section {flex-shrink:0}.table-scroll {max-height:65dvh}}
 </style>

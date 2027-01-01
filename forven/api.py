@@ -234,11 +234,10 @@ def _configure_runtime_logging() -> None:
     home_env = os.environ.get("FORVEN_HOME")
     try:
         if home_env:
-            from pathlib import Path as _Path
-
+            from forven.config import configured_home
             from forven.logging_config import setup_rotating_file_logger
 
-            log_path = _Path(home_env) / "logs" / "api.log"
+            log_path = configured_home(home_env) / "logs" / "api.log"
             setup_rotating_file_logger(
                 log_path, level=logging.INFO, fmt=fmt, also_stdout=True
             )
@@ -403,7 +402,7 @@ async def lifespan(_app: FastAPI):
         log.exception("Bot replay recovery failed at startup.")
 
     # Seed core Forven agents (brain, quant-researcher, simulation-agent,
-    # risk-manager, execution-trader, full-stack-engineer,
+    # risk-manager, full-stack-engineer,
     # strategy-developer). This used to run only when
     # the Discord bot connected, which left a fresh install with an empty
     # `agents` table and every PATCH /api/agents/*/model returning 404.
@@ -510,7 +509,7 @@ async def lifespan(_app: FastAPI):
 
             _runtime_threads.extend(start_runtime_threads(where="API"))
             return
-        from forven.runtime_stack import prepare_runtime
+        from forven.runtime_stack import prepare_runtime, start_mainnet_research, start_research_coordinator
         from forven.scheduler import run_scheduler_loop
 
         prepare_runtime()
@@ -549,6 +548,10 @@ async def lifespan(_app: FastAPI):
                 clear_boot_recovery_pending("daemon_unavailable")
             except Exception:
                 log.warning("Could not release the paper recovery gate after daemon-start failure", exc_info=True)
+        # The API's legacy event-loop fallback also drains owned threads before
+        # releasing the process lock. Keep scans off the request event loop.
+        start_research_coordinator(_runtime_threads)
+        start_mainnet_research(_runtime_threads)
 
     _runtime_lock_retry_stop = threading.Event()
     _runtime_retry: threading.Thread | None = None

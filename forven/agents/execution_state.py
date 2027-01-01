@@ -194,6 +194,8 @@ def resume_checkpoint(task_id: int) -> dict:
     """Queue only a verified checkpoint; never erase an uncertain tool boundary."""
     from fastapi import HTTPException
 
+    from forven.research_missions.brain_missions import assignment_hold
+
     db = importlib.import_module("forven.db")
     with db.get_db() as conn:
         row = conn.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
@@ -228,6 +230,8 @@ def resume_checkpoint(task_id: int) -> dict:
             raise HTTPException(409, "Use Missions to resume a directed comparison.")
         if current != row or load_execution(task_id, row["agent_id"]).checkpoint != saved:
             raise HTTPException(409, "Task or tool state changed. Refresh and inspect the latest checkpoint.")
+        if reason := assignment_hold(conn, current):
+            raise HTTPException(409, reason)
         if db.unresolved_agent_call(conn, task_id):
             raise HTTPException(409, "Reconcile the outstanding provider receipt before resuming this task.")
         if db.agent_task_is_retired(conn, row["agent_id"], row["type"]):
@@ -239,6 +243,8 @@ def resume_checkpoint(task_id: int) -> dict:
             "UPDATE agent_tasks SET status='pending',retry_at=NULL,started_at=NULL,completed_at=NULL,error=NULL "
             "WHERE id=? AND status='blocked'", (task_id,),
         ).rowcount
+        if changed == 1:
+            db.record_queue_reentry(conn, task_id)
     if changed != 1:
         raise HTTPException(409, "Task state changed; refresh before trying again")
     return {"ok": True, "task_id": task_id, "status": "pending"}

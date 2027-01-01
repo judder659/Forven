@@ -730,7 +730,10 @@ def register_backtesting_strategy(
         if worker_task:
             from forven.db import kv_read_scope
             from forven.strategies.candidate_checks import CREATION_TASK_TYPES, validate_agent_registration
-            from forven.strategy_creation import _creation_task, declared_registration_error, link_challenge_registration
+            from forven.research_missions import commission_record
+            from forven.strategy_creation import (
+                _creation_task, declared_registration_error, link_challenge_registration, observed_selection_end,
+            )
 
             # The INSERT holds the writer lock. Recheck ownership and the
             # actual stored market before committing either side of the link.
@@ -746,6 +749,14 @@ def register_backtesting_strategy(
                     raise HTTPException(status_code=409, detail=error)
                 if receipt:
                     link_challenge_registration(task["id"], strategy_id, receipt)
+                elif commission_record.lookup(conn, task, active=True):
+                    try:
+                        end = observed_selection_end(ref)
+                        if end is None:
+                            raise ValueError("The study cutoff is unavailable.")
+                        commission_record.register(conn, task, row, observed_end=end.isoformat())
+                    except ValueError as exc:
+                        raise HTTPException(status_code=409, detail=str(exc)) from exc
             if receipt:
                 # The scheduled hypothesis records the authoring call. The
                 # configured model may have changed or never handled this task.

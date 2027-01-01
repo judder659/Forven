@@ -33,6 +33,7 @@
 	export let market: AssetMarketContext | null = null;
 	export let asset = '';
 	export let livePrice: number | null = null;
+	export let mark: number | null = null;
 	export let refreshToken = 0;
 	export let now = Date.now();
 	/** ATR(14) on the strategy's own timeframe, for the ticket's suggested stop. */
@@ -171,7 +172,7 @@
 		generation += 1;
 	});
 
-	$: price = livePrice ?? (Number.isFinite(session.current_price) && session.current_price > 0 ? session.current_price : null);
+	$: price = mark;
 	$: dayAgo = (() => {
 		if (!bars.length) return null;
 		const cutoff = parseTs(bars[bars.length - 1].timestamp);

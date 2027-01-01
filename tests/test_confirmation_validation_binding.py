@@ -75,7 +75,7 @@ def candidate(forven_db: object) -> dict:
     return workflow
 
 
-def _bind_execution(folds: dict | None = None) -> None:
+def _bind_execution(folds: dict | None = None, *, trade_mode: str = "long_only") -> None:
     """Upgrade only the promotion cases. Legacy linkage tests exercise their original writer."""
     from forven.data_provenance import stamp_data_fingerprint
     from forven.strategies import registry
@@ -83,7 +83,7 @@ def _bind_execution(folds: dict | None = None) -> None:
     from tests.test_promotion_execution_contract import _contract
 
     registry.discover(include_custom=False)
-    contract = _contract()
+    contract = _contract(trade_mode=trade_mode)
     cfg = confirmation_config(contract, "ETH/USDT", params={}, as_of=_PIN, whole_window=True)
     cfg["params_hash"] = params_fingerprint("{}")
     scores, job = bound_walk_forward(

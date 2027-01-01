@@ -15,12 +15,17 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, Awaitable, Callable
 
 _HEARTBEAT_EVERY_SECONDS = 30.0
 
 _tracker: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "agent_loop_progress", default=None
+)
+_worker: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "queue_worker_progress", default=None
 )
 
 
@@ -41,21 +46,31 @@ def reset_tracker(token: contextvars.Token) -> None:
     _tracker.reset(token)
 
 
+@contextmanager
+def worker_heartbeat(callback: Callable[[], Any]) -> Iterator[None]:
+    """Share one throttled heartbeat across all turns in this queue poll."""
+    token = _worker.set(new_tracker(callback))
+    try:
+        yield
+    finally:
+        _worker.reset(token)
+
+
 def note_progress() -> None:
     """Record that the current loop just did something (no-op when unwatched)."""
-    tracker = _tracker.get()
-    if tracker is None:
-        return
     now = time.monotonic()
-    tracker["last"] = now
-    tracker["events"] += 1
-    heartbeat = tracker.get("heartbeat")
-    if heartbeat is not None and now - tracker["last_beat"] >= _HEARTBEAT_EVERY_SECONDS:
-        tracker["last_beat"] = now
-        try:
-            heartbeat()
-        except Exception:  # noqa: BLE001 - a missed heartbeat must never break the run
-            pass
+    for tracker in (_tracker.get(), _worker.get()):
+        if tracker is None:
+            continue
+        tracker["last"] = now
+        tracker["events"] += 1
+        heartbeat = tracker.get("heartbeat")
+        if heartbeat is not None and now - tracker["last_beat"] >= _HEARTBEAT_EVERY_SECONDS:
+            tracker["last_beat"] = now
+            try:
+                heartbeat()
+            except Exception:  # noqa: BLE001 - a missed heartbeat must never break the run
+                pass
 
 
 async def run_with_progress_watchdog(

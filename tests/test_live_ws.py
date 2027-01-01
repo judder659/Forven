@@ -272,6 +272,8 @@ NOTIFICATIONS_DDL = """
         source TEXT,
         title TEXT,
         summary TEXT,
+        body TEXT,
+        dedupe_key TEXT,
         status TEXT,
         metadata TEXT,
         created_at TEXT
@@ -329,6 +331,8 @@ def test_live_websocket_pushes_new_notifications_with_their_category(monkeypatch
             payload = _await_message(websocket, lambda m: m.get("type") == "notification")
             data = payload["data"]
             assert data["title"] == "Live open blocked (BTC)"
+            assert data["ack_token"] and data["notification_scope"]
+            assert "body" not in data and "dedupe_key" not in data
             assert data["category"] == "live_entry_blocked"
             assert data["severity"] == "warn"
             assert data["actionable"] is True

@@ -19,6 +19,7 @@ import logging
 import math
 import os
 import signal
+import sqlite3
 import sys
 import threading
 import time
@@ -40,8 +41,11 @@ except ImportError:  # pragma: no cover - non-Windows fallback
     msvcrt = None
 
 from forven.service_lock import ServiceLock, read_service_pid
+from forven.venue_activity import has_unsettled_exchange_activity
 from forven.config import FORVEN_HOME, ensure_dirs, get_execution_mode
-from forven.db import get_db, init_runtime_db, kv_get, kv_set_best_effort, log_activity
+from forven.db import (
+    get_db, init_runtime_db, kv_get, kv_read_scope, kv_set_best_effort, log_activity,
+)
 from forven.exchange.hyperliquid import (
     HyperLiquidFeed,
     _get_creds,
@@ -413,6 +417,32 @@ def _recovery_hold(state: dict) -> bool:
     )
 
 
+def _recorded_exchange_exposure(state: dict) -> bool:
+    """Keep the last observed positions and orders until that route can be checked again."""
+    return bool(state.get("recovery_position_count") or state.get("recovery_open_order_count"))
+
+
+def _recovery_route_in_use(state: dict) -> bool:
+    """Preserve the verified route for trades opened since the last reconciliation."""
+    if _recovery_hold(state) or _recorded_exchange_exposure(state):
+        return True
+    if not (state.get("recovery_network") or state.get("last_reconcile_scope") or state.get("recovery_account_scope")):
+        return False
+    try:
+        # During owner handoff this uses the writer's view of both the receipt
+        # and new activity. A reservation may not have a trade or order ID yet.
+        with kv_read_scope() as conn:
+            return has_unsettled_exchange_activity(conn)
+    except (sqlite3.Error, OSError):
+        log.warning("Cannot check open trades. Retaining the previous exchange route.")
+        return True
+
+
+def _recovery_network_changed(state: dict, network: str) -> bool:
+    prior = state.get("recovery_network")
+    return bool(prior and prior != network and _recovery_route_in_use(state))
+
+
 def _checked_reconciliation(recon: object, network: str) -> dict:
     """Require positive evidence of alignment before resolving a recovery gate."""
     if not isinstance(recon, dict):
@@ -516,21 +546,20 @@ def clear_boot_recovery_pending(reason: str = "daemon_unavailable") -> None:
     try:
         credentials = _get_creds()
     except FileNotFoundError:
-        pass
+        credentials = None
     except Exception:
         log.error("Unable to read exchange credentials. Check permissions and restart the daemon.")
         return
-    else:
-        if not _only_default_paper_network(credentials):
-            log.error("Daemon unavailable. Exchange entries remain blocked until recovery is verified.")
-            return
+    if credentials is not None and credentials != {"USE_TESTNET": "true"}:
+        log.error("Daemon unavailable. Exchange entries remain blocked until recovery is verified.")
+        return
     with kv_write_scope():
         state = kv_get("daemon_state", {})
         if not isinstance(state, dict) or _recovery_hold(state):
             return
         if (
             str(state.get("recovery_status") or "").strip().lower() != "checking"
-            or state.get("recovery_position_count") or state.get("recovery_open_order_count")
+            or not _unconfigured_paper_profile(state)
             or _running_recovery_owner(state)
         ):
             return
@@ -788,24 +817,28 @@ def _persist_exchange_account_snapshot(
     return normalized
 
 
-def _only_default_paper_network(credentials: object) -> bool:
-    """The API seeds the Testnet preference before the first daemon starts.
+def _unconfigured_paper_profile(state: dict | None = None) -> bool:
+    """Check local evidence before skipping an unavailable exchange account.
 
-    A network flag is not an account. Only a local paper profile with no
-    evidence of credential configuration, live deployment or exposure may
-    skip the venue read. Never select a different source of credentials.
+    Earlier installs saved a Testnet preference on first boot. New installs
+    leave that value unset so they can use externally configured credentials.
+    Neither case rules out an existing deployment or unresolved exposure.
     """
-    if credentials != {"USE_TESTNET": "true"} or get_execution_mode() != "paper":
+    if get_execution_mode() != "paper" or (state and _recorded_exchange_exposure(state)):
         return False
     from pathlib import Path
     from forven.exchange.hyperliquid import _get_creds_path
 
     try:
         settings = kv_get("forven:settings", {})
-        if settings.get("hyperliquid_testnet") is not True or any(settings.get(field) for field in (
+        preference = settings.get("hyperliquid_testnet")
+        if (preference is not None and preference is not True) or any(settings.get(field) for field in (
             "hyperliquid_wallet", "hyperliquid_api_address", "hyperliquid_has_key",
             "live_books_enabled", "hyperliquid_long_book_address", "hyperliquid_short_book_address",
         )):
+            return False
+        secrets = kv_get("forven:settings:secrets", {})
+        if not isinstance(secrets, dict) or secrets.get("hyperliquid_private_key"):
             return False
         if any(os.environ.get(field) for field in (
             "FORVEN_HL_WALLET_ADDRESS", "FORVEN_HL_API_KEY", "FORVEN_HL_API_SECRET", "FORVEN_HL_CREDS_PATH",
@@ -820,14 +853,11 @@ def _only_default_paper_network(credentials: object) -> bool:
             pass
         else:
             return False
-        with get_db() as conn:
+        with kv_read_scope() as conn:
+            if has_unsettled_exchange_activity(conn):
+                return False
             exposure = conn.execute(
-                """SELECT 1 FROM trades
-                    WHERE status IN ('OPEN','PENDING','PENDING_OPEN','OPENING','SUBMITTED','CLOSING')
-                      AND LOWER(TRIM(COALESCE(execution_type,''))) NOT IN ('paper','paper_challenger','replay')
-                   UNION ALL SELECT 1 FROM portfolio_positions
-                    WHERE LOWER(TRIM(COALESCE(execution_type,''))) NOT IN ('paper','paper_challenger','replay')
-                   UNION ALL SELECT 1 FROM strategies WHERE stage='live_graduated' OR status='live_graduated'
+                """SELECT 1 FROM strategies WHERE stage='live_graduated' OR status='live_graduated'
                    UNION ALL SELECT 1 FROM bot_configs WHERE LOWER(TRIM(execution_mode))='live'
                    LIMIT 1"""
             ).fetchone()
@@ -837,12 +867,46 @@ def _only_default_paper_network(credentials: object) -> bool:
         return False
 
 
+_UNCONFIRMED_LIVE_NETWORK = (
+    "New entries are on hold. Select the active wallet's network explicitly. For an external wallet, "
+    "set FORVEN_HL_USE_TESTNET to true for Testnet or false for Mainnet, then restart and verify reconciliation."
+)
+
+
+def live_network_unconfirmed(mode: str, credentials: dict | None = None) -> bool:
+    """Never treat a legacy routing fallback as an operator's network choice."""
+    if mode not in {"live", "mainnet"}:
+        return False
+    if credentials is None:
+        try:
+            credentials = _get_creds()
+        except FileNotFoundError as exc:
+            if str(exc).startswith("HyperLiquid credentials are not configured."):
+                return False
+            raise
+    if not any(credentials.get(k) for k in ("HL_WALLET_ADDRESS", "HL_API_KEY", "HL_API_SECRET")):
+        return False
+
+    # The legacy reader maps every non-null, unrecognized Settings flag to
+    # false. Verify the source value before trusting the resolved network.
+    from forven.venue_activity import parse_testnet_choice
+
+    choice = parse_testnet_choice(credentials.get("USE_TESTNET"))
+    settings = kv_get("forven:settings", {})
+    if not isinstance(settings, dict) or choice is None:
+        return True
+    raw = settings.get("hyperliquid_testnet")
+    return raw is not None and parse_testnet_choice(raw) is not choice
+
+
 def _exchange_credentials_status() -> tuple[bool, str | None]:
     try:
         credentials = _get_creds()
+        if live_network_unconfirmed(get_execution_mode(), credentials):
+            return False, _UNCONFIRMED_LIVE_NETWORK
     except Exception as exc:
         return False, str(exc)
-    if _only_default_paper_network(credentials):
+    if credentials == {"USE_TESTNET": "true"} and _unconfigured_paper_profile():
         return False, "No Hyperliquid account configured."
     return True, None
 
@@ -1171,6 +1235,24 @@ def _recovery_wallet_matches(state: dict, testnet: bool) -> bool:
     return expected is None or (bool(expected) and expected == account_scope(testnet))
 
 
+def _begin_reconcile_read(state: dict) -> None:
+    """Retire the old success receipt without forgetting which wallet has exposure."""
+    previous = state.get("last_reconcile_scope")
+    if previous and not state.get("recovery_account_scope") and _recovery_route_in_use(state):
+        state["recovery_account_scope"] = previous
+    state.pop("last_reconcile_scope", None)
+
+
+def _record_reconcile_wallet(state: dict, testnet: bool, checked_scope: str | None, recon: dict) -> None:
+    """A confirmed discrepancy belongs to a particular wallet just as a clean check does."""
+    if not checked_scope or recon.get("testnet") is not testnet or checked_scope != account_scope(testnet):
+        return
+    if recon.get("discrepancies"):
+        state["recovery_account_scope"] = checked_scope
+    elif recon.get("synced") is True and not recon.get("error"):
+        state["last_reconcile_scope"] = checked_scope
+
+
 def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
     """Verify exchange state before the daemon loop starts accepting new entries."""
     mode = str(get_execution_mode() or "paper").strip().lower()
@@ -1178,8 +1260,8 @@ def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
     network = _network_label(testnet)
     # Bind a successful reconciliation to the wallet observed on both
     # sides of the read. Display-only position refreshes cannot renew it.
-    state.pop("last_reconcile_scope", None)
-    checked_scope = account_scope(False) if not testnet else None
+    _begin_reconcile_read(state)
+    checked_scope = account_scope(testnet)
     batch_id = f"startup-{uuid4().hex[:12]}"
     started_at = _iso_now()
 
@@ -1191,7 +1273,18 @@ def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
     # genuine blocks.)
     prior_genuine_block = _recovery_hold(state)
     prior_network = state.get("recovery_network")
-    if prior_genuine_block and prior_network and prior_network != network:
+    creds_available, creds_error = _exchange_credentials_status()
+    if not creds_available and creds_error == _UNCONFIRMED_LIVE_NETWORK:
+        # No network was checked. Keep an existing hold/exposure bound to
+        # its original network; never stamp a new hold with a guessed route.
+        state["recovery_network_unconfirmed"] = True
+        return _set_recovery_state(
+            state, recovery_active=True, recovery_status="blocked", recovery_requires_operator=True,
+            recovery_network=prior_network if _recovery_route_in_use(state) else None,
+            recovery_summary=creds_error, recovery_last_checked_at=started_at,
+        )
+    state.pop("recovery_network_unconfirmed", None)
+    if _recovery_network_changed(state, network):
         return _set_recovery_state(
             state, recovery_active=True, recovery_status="blocked", recovery_requires_operator=True,
             recovery_summary=f"Reconcile the outstanding {prior_network} hold before switching to {network}.",
@@ -1209,19 +1302,18 @@ def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
         recovery_active=True,
         recovery_status="checking",
         recovery_started_at=started_at,
-        recovery_position_count=0,
+        recovery_position_count=state.get("recovery_position_count", 0),
         recovery_discrepancy_count=state.get("recovery_discrepancy_count", 0),
         recovery_requires_operator=prior_genuine_block,
         recovery_batch_id=batch_id,
         recovery_summary=f"Startup recovery check running against Hyperliquid {network}.",
-        recovery_open_order_count=0,
+        recovery_open_order_count=state.get("recovery_open_order_count", 0),
         recovery_last_checked_at=started_at,
         recovery_network=network,
     )
 
-    creds_available, creds_error = _exchange_credentials_status()
     if not creds_available:
-        if mode == "paper" and not prior_genuine_block:
+        if mode == "paper" and not prior_genuine_block and _unconfigured_paper_profile(state):
             return _set_recovery_state(
                 state,
                 recovery_active=False,
@@ -1271,7 +1363,7 @@ def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
                 recovery_last_checked_at=_iso_now(),
             )
         if (not _recovery_wallet_matches(state, testnet)
-                or (checked_scope and checked_scope != account_scope(False))):
+                or (checked_scope and checked_scope != account_scope(testnet))):
             return _set_recovery_state(
                 state, recovery_active=True, recovery_status="error", recovery_requires_operator=True,
                 recovery_summary=_WRONG_RECOVERY_WALLET, recovery_last_checked_at=_iso_now(),
@@ -1371,8 +1463,7 @@ def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
     active = discrepancy_count > 0
     if not active:
         state.pop("recovery_account_scope", None)
-        if checked_scope and recon.get("testnet") is False and checked_scope == account_scope(False):
-            state["last_reconcile_scope"] = checked_scope
+    _record_reconcile_wallet(state, testnet, checked_scope, recon)
     return _set_recovery_state(
         state,
         recovery_active=active,
@@ -1503,6 +1594,7 @@ def _update_recovery_state_from_reconcile(state: dict, recon: dict | None, *, so
         return
 
     state.pop("recovery_account_scope", None)
+    state.pop("recovery_network_unconfirmed", None)
     next_status = "resolved" if state.get("recovery_active") else "ok"
     summary = (
         f"{source.capitalize()} reconciliation resolved exchange recovery on Hyperliquid {network}."
@@ -2297,11 +2389,14 @@ async def _run_tick(state: dict, prices: dict[str, float], source: str, last_rec
         owner = state
         state = dict(owner)
         state["last_reconcile_attempt"] = _iso_now()
-        state.pop("last_reconcile_scope", None)
+        _begin_reconcile_read(state)
         try:
             mode = str(get_execution_mode() or "paper").strip().lower()
             creds_available, creds_error = _exchange_credentials_status()
-            if not creds_available and mode == "paper" and not _recovery_hold(state):
+            if (
+                not creds_available and mode == "paper" and not _recovery_hold(state)
+                and _unconfigured_paper_profile(state)
+            ):
                 state["last_reconcile"] = _iso_now()
                 state["last_reconcile_status"] = "skipped_no_credentials"
                 state["last_reconcile_error"] = None
@@ -2318,7 +2413,9 @@ async def _run_tick(state: dict, prices: dict[str, float], source: str, last_rec
                     recovery_last_checked_at=state["last_reconcile"],
                 )
             elif not creds_available:
-                recon = {"error": creds_error or "missing Hyperliquid credentials"}
+                if creds_error == _UNCONFIRMED_LIVE_NETWORK:
+                    state["recovery_network_unconfirmed"] = True
+                recon = {"error": creds_error or "missing Hyperliquid credentials", "invalid": True}
                 state["last_reconcile"] = _iso_now()
                 state["last_reconcile_status"] = "error"
                 state["last_reconcile_error"] = str(recon["error"])
@@ -2326,9 +2423,9 @@ async def _run_tick(state: dict, prices: dict[str, float], source: str, last_rec
             else:
                 checked_testnet = _get_testnet()
                 checked_network = _network_label(checked_testnet)
-                checked_scope = account_scope(False) if not checked_testnet else None
+                checked_scope = account_scope(checked_testnet)
                 prior_network = state.get("recovery_network")
-                if _recovery_hold(state) and prior_network and prior_network != checked_network:
+                if _recovery_network_changed(state, checked_network):
                     recon = {"error": f"Reconcile the outstanding {prior_network} hold before switching networks.", "invalid": True}
                 elif not _recovery_wallet_matches(state, checked_testnet):
                     recon = {"error": _WRONG_RECOVERY_WALLET, "invalid": True}
@@ -2343,10 +2440,11 @@ async def _run_tick(state: dict, prices: dict[str, float], source: str, last_rec
                     if checked_testnet != _get_testnet():
                         recon = {"error": "Network changed during reconciliation. Verify the original network.", "invalid": True}
                     elif (not _recovery_wallet_matches(state, checked_testnet)
-                          or (checked_scope and checked_scope != account_scope(False))):
+                          or (checked_scope and checked_scope != account_scope(checked_testnet))):
                         recon = {"error": _WRONG_RECOVERY_WALLET, "invalid": True}
                 recon = _checked_reconciliation(recon, checked_network)
                 _update_recovery_state_from_reconcile(state, recon, source="periodic")
+                _record_reconcile_wallet(state, checked_testnet, checked_scope, recon)
 
                 if isinstance(recon, dict) and recon.get("discrepancies"):
                     state["last_reconcile"] = _iso_now()
@@ -2377,8 +2475,6 @@ async def _run_tick(state: dict, prices: dict[str, float], source: str, last_rec
                 elif isinstance(recon, dict):
                     state["last_reconcile"] = _iso_now()
                     state["last_reconcile_status"] = "ok"
-                    if checked_scope and recon.get("testnet") is False and checked_scope == account_scope(False):
-                        state["last_reconcile_scope"] = checked_scope
                     state["last_reconcile_error"] = None
                     state["reconciliation_issues"] = 0
         except Exception as e:
@@ -2552,9 +2648,7 @@ async def async_market_loop(state: dict):
 
     _LOOP_STALL_WATCHDOG = LoopStallWatchdog("daemon")
     stall_watch_task = spawn(_LOOP_STALL_WATCHDOG.run(), name="daemon-loop-stall-watch")
-    # Fill the coin cache off the loop before anything on the loop asks for it.
-    await asyncio.to_thread(_refresh_active_coins)
-    active_coins_task = spawn(_active_coins_refresher(), name="daemon-active-coins")
+    active_coins_task: asyncio.Task | None = None
 
     price_queue: asyncio.Queue = asyncio.Queue(maxsize=100)
 
@@ -2580,17 +2674,22 @@ async def async_market_loop(state: dict):
     consumer: asyncio.Task | None = None
     feeder: asyncio.Task | None = None
 
-    async def _start_market_workers() -> tuple[asyncio.Task, asyncio.Task]:
-        # Source-aware price feed: Binance (the lead exchange) by default so paper
-        # marking/display uses REAL Binance prices, not HyperLiquid testnet.
-        if resolve_market_data_source() == "binance":
-            feed = BinancePriceFeed(coins=_active_coins, on_price=on_price)
-        else:
-            feed = HyperLiquidFeed(coins=_active_coins, on_price=on_price)
-        return (
-            spawn(_price_consumer(price_queue, state), name="daemon-price-consumer"),
-            spawn(feed.start(), name="daemon-feed"),
-        )
+    def _ensure_market_workers() -> None:
+        nonlocal consumer, feeder
+        # The outer daemon remains alive when a child exits. Keep the other
+        # worker running, especially a consumer in the middle of a risk check.
+        if consumer is None or consumer.done():
+            if consumer is not None:
+                log.warning("Restarting the stopped daemon price consumer")
+            consumer = spawn(_price_consumer(price_queue, state), name="daemon-price-consumer")
+        if feeder is None or feeder.done():
+            if feeder is not None:
+                log.warning("Restarting the stopped daemon price feed")
+            if resolve_market_data_source() == "binance":
+                feed = BinancePriceFeed(coins=_active_coins, on_price=on_price)
+            else:
+                feed = HyperLiquidFeed(coins=_active_coins, on_price=on_price)
+            feeder = spawn(feed.start(), name="daemon-feed")
 
     async def _stop_market_workers() -> None:
         nonlocal consumer, feeder
@@ -2618,9 +2717,15 @@ async def async_market_loop(state: dict):
     bar_close_scan_task: asyncio.Task | None = None
     stale_poll_warned = False  # STALE-REPUBLISH-1: one warning per price-API outage
     try:
+        # A failed or cancelled first refresh must also stop the watchdog and
+        # passive capture before the supervisor starts another daemon.
+        await asyncio.to_thread(_refresh_active_coins)
+        active_coins_task = spawn(_active_coins_refresher(), name="daemon-active-coins")
         while not shutdown.is_set():
             try:
                 await asyncio.sleep(1)
+                if shutdown.is_set():
+                    break
                 if not autonomous_runtime_allowed():
                     if consumer is not None or feeder is not None:
                         await _stop_market_workers()
@@ -2629,8 +2734,8 @@ async def async_market_loop(state: dict):
                     await asyncio.to_thread(_persist_daemon_state, state)
                     continue
 
-                if consumer is None or feeder is None:
-                    consumer, feeder = await _start_market_workers()
+                if consumer is None or feeder is None or consumer.done() or feeder.done():
+                    _ensure_market_workers()
                     state["market_loop_status"] = "active"
                     await asyncio.to_thread(_persist_daemon_state, state)
 
@@ -2716,18 +2821,17 @@ async def async_market_loop(state: dict):
                 await asyncio.sleep(1)
     finally:
         _LOOP_STALL_WATCHDOG.stop()
-        stall_watch_task.cancel()
-        active_coins_task.cancel()
+        auxiliary = [task for task in (stall_watch_task, active_coins_task, liq_capture_task) if task is not None]
+        for task in auxiliary:
+            task.cancel()
         await _stop_market_workers()
-        if liq_capture_task is not None:
-            liq_capture_task.cancel()
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(liq_capture_task, return_exceptions=True),
-                    timeout=SHUTDOWN_GRACE_SECONDS,
-                )
-            except asyncio.TimeoutError:
-                log.warning("Liquidation capture shutdown timed out")
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*auxiliary, return_exceptions=True),
+                timeout=SHUTDOWN_GRACE_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            log.warning("Daemon helper shutdown timed out")
 
 
 def _begin_owner_recovery(state: dict) -> bool:
@@ -2739,7 +2843,10 @@ def _begin_owner_recovery(state: dict) -> bool:
         if not isinstance(prior, dict):
             raise RuntimeError("Cannot verify prior recovery. Check database health before starting the daemon.")
         held = _recovery_hold(prior)
-        if prior.get("recovery_active") or held or prior.get("recovery_status") == "checking":
+        if (
+            prior.get("recovery_active") or prior.get("recovery_status") == "checking"
+            or _recovery_route_in_use(prior)
+        ):
             _replace_recovery(state, prior)
         elif "recovery_operator_revision" in prior:
             state["recovery_operator_revision"] = prior["recovery_operator_revision"]

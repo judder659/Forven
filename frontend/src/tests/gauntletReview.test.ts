@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PipelineExplainStrategy } from '$lib/api/lifecycle';
 import StrategyPeek from '$lib/components/forge/StrategyPeek.svelte';
 import GauntletStatusCard from '$lib/components/robustness/GauntletStatusCard.svelte';
+import { ApiOutcomeUnknownError } from '$lib/api/core';
 import { parseManagerRow } from '$lib/utils/strategy';
 
 const api = vi.hoisted(() => ({ status: vi.fn(), approvals: vi.fn(), retry: vi.fn() }));
@@ -81,6 +82,21 @@ describe('Gauntlet status evidence and approvals', () => {
 		await fireEvent.click(await screen.findByRole('button', { name: 'Request new paper review' }));
 		expect(await screen.findByText(/gate could not be queued/)).toBeTruthy();
 		expect(screen.queryByRole('button', { name: 'Promote' })).toBeNull();
+	});
+
+	it('checks the current approval once after the retry response is lost', async () => {
+		api.status.mockResolvedValueOnce({
+			...report, promotion_reason: 'Paper approval #27 expired.',
+			paper_review_retry: {
+				step_id: 'gate-4', approval_id: 27, decision: 'expired', confirmation_id: 'C1', updated_at: 'v1',
+			},
+		}).mockResolvedValue({ ...report, pending_paper_approval_id: 28 });
+		api.retry.mockRejectedValue(new ApiOutcomeUnknownError('POST', '/gauntlet/retry'));
+		card();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Request new paper review' }));
+		expect((await screen.findByTestId('gauntlet-approval-pending')).textContent).toContain('#28');
+		expect(api.retry).toHaveBeenCalledExactlyOnceWith('gate-4', 'v1');
+		expect(api.status).toHaveBeenCalledTimes(2);
 	});
 
 	it.each([

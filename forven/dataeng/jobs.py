@@ -5,7 +5,8 @@ storage reclaim and the automatic collection ticks are all rows in the
 ``data_jobs`` table (migration ``2026_09_data_jobs``) with one state machine:
 
     queued -> running -> succeeded | failed | cancelled
-    queued/running at a backend restart -> interrupted
+    orphaned download -> queued under a new owner
+    other queued/running jobs at restart -> interrupted
 
 Work runs on per-lane thread pools (a lane is a venue or "local"), so a slow
 Binance Vision import never blocks a Hyperliquid refresh, and each lane's
@@ -161,6 +162,10 @@ def _host_identity() -> str:
     return hashlib.sha256(socket.gethostname().encode()).hexdigest()
 
 
+def _local_owner() -> str:
+    return json.dumps({"pid": os.getpid(), "born": psutil.Process().create_time(), "host": _host_identity()})
+
+
 def _owner_gone(raw: str) -> bool:
     """An inaccessible or foreign process is not evidence of a crash."""
     owner = _loads(raw, None)
@@ -188,6 +193,7 @@ def _update(job_id: str, *, expected: str | None = None, **fields: Any) -> bool:
     columns = ", ".join(f"{name} = ?" for name in fields)
     from forven.db import get_db
 
+    cleanup = False
     states = (expected,) if expected else ACTIVE_STATUSES
     placeholders = ",".join("?" for _ in states)
     with get_db() as conn:
@@ -197,6 +203,16 @@ def _update(job_id: str, *, expected: str | None = None, **fields: Any) -> bool:
         ).rowcount
         if changed and fields.get("status") in TERMINAL_STATUSES:
             conn.execute("DELETE FROM kv WHERE key=?", (_OWNER_PREFIX + job_id,))
+            cleanup = conn.execute("SELECT kind FROM data_jobs WHERE id=?", (job_id,)).fetchone()[0] == "download"
+    if cleanup:
+        # Retain pages until the terminal receipt is committed.
+        from forven.dataeng.download_pages import discard
+        from forven.db import FORVEN_DB
+
+        try:
+            discard(FORVEN_DB, job_id)
+        except OSError:
+            log.warning("Could not remove download checkpoints for %s", job_id, exc_info=True)
     return bool(changed)
 
 
@@ -423,7 +439,7 @@ def submit(
         raise ValueError(f"unknown data job kind: {kind!r}")
     from forven.db import get_db_immediate
 
-    owner = {"pid": os.getpid(), "born": psutil.Process().create_time(), "host": _host_identity()}
+    owner = _local_owner()
     now = _now_iso()
     job_id = f"dj-{uuid.uuid4().hex[:12]}"
     with _lock:
@@ -460,8 +476,16 @@ def submit(
             )
             conn.execute(
                 "INSERT INTO kv (key, value, updated_at) VALUES (?,?,?)",
-                (_OWNER_PREFIX + job_id, json.dumps(owner), now),
+                (_OWNER_PREFIX + job_id, owner, now),
             )
+    _dispatch(job_id, lane, runner)
+    job = get_job(job_id)
+    assert job is not None
+    return job
+
+
+def _dispatch(job_id: str, lane: str, runner: Runner) -> None:
+    with _lock:
         _done_events[job_id] = threading.Event()
     try:
         _executor(str(lane or "local")).submit(_run, job_id, runner)
@@ -476,9 +500,6 @@ def submit(
                 event = _done_events.pop(job_id, None)
             if event is not None:
                 event.set()
-    job = get_job(job_id)
-    assert job is not None
-    return job
 
 
 def register_runner(kind: str, factory: RunnerFactory) -> None:
@@ -620,6 +641,7 @@ def list_jobs(
     since: str | None = None,
     limit: int = 50,
     offset: int = 0,
+    order_by_update: bool = False,
 ) -> dict[str, Any]:
     """Newest-first page of jobs: ``{"total": n, "jobs": [...]}``. ``origin``
     matches exactly, or by prefix when it ends with ``:`` (``strategy:``)."""
@@ -653,10 +675,11 @@ def list_jobs(
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     limit = max(1, min(int(limit or 50), 500))
     offset = max(0, int(offset or 0))
+    order = "updated_at" if order_by_update else "created_at"
     with get_db() as conn:
         total = int(conn.execute(f"SELECT COUNT(*) FROM data_jobs {where}", params).fetchone()[0])
         rows = conn.execute(
-            f"SELECT * FROM data_jobs {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            f"SELECT * FROM data_jobs {where} ORDER BY {order} DESC, id DESC LIMIT ? OFFSET ?",
             (*params, limit, offset),
         ).fetchall()
     return {"total": total, "jobs": [_row_to_job(row) for row in rows]}
@@ -693,19 +716,61 @@ def jobs_summary() -> dict[str, Any]:
     }
 
 
+def _resume_download(row: Any) -> bool:
+    """Handle a dead owner's download once, even with simultaneous API startups."""
+    from forven.db import get_db_immediate
+
+    params = _loads(row["params_json"], None)
+    with _lock:
+        factory = _runner_factories.get("download")
+    required = ("symbol", "timeframe", "exchange", "venue")
+    if factory is None or not isinstance(params, dict) or not all(
+        isinstance(params.get(key), str) and params[key] for key in required
+    ):
+        return False
+    runner = factory(params)
+    owner = _local_owner()
+    now = _now_iso()
+    with get_db_immediate() as conn:
+        # A successor can already be running with the same status. Compare
+        # the exact owner we probed before changing either row.
+        current = conn.execute(
+            "SELECT j.cancel_requested FROM data_jobs j JOIN kv k ON k.key=? "
+            "WHERE j.id=? AND j.status=? AND k.value=?",
+            (row["key"], row["id"], row["status"], row["value"]),
+        ).fetchone()
+        if current is None:
+            return True  # another process won the claim or the job ended
+        if not current["cancel_requested"]:
+            conn.execute("UPDATE kv SET value=?, updated_at=? WHERE key=?", (owner, now, row["key"]))
+            conn.execute(
+                "UPDATE data_jobs SET status='queued', updated_at=?, started_at=NULL WHERE id=?",
+                (now, row["id"]),
+            )
+    if current["cancel_requested"]:
+        _update(row["id"], expected=row["status"], status="cancelled", finished_at=now, message="cancelled")
+    else:
+        _dispatch(row["id"], row["lane"], runner)
+        log.info("Resumed download %s after backend restart", row["id"])
+    return True
+
+
 def recover_interrupted() -> int:
-    """Recover legacy jobs or jobs whose recorded owner demonstrably exited."""
+    """Resume orphaned downloads and return the count marked interrupted."""
     from forven.db import get_db
 
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT j.id, j.status, k.key, k.value FROM data_jobs j LEFT JOIN kv k ON k.key=? || j.id "
+            "SELECT j.id, j.status, j.kind, j.lane, j.params_json, k.key, k.value "
+            "FROM data_jobs j LEFT JOIN kv k ON k.key=? || j.id "
             "WHERE j.status IN ('queued', 'running')", (_OWNER_PREFIX,),
         ).fetchall()
     # Process probes can be slow. Do them outside any SQLite writer scope.
     interrupted = 0
     for row in rows:
         if row["key"] is not None and not _owner_gone(row["value"]):
+            continue
+        if row["key"] is not None and row["kind"] == "download" and _resume_download(row):
             continue
         interrupted += _update(
             row["id"], expected=row["status"], status="interrupted", error_code="backend_restarted",
@@ -736,6 +801,21 @@ def prune_jobs(*, keep_days: int = 90, keep_routine: int = 2000) -> int:
             f"ORDER BY {terminal_time} DESC, id DESC LIMIT -1 OFFSET ?)",
             (max(0, int(keep_routine)),),
         ).rowcount or 0
+    return int(deleted)
+
+
+def clear_failed_jobs(*, routine: bool | None = None) -> int:
+    """Remove failed and interrupted job history rows (never touches queued,
+    running, or succeeded jobs)."""
+    from forven.db import get_db
+
+    clauses = ["status IN ('failed', 'interrupted')"]
+    params: list[Any] = []
+    if routine is not None:
+        clauses.append("routine = ?")
+        params.append(1 if routine else 0)
+    with get_db() as conn:
+        deleted = conn.execute(f"DELETE FROM data_jobs WHERE {' AND '.join(clauses)}", params).rowcount or 0
     return int(deleted)
 
 

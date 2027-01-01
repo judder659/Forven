@@ -348,6 +348,7 @@ async def stream_responses(
     function_calls: list[dict] = []
     reasoning_items: list[dict] = []
     usage: dict = {}
+    response_id = response_model = None
     output_items: list[dict] = []
     completed = False
     truncated = False
@@ -399,6 +400,9 @@ async def stream_responses(
                     completed = True
                     truncated = etype == "response.incomplete"
                     response_obj = event.get("response")
+                    if isinstance(response_obj, dict):
+                        response_id = response_obj.get("id")
+                        response_model = response_obj.get("model")
                     if isinstance(response_obj, dict) and isinstance(response_obj.get("usage"), dict):
                         usage = response_obj["usage"]
                     # The platform API repeats every item here; the Codex backend
@@ -438,6 +442,8 @@ async def stream_responses(
 
     yield {
         "type": "done",
+        "response_id": response_id,
+        "response_model": response_model,
         "text": text,
         "tool_calls": tool_calls,
         "raw_function_calls": raw_function_calls,

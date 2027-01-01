@@ -3,6 +3,7 @@ import { mount, tick, unmount } from 'svelte';
 import { fireEvent } from '@testing-library/svelte';
 import { goto } from '$app/navigation';
 import { normalizeStrategyPayload } from '$lib/api/strategies';
+import { DRAFT_KEY, EXAMPLE_KEY, LAST_DRAFT_KEY, resumeBacktestHref } from '$lib/utils/manualSession';
 
 const api = vi.hoisted(() => {
 	class ApiError extends Error {
@@ -20,6 +21,7 @@ const api = vi.hoisted(() => {
 		getPrebuiltStrategies: vi.fn(),
 		getResult: vi.fn(),
 		getStrategies: vi.fn(),
+		getSystemStrategyDetail: vi.fn(),
 		getSymbols: vi.fn(),
 		previewSignals: vi.fn(),
 		submitBacktest: vi.fn(),
@@ -202,6 +204,25 @@ describe('Manual Backtest page', () => {
 		expect(sessionStorage.getItem(runsKey)).toBe('[]');
 	});
 
+	it('follows a submitted run after leaving and returning before the server acknowledges it', async () => {
+		let accept!: (value: unknown) => void;
+		api.submitBacktest.mockReturnValueOnce(new Promise((resolve) => { accept = resolve; }));
+		api.getJob.mockResolvedValue({ id: 'bt_1', status: 'succeeded', result_id: 'R1' });
+		api.getResult.mockResolvedValue(result);
+		await start();
+		await choose('stochastic');
+		await fireEvent.click(button('Run backtest'));
+		await unmount(app!);
+		app = null;
+		await start();
+		accept({ job_id: 'bt_1', result_id: 'R1', status: 'queued' });
+		await settle();
+		expect(api.getJob).toHaveBeenCalledWith('bt_1', expect.any(AbortSignal));
+		expect(button(/Open full report/)).toBeTruthy();
+		expect(JSON.parse(sessionStorage.getItem(runsKey)!)[0]).toMatchObject({ resultId: 'R1', status: 'succeeded' });
+		expect(api.submitBacktest).toHaveBeenCalledOnce();
+	});
+
 	it('prepares an offline example without writing candles until the user opts in', async () => {
 		const example = { source: 'bundled', start_date: '2026-01-22', end_date: '2026-04-22' };
 		const defaults = { holdout_cutoff: '2026-07-01T00:00:00Z', example };
@@ -251,11 +272,50 @@ describe('Manual Backtest page', () => {
 		expect(options).toEqual(['Select a strategy…', 'ETH 15m EMA Trend', 'Stochastic LONG']);
 	});
 
+	it('filters a large catalog without changing the reviewed strategy or submitting the form', async () => {
+		const extra = Array.from({ length: 10 }, (_, i) => ({
+			...catalog.strategies[0], api_name: 'range_' + i, name: 'Range ' + i,
+		}));
+		api.getPrebuiltStrategies.mockResolvedValueOnce({ strategies: [...catalog.strategies, ...extra] });
+		await start();
+		await choose('stochastic');
+		const search = target.querySelector<HTMLInputElement>('[aria-label="Filter strategy choices"]')!;
+		const select = target.querySelector<HTMLSelectElement>('#bt-strategy')!;
+		const review = target.querySelector('aside[aria-labelledby="review-label"]')!;
+		await fireEvent.input(search, { target: { value: 'Range 4' } });
+		await settle();
+		expect(select.value).toBe('stochastic');
+		expect([...select.options].filter(option => !option.disabled).map(option => option.value)).toEqual(['range_4']);
+		expect(review.textContent).toContain('Stochastic LONG');
+		expect(review.textContent).toContain('3×');
+		expect(await fireEvent.keyDown(search, { key: 'Enter' })).toBe(false);
+		expect(api.submitBacktest).not.toHaveBeenCalled();
+		await choose('range_4');
+		expect(review.textContent).toContain('Range 4');
+		expect(search.value).toBe('');
+		expect(select.value).toBe('range_4');
+		expect(review.textContent).toContain('1×');
+	});
+
+	it('keeps the selected strategy visible while browsing another source', async () => {
+		await start();
+		await choose('stochastic');
+		await fireEvent.click(button(/^My strategies/));
+		await settle();
+		const select = target.querySelector<HTMLSelectElement>('#bt-strategy')!;
+		expect(select.value).toBe('stochastic');
+		expect(select.selectedOptions[0]?.textContent).toContain('Current · Stochastic LONG');
+		await choose('S07239');
+		expect(select.value).toBe('S07239');
+		expect(target.querySelector('aside')?.textContent).toContain('1.3×');
+		expect(api.submitBacktest).not.toHaveBeenCalled();
+	});
+
 	it('loads live, paper and Forge strategies on demand and runs one on its own market and settings', async () => {
 		await start();
 		await fireEvent.click(button(/^My strategies/));
 		await settle();
-		expect(api.getStrategies.mock.calls.map(([arg]) => arg.status)).toEqual(['live_graduated', 'paper', 'gauntlet', 'quick_screen']);
+		expect(api.getStrategies.mock.calls.map(([arg]) => arg.status)).toEqual(['live_graduated', 'probation', 'paper', 'gauntlet', 'quick_screen']);
 		expect(target.querySelector('optgroup')?.getAttribute('label')).toBe('Paper');
 
 		await choose('S07239');
@@ -274,6 +334,33 @@ describe('Manual Backtest page', () => {
 			strategy_id: 'S07239', strategy_name: 'S07239', symbol: 'BTC/USDT', timeframe: '4h',
 			start: expect.any(String), end: expect.any(String), preserve_result: true,
 		});
+	});
+
+	it('opens a historical strategy from an explicit link even if the picker omits it', async () => {
+		api.getSystemStrategyDetail.mockResolvedValueOnce({
+			id: 'S00231', name: 'Older archived strategy', stage: 'archived',
+			symbol: 'ETH/USDT', timeframe: '4h', params: { period: 10 },
+		});
+		await start('http://localhost/backtest/new?strategy=S00231');
+		expect(api.getSystemStrategyDetail).toHaveBeenCalledWith('S00231');
+		expect(target.querySelector<HTMLSelectElement>('#bt-strategy')?.value).toBe('S00231');
+		expect(target.querySelector<HTMLInputElement>('#bt-symbol')?.value).toBe('ETH/USDT');
+		expect(button('Run backtest').disabled).toBe(false);
+	});
+
+	it('drops a pending signal preview after switching strategies', async () => {
+		let rejectPreview!: (error: Error) => void;
+		api.previewSignals.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectPreview = reject; }));
+		await start();
+		await choose('stochastic');
+		await fireEvent.click(button('Preview signals'));
+		expect(api.previewSignals).toHaveBeenCalledTimes(1);
+		await choose('ema_cross_eth_15m');
+		rejectPreview(new Error('Old strategy preview failed'));
+		await settle();
+		expect(api.previewSignals.mock.calls[0][1].aborted).toBe(true);
+		expect(text()).not.toContain('Old strategy preview failed');
+		expect(button('Preview signals').disabled).toBe(false);
 	});
 
 	it('runs a built-in on the market it was written for, with its template defaults', async () => {
@@ -365,6 +452,34 @@ describe('Manual Backtest page', () => {
 		app = null;
 		expect(sessionStorage.getItem(key)).toEqual(original);
 		expect(api.submitBacktest).not.toHaveBeenCalled();
+	});
+
+	it('resumes edits from a strategy link carrying extra query parameters', async () => {
+		await start('http://localhost/backtest/new?strategy=ema_cross_eth_15m&from=detail');
+		await fireEvent.input(target.querySelector('#bt-date-start')!, { target: { value: '2024-08-01' } });
+		await unmount(app!);
+		app = null;
+
+		const href = resumeBacktestHref();
+		expect(href).toBeTruthy();
+		await start(new URL(href!, 'http://localhost').href);
+		expect(target.querySelector<HTMLInputElement>('#bt-date-start')?.value).toBe('2024-08-01');
+		expect(api.submitBacktest).not.toHaveBeenCalled();
+	});
+
+	it('falls back to a valid draft when the newest saved record is incomplete', async () => {
+		await start();
+		await choose('stochastic');
+		await unmount(app!);
+		app = null;
+		const corruptedKey = `${DRAFT_KEY}:broken`;
+		sessionStorage.setItem(corruptedKey, '{');
+		sessionStorage.setItem(LAST_DRAFT_KEY, corruptedKey);
+		expect(resumeBacktestHref()).toBe('/backtest/new?resume=1');
+
+		sessionStorage.removeItem(DRAFT_KEY);
+		sessionStorage.setItem(EXAMPLE_KEY, '{"selectedKey":"stochastic"}');
+		expect(resumeBacktestHref()).toBeNull();
 	});
 
 	it('preselects a strategy from the link', async () => {

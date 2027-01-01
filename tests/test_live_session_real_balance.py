@@ -9,7 +9,7 @@ hyper balances".
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -113,6 +113,7 @@ def _insert_closed_trade(
 
 
 def _set_real_account(account_value: float, *, source: str = "exchange", **extra) -> None:
+    now = datetime.now(timezone.utc)
     kv_set(
         "daemon_state",
         {
@@ -126,12 +127,66 @@ def _set_real_account(account_value: float, *, source: str = "exchange", **extra
             },
             "account_equity": account_value,
             "last_prices": extra.get("last_prices", {}),
+            "last_tick_ts": extra.get("last_tick_ts", now.timestamp()),
             "exchange_positions": extra.get("exchange_positions", {}),
+            "exchange_positions_synced_at": extra.get("exchange_positions_synced_at", now.isoformat()),
         },
     )
 
 
 # ── Display: real balance for live, simulated for paper ──────────────────────
+
+
+def test_paper_list_does_not_project_deployed_strategy_with_legacy_paper_status(forven_db: Path) -> None:
+    _insert_strategy("promoted", stage="live_graduated")
+    _insert_strategy("sandbox")
+    with get_db() as conn:
+        conn.execute("UPDATE strategies SET status='paper' WHERE id='promoted'")
+
+    assert [row["strategy_id"] for row in paper_domain.get_paper_sessions()] == ["sandbox"]
+    assert paper_domain.get_paper_summary()["totals"]["session_count"] == 1
+    assert {row["strategy_id"] for row in paper_domain.get_paper_sessions(include_deployed=True)} == {
+        "sandbox", "promoted",
+    }
+
+
+def test_live_session_limit_applies_after_selecting_the_live_desk(forven_db: Path) -> None:
+    _insert_strategy("older-live", stage="live_graduated")
+    _insert_strategy("newer-paper")
+    with get_db() as conn:
+        conn.execute("UPDATE strategies SET updated_at='2000-01-01T00:00:00+00:00' WHERE id='older-live'")
+
+    limited = paper_domain.get_paper_sessions(only_deployed=True, session_limit=1)
+    assert [row["strategy_id"] for row in limited] == ["older-live"]
+
+
+def test_live_remainder_stays_visible_without_affecting_simulated_returns(forven_db: Path) -> None:
+    _set_real_account(1500, last_prices={"BTC": 110})
+    _insert_strategy("demoted")
+    _insert_open_live_trade("demoted", entry_price=100, size=2)
+    session, = paper_domain.get_paper_sessions()
+    assert session["position"]["id"] == "demoted-trade-live"
+    assert session["position"]["unrealized_pnl"] == 20
+    assert session["total_pnl"] == 0
+    assert session["capital"] == session["initial_capital"]
+    assert session["position"]["execution_type"] == "live"
+    assert "live position" in session["warning"].lower()
+    assert session["net_position"] is None
+    assert paper_domain.get_paper_summary()["totals"]["open_count"] == 0
+
+
+def test_live_session_reports_pending_protective_cancellation(forven_db: Path) -> None:
+    _insert_strategy("pending-cancel", stage="live_graduated")
+    _insert_open_live_trade("pending-cancel")
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE trades SET signal_data=? WHERE strategy_id='pending-cancel'",
+            (json.dumps({"exchange_stop_order_id": "new", "protective_cancel_pending_order_ids": ["old"]}),),
+        )
+    session = paper_domain.get_paper_session("compat:strategy:pending-cancel")
+    assert "cancellation" in (session["warning"] or "").lower()
+    assert session["position"]["warning"] == session["warning"]
+    assert not session["pending_close_reconcile"]
 
 
 def test_paper_session_capital_is_simulated(forven_db):
@@ -234,6 +289,23 @@ def test_deployed_position_uses_exchange_unrealized_pnl(forven_db):
     assert position["unrealized_pnl"] == pytest.approx(42.0)
 
 
+def test_restarted_desk_retains_open_lot_but_omits_expired_marks(forven_db: Path) -> None:
+    old = datetime.now(timezone.utc) - timedelta(minutes=3)
+    _set_real_account(
+        1500, last_prices={"BTC": 110}, last_tick_ts=old.timestamp(),
+        exchange_positions={"BTC:long": {"entry_price": 100, "size": 2, "unrealized_pnl": 42}},
+        exchange_positions_synced_at=old.isoformat(),
+    )
+    _insert_strategy("open-on-restart", stage="live_graduated")
+    _insert_open_live_trade("open-on-restart", entry_price=100, size=2)
+    session, = paper_domain.get_paper_sessions(only_deployed=True)
+    assert session["current_price"] == 0
+    assert session["position"]["entry_price"] == 100
+    assert session["position"]["current_price"] == 0
+    assert session["position"]["unrealized_pnl"] is None
+    assert session["net_position"]["unrealized_pnl"] is None
+
+
 def test_shared_live_shorts_use_each_fill_even_on_single_session_reads(forven_db: Path) -> None:
     _set_real_account(
         1500, last_prices={"BTC": 110},
@@ -286,6 +358,7 @@ def test_paper_position_ignores_unrelated_exchange_position(forven_db):
         "daemon_state",
         {
             "last_prices": {"BTC": 110.0},
+            "last_tick_ts": datetime.now(timezone.utc).timestamp(),
             "exchange_positions": {
                 "BTC:long": {"asset": "BTC", "direction": "long", "unrealized_pnl": 999.0, "entry_price": 100.0, "size": 2.0}
             },

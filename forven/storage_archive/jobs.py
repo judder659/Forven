@@ -39,8 +39,12 @@ def status(revision: str) -> dict | None:
     if job["state"] == "running":
         try:
             with _lock():
-                # Never overwrite a newer job which completed between reads.
-                if job == state.read_json("job.json"):
+                # The previous worker may have published its receipt while
+                # this request was acquiring the lock.
+                job = state.read_json("job.json")
+                if not job or job.get("revision") != revision:
+                    return None
+                if job["state"] == "running":
                     job.update(state="error", message="Last job interrupted. Preview again to resume.",
                                finished_at=_now())
                     _save(job)

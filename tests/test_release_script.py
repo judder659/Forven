@@ -4,6 +4,8 @@ import importlib.util
 from pathlib import Path
 from unittest.mock import Mock
 
+import pytest
+
 from forven import self_update
 
 _SPEC = importlib.util.spec_from_file_location(
@@ -362,3 +364,44 @@ def test_milestone_publisher_keeps_the_whole_announcement_and_detailed_update_no
             assert f"**{line.lstrip('# ')}**" in text
         else:
             assert line in text
+
+
+def test_update_instructions_follow_the_candidate_environment_change(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Both the old app and the release page must warn before the update is attempted."""
+    previous, target = "v1.2.0", "d" * 40
+    old = '[project]\nversion = "1.0.0"\ndependencies = ["click"]'
+    new = '[project]\nversion = "1.0.0"\ndependencies = ["click", "apsw>=3.55.0.0,<3.56"]'
+    manifests = {"origin/main": new, target: new, previous: old}
+
+    def read(*args: str) -> str:
+        if args == ("fetch", "--quiet", "--tags", "origin", "main"):
+            return ""
+        assert args[0] == "show" and args[1].endswith(":pyproject.toml")
+        return manifests[args[1].split(":")[0]]
+
+    publish = Mock(return_value=0)
+    monkeypatch.setattr(release, "git", read)
+    monkeypatch.setattr(release, "NOTES_DIR", str(tmp_path))
+    monkeypatch.setattr(release, "last_release", lambda: (previous, (1, 2, 0)))
+    monkeypatch.setattr(release, "pick_commit", lambda *_: target)
+    monkeypatch.setattr(release, "merged_prs", lambda *_: [("Fix startup", "")])
+    monkeypatch.setattr(release, "ai_notes", lambda *_: None)
+    monkeypatch.setattr(release, "_publish", publish)
+    for kind, version in (("hotfix", "1.2.1"), ("weekly", "1.3.0")):
+        assert release.main(["--kind", kind]) == 0
+        sha, label, notes, urgent = publish.call_args.args
+        assert (sha, label) == (target, version)
+        message = self_update.parse_release_notes(release.tag_message(label, notes, urgent))
+        safety = next((s["items"] for s in message["sections"] if s["title"] == "Safety"), [])
+        assert safety and "APSW" in safety[0] and "UPGRADE.md" in safety[0]
+        assert notes["Fixes"] == ["Fix startup"]
+        page = release.release_markdown(version, notes, urgent)
+        assert f"v{version}/docs/UPGRADE.md" in page and "pill" not in page
+        embed = release.discord_payload(version, notes, urgent, "https://example.invalid")["embeds"][0]
+        assert "upgrade guide" in embed["footer"]["text"] and "pill" not in embed["footer"]["text"]
+
+    manifests[previous] = new
+    assert release.main(["--kind", "weekly"]) == 0
+    assert "APSW" not in release.tag_message("1.3.0", publish.call_args.args[2], False)

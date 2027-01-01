@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 
 from forven.exchange.entry_guard import require_incumbent_signer
-from forven.db import kv_get, kv_set, log_activity
+from forven.db import kv_get, kv_set, kv_write_scope, log_activity
 from forven.exchange import books
 
 log = logging.getLogger(__name__)
@@ -35,10 +35,31 @@ def _load_settings() -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
-def _save_registry(registry: dict[str, str]) -> None:
-    settings = _load_settings()
-    settings[books.NAMED_WALLETS_SETTINGS_KEY] = registry
-    kv_set("forven:settings", settings)
+class WalletRegistryChanged(ValueError):
+    """The reviewed wallet routes changed before the registry write."""
+
+
+def _registry_route(settings: dict) -> tuple:
+    # Older profiles can omit empty address fields that Settings fills in.
+    addresses = (
+        "hyperliquid_wallet", "hyperliquid_api_address",
+        "hyperliquid_long_book_address", "hyperliquid_short_book_address",
+    )
+    return (
+        settings.get(books.NAMED_WALLETS_SETTINGS_KEY), settings.get("hyperliquid_testnet"),
+        books.books_enabled(settings), *(str(settings.get(key) or "").strip().lower() for key in addresses),
+    )
+
+
+def _save_registry(registry: dict[str, str], *, reviewed: dict) -> None:
+    # Serialize only the local merge. A simultaneous risk edit (including its
+    # audit trail) must survive, while a reused label needs a fresh review.
+    with kv_write_scope():
+        settings = kv_get("forven:settings", {})
+        if not isinstance(settings, dict) or _registry_route(settings) != _registry_route(reviewed):
+            raise WalletRegistryChanged("Wallet routing changed. Refresh Wallets and review the action again.")
+        settings[books.NAMED_WALLETS_SETTINGS_KEY] = registry
+        kv_set("forven:settings", settings)
 
 
 def _trading_client():
@@ -348,7 +369,7 @@ def register_wallet(label: str, address: str) -> dict:
         raise ValueError("address is the master wallet — it needs no registration")
 
     registry[clean_label] = clean_address
-    _save_registry(registry)
+    _save_registry(registry, reviewed=settings)
     log_activity(
         "info", "wallets",
         f"Named wallet '{clean_label}' registered ({clean_address})",
@@ -360,7 +381,8 @@ def register_wallet(label: str, address: str) -> dict:
 def remove_wallet(label: str) -> dict:
     """Unregister a named wallet. Fails closed while anything routes to it."""
     clean_label = str(label or "").strip().lower()
-    registry = books.named_wallets(_load_settings())
+    settings = _load_settings()
+    registry = books.named_wallets(settings)
     if clean_label not in registry:
         raise ValueError(f"wallet {clean_label!r} is not registered")
     open_count = _open_trades_on_label(clean_label)
@@ -376,7 +398,7 @@ def remove_wallet(label: str) -> dict:
             "switch them to another wallet (or paper) first"
         )
     registry.pop(clean_label)
-    _save_registry(registry)
+    _save_registry(registry, reviewed=settings)
     # Clear stale wallet preferences on any (paper-mode) bots still pointing at
     # the now-unregistered label so GO LIVE never preselects a dead wallet.
     try:

@@ -442,6 +442,14 @@ def _tool_get_recent_trades(
         # An untagged trade counts as live, as in forven.probation.
         rows = [r for r in rows if str(r.get("execution_type") or "live").lower().startswith(kind)]
 
+    from forven.evidence_quality import stop_issue
+    from forven.trade_payload import parse_trade_signal_data
+
+    for r in rows[:cap]:
+        if str(r.get("execution_type")).lower() in ("paper", "paper_challenger") and r.get("status") == "CLOSED":
+            if issue := stop_issue(r, parse_trade_signal_data(r.get("signal_data"))):
+                r["evidence_issue"] = issue
+
     out = [
         {
             "id": r.get("display_id") or r.get("id"),
@@ -452,8 +460,9 @@ def _tool_get_recent_trades(
             "execution_type": r.get("execution_type"),
             "entry_price": r.get("entry_price"),
             "exit_price": r.get("exit_price"),
-            "pnl_pct": r.get("pnl_pct"),
-            "pnl_usd": r.get("pnl_usd"),
+            "pnl_pct": None if r.get("evidence_issue") else r.get("pnl_pct"),
+            "pnl_usd": None if r.get("evidence_issue") else r.get("pnl_usd"),
+            **({"excluded_pending_review": r["evidence_issue"]} if r.get("evidence_issue") else {}),
             "opened_at": r.get("opened_at"),
             "closed_at": r.get("closed_at"),
         }

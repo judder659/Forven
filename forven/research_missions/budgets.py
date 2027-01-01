@@ -60,6 +60,20 @@ def admit(conn: sqlite3.Connection, mission: sqlite3.Row, experiment: sqlite3.Ro
     )
 
 
+def _check_mandate_cost(conn: sqlite3.Connection, mission: sqlite3.Row, timestamp: str) -> None:
+    if mission["initiator"] != "operator":
+        from forven.research_missions import research_policy
+
+        try:
+            current = research_policy.status(conn)
+            if current["effective_mode"] != mission["initiator"]:
+                raise MissionError("The grant no longer permits this comparison.")
+            # Its own fixture ceiling is already included in grant usage.
+            research_policy._check_limits(conn, datetime.fromisoformat(timestamp), current["grant"], 0)
+        except MissionError as exc:
+            raise Blocked("usage_review", str(exc)) from exc
+
+
 def _allocate(
     conn: sqlite3.Connection, mission: sqlite3.Row, *, task_id: int, call_key: str, request_digest: str,
     tokens: int, micros: int, timestamp: str, agent: str = dispatch.AGENT, model: str = ledger.MODEL,
@@ -68,6 +82,7 @@ def _allocate(
     """The adapter supplies the bound. Neither API commands nor prompts can set a price."""
     if not conn.in_transaction:
         raise RuntimeError("A reservation needs the mission writer transaction.")
+    _check_mandate_cost(conn, mission, timestamp)
     ledger.check_capacity(conn, mission, tokens=tokens, micros=micros)
     try:
         with kv_read_scope(connection=conn):
@@ -109,9 +124,12 @@ def _offline_response(call_id: str, request_digest: str, *, timeout: float) -> d
 
 def _authorize_send(lease: authority.Lease, call: agent_billing.Call) -> None:
     """A stop between allocation and dispatch releases a proven unsent reservation."""
-    with get_db_immediate() as conn:
+    from forven.research_missions import overlap_study
+
+    with overlap_study.verified_writer(lease.mission_id) as conn:
         now = policy.now()
-        _, experiment = authority.check(conn, lease, now, reservation_id=call.id)
+        mission, experiment = authority.check(conn, lease, now, reservation_id=call.id)
+        _check_mandate_cost(conn, mission, now)
         reserved = _existing(conn, experiment)
         if (not reserved or reserved["id"] != call.id or reserved["task_id"] != lease.task_id
                 or reserved["request_digest"] != _request(experiment) or reserved["max_cost_microusd"] != 0

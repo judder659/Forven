@@ -18,7 +18,7 @@ from typing import Any
 from uuid import uuid4
 
 from forven.config import FORVEN_HOME
-from forven.lab_dormancy import ensure_regime_lab_enabled
+from forven.lab_dormancy import ensure_regime_lab_enabled, is_profile_lab_worker
 from forven.lab_db import (
     LabJobState,
     claim_next_lab_job,
@@ -30,7 +30,7 @@ from forven.lab_db import (
     set_lab_meta,
 )
 from forven.lab_matrix_engine import MATRIX_JOB_TYPE, run_matrix_job
-from forven.lab_models import PIPELINE_PROGRESS_META_KEY, WORKER_STATUS_META_KEY
+from forven.lab_models import LabJobQueueRow, PIPELINE_PROGRESS_META_KEY, WORKER_STATUS_META_KEY
 from forven.lab_orchestrator import (
     ORCHESTRATOR_JOB_TYPE,
     handle_orchestrator_failure,
@@ -44,6 +44,7 @@ from forven.lab_regime_engine import (
     run_model_rebuild_job,
     run_segment_build_job,
 )
+from forven.service_lock import ServiceLock
 
 log = logging.getLogger("forven.lab_worker_service")
 
@@ -61,6 +62,7 @@ LAB_WORKER_LOG = "lab_worker.log"
 LAB_WORKER_STARTUP_LOG = "forven_lab_worker.log"
 LAB_WORKER_STARTUP_ERR_LOG = "forven_lab_worker.err.log"
 LAB_WORKER_PID_FILE = "lab_worker.pid"
+_worker_lock: ServiceLock | None = None
 SUPPORTED_LAB_JOB_TYPES = (
     ORCHESTRATOR_JOB_TYPE,
     MODEL_REBUILD_JOB_TYPE,
@@ -136,64 +138,60 @@ def _pid_file_path() -> Path:
 
 
 def _is_pid_alive(pid: int) -> bool:
-    if pid <= 0:
+    """Distinguish a live Lab owner from an unrelated process reusing its PID."""
+    if pid <= 1:
         return False
+    if pid == os.getpid():
+        return _worker_lock is not None and _worker_lock.held
 
     try:
         process = psutil.Process(pid)
-    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        return process.is_running() and process.status() != psutil.STATUS_ZOMBIE and is_profile_lab_worker(process)
+    except (psutil.NoSuchProcess, psutil.ZombieProcess, ValueError, OverflowError):
         return False
-
-    try:
-        if not process.is_running():
-            return False
-        if process.status() == psutil.STATUS_ZOMBIE:
-            return False
-    except (psutil.NoSuchProcess, psutil.ZombieProcess):
-        return False
-    except psutil.AccessDenied:
+    except (psutil.AccessDenied, OSError):
+        # Preserve an unverifiable older worker's ownership.
         return True
-
-    if os.name == "nt":
-        return True
-
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
 
 
 def acquire_pid_lock() -> bool:
-    """Write PID file if no other live worker holds it. Returns True if acquired."""
+    """Serialize worker starts and retain the PID file used by older launchers."""
+    global _worker_lock
     pid_path = _pid_file_path()
-    pid_path.parent.mkdir(parents=True, exist_ok=True)
-    if pid_path.exists():
+    lock = ServiceLock(pid_path.with_suffix(".lock"))
+    if not lock.try_acquire():
+        return False
+    try:
         try:
             existing_pid = int(pid_path.read_text().strip())
-            if _is_pid_alive(existing_pid):
-                log.warning(
-                    "Another lab worker is already running (PID %d)",
-                    existing_pid,
-                    extra={"existing_pid": existing_pid},
-                )
-                return False
-        except (ValueError, OSError):
-            pass
-    pid_path.write_text(str(os.getpid()))
-    return True
+        except (ValueError, FileNotFoundError):
+            existing_pid = 0
+        if existing_pid and _is_pid_alive(existing_pid):
+            log.warning("Another lab worker is already running (PID %d)", existing_pid)
+            return False
+        pid_path.write_text(str(os.getpid()))
+        _worker_lock = lock
+        return True
+    finally:
+        if _worker_lock is not lock:
+            lock.release()
 
 
 def release_pid_lock() -> None:
     """Remove the PID file on clean shutdown."""
-    pid_path = _pid_file_path()
+    global _worker_lock
+    lock = _worker_lock
+    if lock is None or not lock.held:
+        return
+    pid_path = lock.path.with_suffix(".pid")
     try:
-        if pid_path.exists():
-            stored_pid = int(pid_path.read_text().strip())
-            if stored_pid == os.getpid():
-                pid_path.unlink(missing_ok=True)
+        if int(pid_path.read_text().strip()) == os.getpid():
+            pid_path.unlink(missing_ok=True)
     except (ValueError, OSError):
-        pid_path.unlink(missing_ok=True)
+        pass
+    finally:
+        _worker_lock = None
+        lock.release()
 
 
 def _write_worker_status(
@@ -229,7 +227,7 @@ def _reconcile_orchestrator_state() -> bool:
         get_orchestrator_status,
         ORCHESTRATOR_STATUS_META_KEY,
     )
-    from forven.lab_db import set_lab_job_state, LabJobState, set_lab_meta
+    from forven.lab_db import LabJobState, set_lab_meta
     from datetime import datetime, timezone, timedelta
 
     try:
@@ -286,7 +284,7 @@ def _reconcile_orchestrator_state() -> bool:
             return True
         return False
 
-    stuck_states = {"queued_model", "queued_segments", "queued_matrix", "running"}
+    stuck_states = {"queued", "queued_model", "queued_model_rebuild", "queued_segments", "queued_matrix", "running"}
     if state not in stuck_states:
         return False
 
@@ -305,34 +303,21 @@ def _reconcile_orchestrator_state() -> bool:
         except Exception:
             pass  # Can't parse — treat as stale
 
-    # Check for "running" state where all referenced jobs are actually finished
-    if state == "running":
-        pending_keys = ["pending_model_job_id", "pending_segments_job_id", "pending_matrix_job_id"]
-        all_done = True
-        for key in pending_keys:
-            job_id = status.get(key)
-            if job_id:
-                try:
-                    referenced_job = get_lab_job(str(job_id))
-                    if referenced_job is not None and referenced_job.state == LabJobState.RUNNING:
-                        all_done = False
-                        break
-                except Exception:
-                    pass  # Can't check — treat as done
-        if all_done:
-            log.warning(
-                "Orchestrator in 'running' state but all referenced jobs are finished — recovering to idle",
-            )
-            status["state"] = "idle" if config.get("enabled") else "paused"
-            status["pending_model_job_id"] = None
-            status["pending_segments_job_id"] = None
-            status["pending_matrix_job_id"] = None
-            status["last_error"] = "auto-recovered: running with no active jobs"
-            if config.get("enabled"):
-                from forven.lab_orchestrator import _now_iso
-                status["next_run_at"] = _now_iso()
-            set_lab_meta(ORCHESTRATOR_STATUS_META_KEY, status)
-            return True
+    # A long shutdown ages the cycle, not its evidence. Preserve queued work
+    # and leave expired running leases to recover_stale_lab_jobs. Reset only
+    # the orphaned coordinator metadata, never a child's terminal outcome.
+    pending_keys = ("last_cycle_job_id", "pending_model_job_id", "pending_segments_job_id", "pending_matrix_job_id")
+    for key in pending_keys:
+        job_id = status.get(key)
+        if not job_id:
+            continue
+        try:
+            referenced_job = get_lab_job(str(job_id))
+        except Exception:
+            log.exception("Cannot verify lab job %s during orchestrator recovery", job_id)
+            return False
+        if referenced_job is not None and referenced_job.state in {LabJobState.QUEUED, LabJobState.RUNNING}:
+            return False
 
     # State is stuck — recover
     log.warning(
@@ -340,22 +325,6 @@ def _reconcile_orchestrator_state() -> bool:
         state,
         last_started_raw,
     )
-
-    # Fail any pending jobs
-    pending_keys = ["pending_model_job_id", "pending_segments_job_id", "pending_matrix_job_id"]
-    for key in pending_keys:
-        job_id = status.get(key)
-        if job_id:
-            try:
-                set_lab_job_state(
-                    str(job_id),
-                    state=LabJobState.FAILED,
-                    error_json={"error": "stale_recovery", "reason": "orchestrator stuck on worker startup"},
-                    progress_json={"phase": "failed", "error": "stale_recovery"},
-                )
-                log.info("Marked stale pending job %s as FAILED", job_id)
-            except Exception as exc:
-                log.warning("Failed to mark stale job %s: %s", job_id, exc)
 
     # Reset orchestrator status
     status["state"] = "idle" if config.get("enabled") else "paused"
@@ -434,6 +403,11 @@ def get_lab_worker_status() -> dict[str, Any]:
         and heartbeat_age_seconds is not None
         and heartbeat_age_seconds <= max(DEFAULT_STALE_TIMEOUT_SECONDS / 2.0, 30.0)
     )
+    if active and meta.get("pid") is not None and meta.get("hostname") in (None, "", socket.gethostname()):
+        try:
+            active = _is_pid_alive(int(meta["pid"]))
+        except (TypeError, ValueError, OverflowError):
+            active = False
     if heartbeat_age_seconds is not None:
         meta["heartbeat_age_seconds"] = heartbeat_age_seconds
     meta["is_stale"] = not active
@@ -451,6 +425,7 @@ def _start_non_matrix_job_heartbeat(
     job_type: str,
     lease_seconds: int,
     interval_seconds: float = DEFAULT_HEARTBEAT_INTERVAL_SECONDS,
+    expected_claim: LabJobQueueRow | None = None,
 ) -> tuple[threading.Event, threading.Thread]:
     stop_event = threading.Event()
     abort_event = threading.Event()
@@ -464,6 +439,7 @@ def _start_non_matrix_job_heartbeat(
                     worker_id=worker_id,
                     lease_seconds=lease_seconds,
                     progress_json={"phase": "working", "job_type": job_type},
+                    expected_claim=expected_claim,
                 )
                 _write_worker_status(worker_id=worker_id, state="running", current_job_id=job_id)
                 consecutive_failures = 0
@@ -618,12 +594,18 @@ def process_claimed_lab_job(
     if job.state != LabJobState.RUNNING:
         raise RuntimeError(f"Lab job {job_id} is not in RUNNING state")
 
-    heartbeat_lab_job(
+    def superseded() -> dict[str, Any]:
+        log.info("Discarding a superseded lab job attempt for %s", job_id)
+        return {"job_id": job_id, "error": "The Lab worker no longer owns this attempt."}
+
+    if heartbeat_lab_job(
         job_id,
         worker_id=worker_id,
         lease_seconds=lease_seconds,
         progress_json={"phase": "starting", "job_type": job.job_type},
-    )
+        expected_claim=job,
+    ) is None:
+        return superseded()
     _write_worker_status(worker_id=worker_id, state="running", current_job_id=job_id)
     heartbeat_stop: threading.Event | None = None
     heartbeat_thread: threading.Thread | None = None
@@ -633,6 +615,7 @@ def process_claimed_lab_job(
             job_id=job_id,
             job_type=job.job_type,
             lease_seconds=lease_seconds,
+            expected_claim=job,
         )
 
     # Combine two abort sources into one event the job logic checks:
@@ -683,28 +666,40 @@ def process_claimed_lab_job(
 
         check_abort(combined_abort)
 
+        # Revalidate ownership before a callback queues the next stage.
+        if heartbeat_lab_job(
+            job_id, worker_id=worker_id, lease_seconds=lease_seconds, expected_claim=job,
+        ) is None:
+            return superseded()
         handle_orchestrator_success(job_type=job.job_type, payload=payload, summary=summary)
-        set_lab_job_state(
+        if set_lab_job_state(
             job_id,
             state=LabJobState.SUCCEEDED,
             progress_json={"phase": "completed", **summary},
-        )
-        _write_worker_status(
-            worker_id=worker_id,
-            state="idle",
-            current_job_id=None,
-            last_job_id=job_id,
-            last_result=summary,
-        )
+            expected_claim=job,
+        ) is None:
+            return superseded()
+        try:
+            _write_worker_status(
+                worker_id=worker_id,
+                state="idle",
+                current_job_id=None,
+                last_job_id=job_id,
+                last_result=summary,
+            )
+        except Exception:
+            log.warning("Lab job %s completed but its worker status could not be refreshed", job_id, exc_info=True)
         return summary
     except JobAbortedError as abort_exc:
-        log.error("Job %s aborted by heartbeat escalation: %s", job_id, abort_exc)
-        set_lab_job_state(
+        if set_lab_job_state(
             job_id,
             state=LabJobState.FAILED,
             error_json={"error": str(abort_exc), "worker_id": worker_id, "reason": "heartbeat_abort"},
             progress_json={"phase": "failed", "error": "heartbeat_abort"},
-        )
+            expected_claim=job,
+        ) is None:
+            return superseded()
+        log.error("Job %s aborted by heartbeat escalation: %s", job_id, abort_exc)
         handle_orchestrator_failure(job_type=job.job_type, payload=dict(job.payload_json or {}), error=str(abort_exc))
         _write_worker_status(
             worker_id=worker_id,
@@ -719,13 +714,15 @@ def process_claimed_lab_job(
         attempts = int(refreshed.attempts if refreshed else job.attempts)
         max_attempts = int(refreshed.max_attempts if refreshed else job.max_attempts)
         terminal_state = LabJobState.DEADLETTER if attempts >= max_attempts else LabJobState.FAILED
-        set_lab_job_state(
+        if set_lab_job_state(
             job_id,
             state=terminal_state,
             error_json={"error": str(exc), "worker_id": worker_id},
             deadletter_reason=("max_attempts_exceeded" if terminal_state == LabJobState.DEADLETTER else None),
             progress_json={"phase": "failed", "error": str(exc)},
-        )
+            expected_claim=job,
+        ) is None:
+            return superseded()
         handle_orchestrator_failure(job_type=job.job_type, payload=dict(job.payload_json or {}), error=str(exc))
         _write_worker_status(
             worker_id=worker_id,
@@ -765,13 +762,24 @@ def run_lab_worker_loop(
 ) -> dict[str, Any]:
     ensure_regime_lab_enabled(action="start the Regime Lab worker")
     resolved_worker_id = worker_id or build_worker_id()
-    processed = 0
-    last_idle_log_at = 0.0
-
     if not acquire_pid_lock():
         log.error("Failed to acquire PID lock — another worker may be running")
         return {"status": "locked", "worker_id": resolved_worker_id, "processed_jobs": 0}
+    try:
+        return _run_locked_lab_worker(
+            resolved_worker_id, poll_interval_seconds, lease_seconds, stale_timeout_seconds, once,
+        )
+    finally:
+        # Even a failed startup stamp or a final SQLite write must relinquish
+        # ownership before the host attempts to restart this worker.
+        release_pid_lock()
 
+
+def _run_locked_lab_worker(
+    resolved_worker_id: str, poll_interval_seconds: float, lease_seconds: int, stale_timeout_seconds: int, once: bool,
+) -> dict[str, Any]:
+    processed = 0
+    last_idle_log_at = 0.0
     _write_worker_status(worker_id=resolved_worker_id, state="starting")
     log.info("Lab worker starting", extra={"worker_id": resolved_worker_id, "once": once})
 
@@ -997,7 +1005,6 @@ def run_lab_worker_loop(
 
     finally:
         _write_worker_status(worker_id=resolved_worker_id, state="stopped")
-        release_pid_lock()
         log.info("Lab worker stopping", extra={"worker_id": resolved_worker_id, "processed_jobs": processed})
 
     return {"status": "ok", "worker_id": resolved_worker_id, "processed_jobs": processed}

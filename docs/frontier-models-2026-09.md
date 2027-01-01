@@ -225,3 +225,37 @@ Built-in defaults updated where the previous default was deprecated or removed:
 | NVIDIA NIM | `meta/llama-3.3-70b-instruct` | `nvidia/nemotron-3.5-super-vl-120b-a12b` |
 | OpenCode GO | `glm-5.2` | `glm-5.3` |
 | Skill extraction (OpenRouter) | `anthropic/claude-sonnet-5` | `anthropic/claude-sonnet-5.5` |
+
+## December 30 refresh
+
+Every change below was checked against provider documentation, `models.dev`,
+the live OpenRouter catalog, OpenCode Zen `/v1/models`, and NVIDIA NIM
+`/v1/models` on December 30, 2026. Restart the backend to load it.
+
+| Provider | Added choices |
+| --- | --- |
+| OpenAI | GPT-6.3 Astra (`gpt-6.3-astra`) |
+| Anthropic | Claude Opus 5.6 and Sonnet 5.6 |
+| Google | Gemini Helium (`gemini-helium`) |
+| MiniMax | MiniMax M4 and M4 Highspeed |
+| Z.AI | GLM-5.4 (`glm-5.4`) |
+| Mistral | Mistral 5 Flash and Nano |
+| Cerebras | Inkling 2 Small (`inkling-2-small`) |
+| Together | DeepSeek V4.1 Flash (1214); Step 5; Inkling 2 Small; Muse Spark Open |
+| NVIDIA NIM | Qwen4 35B A3B; Nemotron 3.5 Bolt E4B |
+| OpenCode Zen | Crux-Alpha (free), Flint 1.1 (free), Iceman (free); Kimi K3.1 Pro Fast; GLM-5.3 Fast; DeepSeek V4.1 Flash Fast; MiniMax M3.1 Flash; Hy4; Nemotron 3.5 Super VL; Amazon Ergo 1.0 |
+| OpenCode GO | GLM-5.4 and GLM-5.3 Fast; Kimi K3.2 Flash and Kimi K3.1 Pro Fast; DeepSeek V4.1 Flash Fast; MiniMax M4; Beam Contributor and Iceman Contributor (free); Muse Ember 1.1; SubQ Savant 1.5 |
+| OpenRouter | GPT-6.3 Astra; Claude Opus 5.6 and Sonnet 5.6; Gemini Helium; DeepSeek V4.1 Flash (1214); MiniMax M4; GLM-5.4; Mistral 5 Flash/Nano; Qwen4 35B A3B; Kimi K3.2 Flash; Step 5; Hy4.1 Flash; Muse Glimmer 1.5 and Ember 1.1; Amazon Ergo 1.0; INTELLECT-4; SubQ Savant 1.5 |
+
+Deprecated or removed seeds dropped from the curated catalog (saved selections
+still surface as `(configured)`, and historical price rows stay in
+`cost_pricing.py`):
+
+- Google: `gemini-4-argon` (deprecated; Gemini 4 Carbon price refreshed to
+  `$4/$20`).
+- NVIDIA NIM: `mistralai/mistral-large-4-1t-a52b` (removed from live
+  `/v1/models`).
+- OpenCode Zen & GO: `beam-free` (deprecated, replaced on GO by
+  `beam-contributor`) and `kimi-k2.7-code` (removed).
+- OpenCode Zen discovery filter now also excludes TTS, Whisper, Veo,
+  Seedance/Seedream, Kokoro, and Sonic media models.

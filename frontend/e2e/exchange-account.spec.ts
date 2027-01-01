@@ -17,6 +17,7 @@ for (const width of [1920,1440,390]) {
 		page.on('pageerror',e=>errors.push(e.message));
 		await page.setViewportSize({width,height:920});
 		await page.addInitScript(()=>localStorage.setItem('forven.risk_disclaimer.ack','1'));
+		await page.routeWebSocket('**/*', () => {});
 		const settings=await page.request.get('/api/settings');
 		const json={...await settings.json(),setup_wizard_completed_at:'2026-01-01T00:00:00Z'};
 		await page.route('**/*',async route=>{
@@ -83,7 +84,7 @@ for (const width of [1920,1440,390]) {
 						blockers:['unified_proof_required','select_pilot_market','signed_handoff_required'],expansion_cycles:10,
 						trial_review:[{strategy:'S00001',asset:'BTC',prior_pct:'25',cap_usd:null,reviewable:true},
 							{strategy:'S00002',asset:'ETH',prior_pct:'25',cap_usd:'45',reviewable:true}],
-						minimums:[{strategy:'S00001',asset:'BTC',at_ms:at-60000,status:'higher_trial',first_pct:'50',
+						minimums:[{strategy:'S00001',asset:'BTC',at_ms:admissionTime-10000,status:'higher_trial',first_pct:'50',
 							levels:[{pct:'25',units:'0.0001',entry_usd:'8.52',meets_floor:false,within_cap:true},
 								{pct:'50',units:'0.0002',entry_usd:'17.04',meets_floor:true,within_cap:true},
 								{pct:'75',units:'0.0003',entry_usd:'25.56',meets_floor:true,within_cap:true},
@@ -111,6 +112,9 @@ for (const width of [1920,1440,390]) {
 		await expect(panel.getByText(/1,020.54/)).toBeVisible();
 		await controls.click();
 		await expect(desk.getByTestId('desk-account')).toContainText('12.87');
+		const blotterTabs = desk.getByRole('tablist', { name: 'Blotter' });
+		await expect(blotterTabs.getByRole('tab', { name: /^Strategy positions/ })).toHaveAttribute('aria-selected', 'true');
+		await blotterTabs.getByRole('tab', { name: /^Strategies/ }).click();
 		await expect(desk.getByTestId('desk-rail-item')).toHaveCount(2);
 		await expect(desk.getByTestId('desk-chart')).toBeVisible();
 		await expect(desk.getByTestId('desk-blotter')).toBeVisible();
@@ -228,8 +232,11 @@ for (const width of [1920,1440,390]) {
 			await expect(desk.getByText(/Some account or strategy data is unavailable/)).toBeVisible();
 			await expect(desk.getByTestId('desk-account')).toContainText('1,020.54');
 			await tabs.getByRole('tab',{name:'Position'}).click();
-			await expect(desk.getByTestId('desk-position-card')).toContainText('Recorded leg only');
-			await expect(desk.getByTestId('desk-position-card').getByRole('button')).toHaveCount(0);
+			const card = desk.getByTestId('desk-position-card');
+			await expect(card).toContainText('Recorded leg only');
+			await expect(card).toContainText('Mark unavailable');
+			await expect(card).not.toContainText('+$1.00');
+			await expect(card.getByRole('button')).toHaveCount(0);
 			await desk.getByRole('tablist',{name:'Blotter'}).getByRole('tab',{name:/Strategy positions/}).click();
 			await expect(desk.getByTestId('desk-blotter').getByRole('button',{name:'Close'})).toHaveCount(0);
 			network='testnet';

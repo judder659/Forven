@@ -6,6 +6,7 @@ import type { ForvenDashboardResponse, ForvenEquityHistory, ForvenRiskStatus, Fo
 import type { LiveFleet, LiveFleetStrategy, LiveRealizedWindow, SchedulerJobSummary, WalletPnl } from '$lib/api/dashboard';
 import { parseUtc } from './forge/time';
 import { hasMissingNet, measuredNet } from './netMeasurement';
+import { schedulerStatusFailed } from './schedule';
 
 export function isLiveTrade(trade: ForvenTrade): boolean {
 	const execution = String(trade.execution_type ?? '').trim().toLowerCase();
@@ -150,7 +151,7 @@ export function killSwitchDisarmed(risk: ForvenRiskStatus | null): boolean {
 }
 
 export function failingJobs(jobs: SchedulerJobSummary[]): SchedulerJobSummary[] {
-	return jobs.filter((job) => job.enabled && job.lastStatus && job.lastStatus !== 'ok');
+	return jobs.filter((job) => job.enabled && schedulerStatusFailed(job.lastStatus));
 }
 
 /** Merge pairwise coin/side conflicts into one entry per coin. */
@@ -225,12 +226,12 @@ export function buildAttentionItems(input: AttentionInput): AttentionItem[] {
 	if (risk?.daily_loss_halt) {
 		items.push({ id: 'daily-loss-halt', severity: 'critical', title: 'Daily loss limit hit — new entries halted', href: '/risk' });
 	}
-	if (dashboard?.recovery?.requires_operator) {
+	if (dashboard?.recovery?.requires_operator || risk?.recovery_requires_operator) {
 		items.push({
 			id: 'recovery',
 			severity: 'critical',
 			title: 'Exchange recovery needs you',
-			detail: dashboard.recovery.summary || undefined,
+			detail: (dashboard?.recovery?.requires_operator ? dashboard.recovery.summary : risk?.recovery_summary) || undefined,
 			href: '/live-trades',
 		});
 	}
@@ -281,7 +282,7 @@ export function buildAttentionItems(input: AttentionInput): AttentionItem[] {
 				id: `blocked-${strategy.strategy_id}`,
 				severity: 'warning',
 				title: `${strategy.strategy_id} entries blocked (${blocked.count}× in ${blocked.window_days}d)`,
-				detail: blocked.last_reason || undefined,
+				detail: blocked.in_force_reason || blocked.last_reason || undefined,
 				href: `/lab/strategy/${encodeURIComponent(strategy.strategy_id)}`,
 			});
 		}

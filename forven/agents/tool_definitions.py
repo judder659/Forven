@@ -27,7 +27,11 @@ from forven.roster import BRAIN_AGENT_IDS as BRAIN_AGENT_IDS  # noqa: PLC0414 - 
 # when this module is first loaded.
 # ---------------------------------------------------------------------------
 
-_BRAIN_PERM_NAMES = {"assign_agent_task", "promote_strategy", "create_strategy", "factory_reset"}
+_BRAIN_PERM_NAMES = {
+    "assign_agent_task", "promote_strategy", "create_strategy", "factory_reset",
+    "launch_research_mission", "list_research_missions", "conclude_research_mission",
+    "search_mission_memory", "challenge_research_mission",
+}
 _BACKTESTING_PERM_NAMES = {
     "forven_create_strategy", "forven_run_backtest",
     "forven_run_optimization", "forven_run_verdict", "forven_get_results",
@@ -52,12 +56,16 @@ def _build_lists() -> tuple[list[dict], list[dict], list[dict]]:
     """Build the three backward-compatible tool definition lists from the registry."""
     _ensure_tools_imported()
     from forven.agents.tool_registry import _REGISTRY
+    from forven.research_missions import guidance
 
     agent_tools: list[dict] = []
     brain_tools: list[dict] = []
     backtesting_tools: list[dict] = []
 
     for tool in _REGISTRY.values():
+        if tool.name == guidance.TOOL:
+            # Never cache an assignment-only grant in a process-wide list.
+            continue
         entry = {
             "name": tool.name,
             "description": tool.description,
@@ -154,6 +162,11 @@ CHAT_ASK_TOOL_NAMES: frozenset[str] = frozenset({
 # Ask set + safe action tools an operator may explicitly request in Command mode.
 CHAT_ACT_TOOL_NAMES: frozenset[str] = CHAT_ASK_TOOL_NAMES | frozenset({
     "assign_agent_task",
+    "launch_research_mission",
+    "list_research_missions",
+    "conclude_research_mission",
+    "search_mission_memory",
+    "challenge_research_mission",
     "promote_strategy",
     "create_strategy",
     "forven_run_backtest",
@@ -203,6 +216,7 @@ CHAT_AUTO_READONLY_TOOL_NAMES: frozenset[str] = CHAT_ASK_TOOL_NAMES | frozenset(
     "list_hypotheses",
     "list_bots",
     "list_agent_tasks",
+    "search_mission_memory",
 })
 
 # Auto-executed WRITE tools — only offered when allow_actions is True. They

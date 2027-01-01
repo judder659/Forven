@@ -1,6 +1,6 @@
 """Closed review routes. The application can only request a scripted observation.
 
-Only the development harness can bind a local process to one synthetic packet
+Only the development harness can bind a candidate to one synthetic packet
 in the current execution context. There is no server, user or profile setting
 for this, no fallback, and neither route grants publication rights.
 """
@@ -17,7 +17,7 @@ import time
 
 from forven.agents.context import reset_tool_context, set_tool_context
 from forven.research_missions import (
-    ledger, repository as repo, review_protocol as protocol, skeptic_judgment as judge,
+    ledger, mission_receipts, repository as repo, review_protocol as protocol, skeptic_judgment as judge,
 )
 from forven.research_missions.models import Blocked
 from forven.roster import REVIEW_TASK_TYPE, SKEPTIC_ID
@@ -32,6 +32,13 @@ LOCAL_TERMS = {
 LOCAL_NOTICE = "Separate local model on synthetic evidence. Qualification only. No endorsement."
 
 
+OAUTH_NOTICE = "OpenAI subscription rehearsal on synthetic evidence. Estimated cost. No endorsement."
+OAUTH_TERMS = {
+    **LOCAL_TERMS, "provider": mission_receipts.OAUTH_REHEARSAL[0], "model": mission_receipts.OAUTH_REHEARSAL[1],
+    "max_cost_microusd": mission_receipts.estimated_microusd(ledger.SKEPTIC_INPUT, ledger.SKEPTIC_OUTPUT),
+}
+
+
 @dataclass(frozen=True)
 class Completion:
     text: str
@@ -44,6 +51,7 @@ class Candidate:
     experiment_id: str
     packet_digest: str
     infer: Callable[[dict, float], Completion]
+    oauth_rehearsal: bool = False
 
 
 _bound: ContextVar[Candidate | None] = ContextVar("synthetic_review_candidate", default=None)
@@ -62,11 +70,17 @@ def qualification(candidate: Candidate) -> Iterator[None]:
 
 
 def terms() -> dict:
-    return dict(LOCAL_TERMS if _bound.get() else protocol.TERMS)
+    candidate = _bound.get()
+    if candidate and candidate.oauth_rehearsal:
+        return dict(OAUTH_TERMS)
+    return dict(LOCAL_TERMS if candidate else protocol.TERMS)
 
 
 def notice() -> str:
-    return LOCAL_NOTICE if _bound.get() else protocol.INDEPENDENCE
+    candidate = _bound.get()
+    if candidate and candidate.oauth_rehearsal:
+        return OAUTH_NOTICE
+    return LOCAL_NOTICE if candidate else protocol.INDEPENDENCE
 
 
 def permits(exp: sqlite3.Row, snapshot: sqlite3.Row) -> bool:
@@ -114,8 +128,15 @@ def validate(packet: dict, response: dict | None, conclusion: str) -> dict:
     if not response:
         raise Blocked("invalid_review", "No verified response was received.")
     if _bound.get():
-        return judge.validate(packet, response, conclusion=conclusion)
+        return candidate_body(packet, response, conclusion, terms())
     return protocol.validate(packet, response)
+
+
+def candidate_body(packet: dict, response: dict, conclusion: str, limit: dict) -> dict:
+    body = judge.validate(packet, response, conclusion=conclusion)
+    if limit == OAUTH_TERMS:
+        body["summary"] = body["summary"].replace("The local model", "The subscription reviewer")
+    return body
 
 
 def request_digest(review_id: str, exp: sqlite3.Row, snapshot: sqlite3.Row, route: dict) -> str:
@@ -132,18 +153,25 @@ def verified_receipt(receipt: sqlite3.Row | None, *, recorded_terms: dict | None
     if recorded_terms is None:
         limit, local = terms(), bool(_bound.get())
     else:
-        if recorded_terms not in (protocol.TERMS, LOCAL_TERMS):
+        if recorded_terms not in (protocol.TERMS, LOCAL_TERMS, OAUTH_TERMS):
             return False
-        limit, local = recorded_terms, recorded_terms == LOCAL_TERMS
-    if (not receipt or not receipt["provider_receipt_json"] or receipt["settled_microusd"] != 0
-            or receipt["max_tokens"] != limit["max_tokens"] or receipt["max_cost_microusd"] != 0
+        limit, local = recorded_terms, recorded_terms != protocol.TERMS
+    if (not receipt or not receipt["provider_receipt_json"]
+            or receipt["max_tokens"] != limit["max_tokens"] or receipt["max_cost_microusd"] != limit["max_cost_microusd"]
             or receipt["route"] != limit["provider"] or receipt["price_basis"] != limit["model"]):
         return False
     try:
         usage = json.loads(receipt["provider_receipt_json"])
         a, b = usage["input_tokens"], usage["output_tokens"]
-        if (type(a) is not int or type(b) is not int or usage["id"] != receipt["id"]
-                or usage["request_digest"] != receipt["request_digest"] or usage["cost_microusd"] != 0
+        if type(a) is not int or type(b) is not int:
+            return False
+        estimate = 0
+        if limit == OAUTH_TERMS:
+            estimate = mission_receipts.estimated_microusd(a, b)
+            if receipt["provenance"] != "subscription_estimate":
+                return False
+        if (usage["id"] != receipt["id"] or receipt["settled_microusd"] != estimate
+                or usage["request_digest"] != receipt["request_digest"] or usage["cost_microusd"] != estimate
                 or receipt["receipt_digest"] != repo.digest(usage) or receipt["settled_tokens"] != a + b):
             return False
         if local:

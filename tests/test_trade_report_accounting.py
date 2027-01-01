@@ -340,3 +340,34 @@ def test_desk_keeps_subcent_signs_and_costs_before_aggregation(forven_db: object
     assert sum(row["costs_usd"] for row in details) == pytest.approx(0.00012)
     for row in [fleet["strategies"][0]["trades"], *fleet["realized"].values()]:
         assert row["net_pnl_usd"] == pytest.approx(get_trades_stats()["net_pnl"])
+
+
+@pytest.mark.parametrize("reason", ["stop_loss", "take_profit"])
+def test_zero_duration_price_exit_is_activity_only(forven_db: object, reason: str) -> None:
+    from forven.evidence_quality import PAPER_EXIT_OK_SQL, stop_issue
+    from forven.trade_accounting import trade_reports
+
+    with get_db() as conn:
+        conn.execute("INSERT INTO strategies(id,name,stage,status,created_at) VALUES ('S01','a','paper','paper','2026-01-01')")
+    for tid, mode, pnl, opened in (
+        ("loss", "paper", -0.01, START), ("gain", "paper", 0.01, START),
+        ("trial", "paper_challenger", 0.01, START), ("real", "live", 0.01, START),
+        ("ok", "paper", 0.01, "2026-05-01T23:59:59+00:00"),
+    ):
+        _trade(tid, execution_type=mode, opened_at=opened, closed_at=START,
+               net_pnl_pct=pnl, pnl_pct=pnl, pnl_usd=pnl * 1000, exit_price=1000 * (1 + pnl),
+               signal_data={"close_reason": reason, "late_entry": True, "pnl_is_equity_fraction": True})
+    with get_db() as conn:
+        held = conn.execute(f"SELECT * FROM trades WHERE NOT ({PAPER_EXIT_OK_SQL})").fetchall()
+        assert {r["id"] for r in held} == {"gain", "loss", "trial"}
+        for row in held:
+            assert stop_issue(dict(row), json.loads(row["signal_data"])) == f"nonpositive_{reason}_duration"
+        summaries = {r["execution_type"]: r for r in trade_reports(conn)}
+    assert summaries["paper"]["closed_count"] == 3
+    assert summaries["paper"]["measured_count"] == 1
+    assert summaries["paper"]["measured_net_pnl_usd"] == 10
+    assert summaries["paper"]["gross_pnl_usd"] is None
+    assert summaries["live"]["measured_count"] == 1
+    assert summaries["paper_challenger"]["measured_count"] == 0
+    fills = {r["id"]: r for r in build_fills("paper")["fills"]}
+    assert fills["loss"]["net_pnl_usd"] is None and fills["gain"]["gross_pnl_usd"] is None

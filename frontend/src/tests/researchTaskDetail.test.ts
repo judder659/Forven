@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import type { ComponentProps } from 'svelte';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { TaskContainer } from '$lib/api/lifecycle';
+import { ApiError } from '$lib/api/core';
 import TaskPage from '../routes/tasks/[id]/+page.svelte';
 
 const api = vi.hoisted(() => ({ audit: vi.fn(), goto: vi.fn() }));
@@ -94,4 +95,35 @@ it('keeps the provider receipt guidance for unrelated blocked tasks', async () =
 	expect(screen.getByText(/before retrying/)).toBeVisible();
 	await vi.advanceTimersByTimeAsync(14_000);
 	expect(api.audit).not.toHaveBeenCalled();
+});
+
+it.each(['pending', 'paused_manual'])('follows an ordinary %s task until it finishes', async (status) => {
+	const ordinary = {
+		...task, type: 'analysis', agent_id: 'analyst', mission_id: undefined,
+		mission_terminal: undefined, pending_call_ids: [], status,
+	};
+	api.audit
+		.mockResolvedValueOnce({ task: { ...ordinary, status: 'running' } })
+		.mockResolvedValueOnce({ task: { ...ordinary, status: 'completed' } });
+	open(ordinary);
+	for (const step of ['running', 'completed']) {
+		await vi.advanceTimersByTimeAsync(7_000);
+		expect(screen.getByText(step, { selector: '[data-status]' })).toBeVisible();
+	}
+	await vi.advanceTimersByTimeAsync(7_000);
+	expect(api.audit).toHaveBeenCalledTimes(2);
+});
+
+it('keeps the last view through a temporary failure and clears it when access is lost', async () => {
+	api.audit.mockRejectedValueOnce(new Error('timeout')).mockRejectedValueOnce(new ApiError(403, 'private'));
+	open(task);
+	await vi.advanceTimersByTimeAsync(7_000);
+	expect(screen.getByText(/Showing the last recorded state/)).toBeVisible();
+	expect(screen.getByText(task.title)).toBeVisible();
+	await vi.advanceTimersByTimeAsync(7_000);
+	expect(screen.getByRole('alert')).toHaveTextContent('Sign in');
+	expect(screen.queryByText(task.title)).toBeNull();
+	expect(screen.queryByText(/abc123/)).toBeNull();
+	await vi.advanceTimersByTimeAsync(14_000);
+	expect(api.audit).toHaveBeenCalledTimes(2);
 });

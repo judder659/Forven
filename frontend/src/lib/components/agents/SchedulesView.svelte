@@ -11,16 +11,18 @@
 	export let loading = false;
 	export let error: string | null = null;
 	export let now = Date.now();
-	export let onSave: (jobId: string | number, scheduleType: string, scheduleExpr: string, enabled: boolean) => Promise<void>;
+	export let onSave: (jobId: string | number, scheduleType?: string, scheduleExpr?: string, enabled?: boolean) => Promise<void>;
 
 	let filter: 'all' | 'failing' | 'off' = 'all';
 	let search = '';
 	let editing: string | null = null;
 	let draftType: 'interval' | 'cron' = 'interval';
 	let draftExpr = '';
+	let originalCadence: string | null = null;
 	let saving: string | null = null;
 	let rowError: Record<string, string> = {};
 
+	$: unavailable = saving !== null || loading || Boolean(error);
 	$: query = search.trim().toLowerCase();
 	$: failing = jobs.filter((job) => jobHealth(job).key === 'failing');
 	$: off = jobs.filter((job) => !job.enabled);
@@ -60,22 +62,34 @@
 	}
 
 	function startEdit(job: Job) {
+		if (saving !== null || loading || error || editing !== null) return;
 		editing = key(job);
+		originalCadence = cadenceKey(job);
 		draftType = job.schedule_type === 'cron' ? 'cron' : 'interval';
 		draftExpr = draftType === 'interval' ? msToMinutes(job.schedule_expr ?? '') : String(job.schedule_expr ?? '');
 		rowError = { ...rowError, [key(job)]: '' };
 	}
 
+	function cadenceKey(job: Job): string {
+		return JSON.stringify([job.schedule_type, job.schedule_expr, job.timezone]);
+	}
+
 	async function save(job: Job) {
 		const id = key(job);
+		if (saving !== null || loading || error || editing !== id) return;
+		if (cadenceKey(job) !== originalCadence) {
+			rowError = { ...rowError, [id]: 'The schedule changed while you were editing. Cancel and reopen it to review the latest cadence.' };
+			return;
+		}
 		const expr = draftType === 'interval' ? minutesToMs(draftExpr) : draftExpr.trim();
 		if (!expr) {
-			rowError = { ...rowError, [id]: draftType === 'interval' ? 'Enter a whole number of minutes.' : 'Enter a cron expression.' };
+			rowError = { ...rowError, [id]: draftType === 'interval' ? 'Enter a positive interval in minutes.' : 'Enter a cron expression.' };
 			return;
 		}
 		saving = id;
+		rowError = { ...rowError, [id]: '' };
 		try {
-			await onSave(job.id ?? id, draftType, expr, Boolean(job.enabled));
+			await onSave(job.id ?? id, draftType, expr);
 			editing = null;
 		} catch (err) {
 			rowError = { ...rowError, [id]: err instanceof Error ? err.message : 'Could not save the schedule.' };
@@ -85,13 +99,15 @@
 	}
 
 	async function toggle(job: Job) {
+		if (saving !== null || loading || error) return;
 		const id = key(job);
 		const turningOff = Boolean(job.enabled);
 		if (turningOff && jobGroup(job) === 'trading' && !confirm(`Turn off “${job.name}”? It acts on paper and live positions; nothing runs it until you turn it back on.`)) return;
 		saving = id;
+		rowError = { ...rowError, [id]: '' };
 		try {
 			// Keep the stored schedule exactly as it is; only the switch changes.
-			await onSave(job.id ?? id, String(job.schedule_type ?? 'interval'), String(job.schedule_expr ?? ''), !turningOff);
+			await onSave(job.id ?? id, undefined, undefined, !turningOff);
 		} catch (err) {
 			rowError = { ...rowError, [id]: err instanceof Error ? err.message : 'Could not change the job.' };
 		} finally {
@@ -145,14 +161,14 @@
 								<div class="min-w-0">
 									{#if editing === id}
 										<div class="flex items-center gap-1">
-											<select class="rounded border border-sc-line2 bg-sc-bg px-1 py-0.5 text-[11.5px] text-sc-ink" bind:value={draftType} on:change={() => (draftExpr = '')} aria-label="Schedule type">
-												<option value="interval">every N min</option>
+											<select class="rounded border border-sc-line2 bg-sc-bg px-1 py-0.5 text-[11.5px] text-sc-ink" bind:value={draftType} on:change={() => (draftExpr = '')} aria-label="Schedule type" disabled={saving !== null}>
+												<option value="interval">minutes</option>
 												<option value="cron">cron</option>
 											</select>
-											<input class="w-24 rounded border border-sc-line2 bg-sc-bg px-1.5 py-0.5 font-plex-mono text-[11.5px] text-sc-ink" bind:value={draftExpr} placeholder={draftType === 'interval' ? 'minutes' : '0 9 * * *'} aria-label="Schedule" />
+											<input class="w-24 rounded border border-sc-line2 bg-sc-bg px-1.5 py-0.5 font-plex-mono text-[11.5px] text-sc-ink" bind:value={draftExpr} placeholder={draftType === 'interval' ? 'minutes' : '0 9 * * *'} aria-label="Schedule" disabled={saving !== null} />
 										</div>
 									{:else}
-										<button type="button" class="truncate text-left text-sc-ink2 hover:text-sc-ink hover:underline" title="Change the schedule" on:click={() => startEdit(job)}>{jobCadence(job)}</button>
+										<button type="button" class="truncate text-left text-sc-ink2 hover:text-sc-ink hover:underline disabled:opacity-50" title="Change the schedule" disabled={unavailable || editing !== null} on:click={() => startEdit(job)}>{jobCadence(job)}</button>
 									{/if}
 								</div>
 								<div class="min-w-0 text-sc-ink3">
@@ -168,8 +184,8 @@
 								<div class="text-right text-sc-ink3" title={job.next_run_at ? shortDateTime(job.next_run_at) : ''}>{nextLabel(job)}</div>
 								<div class="flex items-center justify-end gap-2">
 									{#if editing === id}
-										<button type="button" class="text-[11.5px] text-sc-ink hover:underline disabled:opacity-40" disabled={saving === id} on:click={() => save(job)}>{saving === id ? 'Saving…' : 'Save'}</button>
-										<button type="button" class="text-[11.5px] text-sc-ink3 hover:text-sc-ink" on:click={() => (editing = null)}>Cancel</button>
+										<button type="button" class="text-[11.5px] text-sc-ink hover:underline disabled:opacity-40" disabled={unavailable} on:click={() => save(job)}>{saving === id ? 'Saving…' : 'Save'}</button>
+										<button type="button" class="text-[11.5px] text-sc-ink3 hover:text-sc-ink disabled:opacity-40" disabled={saving !== null} on:click={() => (editing = null)}>Cancel</button>
 									{:else}
 										<button
 											type="button"
@@ -177,7 +193,7 @@
 											aria-checked={Boolean(job.enabled)}
 											aria-label={`${job.enabled ? 'Turn off' : 'Turn on'} ${job.name}`}
 											class={`relative h-[18px] w-8 rounded-full transition-colors disabled:opacity-50 ${job.enabled ? 'bg-[#3cc48f]/80' : 'bg-sc-line2'}`}
-											disabled={saving === id}
+											disabled={unavailable}
 											on:click={() => toggle(job)}
 										><span class={`absolute top-[2px] h-[14px] w-[14px] rounded-full bg-sc-ink transition-transform ${job.enabled ? 'translate-x-[16px]' : 'translate-x-[2px]'}`}></span></button>
 									{/if}

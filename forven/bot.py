@@ -568,6 +568,7 @@ class ForvenBot(commands.Bot):
             STALE_RECOVERY_FAIL_AGENTS,
             recover_dangling_runtime_tasks,
             recover_stale_running_tasks,
+            resume_interrupted_tasks_on_startup,
         )
         from forven.runtime_worker import acquire_runtime_worker_lock, release_runtime_worker_lock
         from forven.scheduler import reset_scheduler_job_locks
@@ -577,7 +578,10 @@ class ForvenBot(commands.Bot):
         # must never clear that process's claims or interrupt its scheduler.
         if acquire_runtime_worker_lock():
             try:
+                resumed = resume_interrupted_tasks_on_startup()
                 recovered_dangling = recover_dangling_runtime_tasks()
+                if resumed:
+                    log.info("Resumed %d interrupted task(s) at startup", resumed)
                 if any(recovered_dangling.values()):
                     log.info("Recovered dangling runtime tasks at startup: %s", recovered_dangling)
                 manual_counts = reconcile_manual_mode_backlog()
@@ -1535,31 +1539,28 @@ class ForvenBot(commands.Bot):
             },
         )
 
-    async def _process_agent_tasks(self):
+    async def _process_agent_tasks(self) -> None:
         """Run one round of task processing for all enabled agents concurrently."""
-        from forven.db import claim_pending_agent_tasks, get_db
-        from forven.runtime_worker import ready_research_step, run_research_step
+        from forven.agents.progress import note_progress, worker_heartbeat
+        from forven.agents.runner import agent_provider_paused
+        from forven.db import agent_task_claim_limit, claim_pending_agent_tasks, get_db
+        from forven.runtime_worker import ready_research_step, run_claimed_agent_task, run_research_step
 
         await self._maybe_recover_stale_tasks("agent")
         research = await ready_research_step()
-        busy = getattr(self, "_mission_busy", False)
-        reserve = research is not None and getattr(self, "_mission_turn", True)
-
         with get_db() as conn:
-            agents = conn.execute("SELECT * FROM agents WHERE enabled = 1").fetchall()
-        from forven.agents.runner import run_agent_task
+            agents = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM agents WHERE enabled=1")}
+        limit = agent_task_claim_limit()
+        # A control-plane recovery request can overlap the regular poll. Both
+        # use the same three slots and only one queue per specialist at a time.
+        if not hasattr(self, "_agent_slots"):
+            self._agent_slots = asyncio.Semaphore(3)
+            self._busy_agent_queues: set[str] = set()
 
-        coroutines = []
-
-        async def _run_single_task(agent_dict, task_dict):
+        async def _run_single_task(agent_dict: dict, task_dict: dict) -> None:
             target_channel = None
-            task_id_raw = task_dict.get("id")
-            try:
-                task_id = int(task_id_raw)
-            except Exception:
-                task_id = 0
-            if task_id:
-                self._active_agent_task_ids.add(task_id)
+            task_id = int(task_dict["id"])
+            self._active_agent_task_ids.add(task_id)
             try:
                 input_data = task_dict.get("input_data")
                 if isinstance(input_data, str):
@@ -1572,64 +1573,65 @@ class ForvenBot(commands.Bot):
 
                 target_channel = input_data.get("_channel")
 
-                result = await run_agent_task(agent_dict, dict(task_dict))
+                result = await run_claimed_agent_task(agent_dict, task_dict)
 
-                if isinstance(result, dict) and result.get("error") and not result.get("stale_claim") and target_channel:
-                    await self._send_worker_failure(target_channel, task_dict, str(result["error"]))
+                if (isinstance(result, dict) and result.get("error") and not result.get("stale_claim")
+                        and not result.get("requeued") and target_channel):
+                    # A provider pause can return an error while retaining the
+                    # task for retry. Only report a terminal result we own.
+                    with get_db() as conn:
+                        failed = conn.execute(
+                            "SELECT 1 FROM agent_tasks WHERE id=? AND agent_id=? AND started_at IS ? "
+                            "AND status IN ('failed','blocked') AND dismissed_at IS NULL",
+                            (task_id, agent_dict["id"], task_dict.get("_run_started_at", task_dict.get("started_at"))),
+                        ).fetchone()
+                    if failed:
+                        await self._send_worker_failure(target_channel, task_dict, str(result["error"]))
             except Exception as e:
                 log.error("Agent %s task %d error: %s", agent_dict["id"], task_dict["id"], e)
-                if target_channel:
-                    await self._send_worker_failure(target_channel, task_dict, str(e))
             finally:
-                if task_id:
-                    self._active_agent_task_ids.discard(task_id)
+                self._active_agent_task_ids.discard(task_id)
 
-        from forven.agents.runner import agent_provider_paused
-
-        claimed_task_ids: set[int] = set()
-        for agent in agents:
-            agent = dict(agent)
-            if agent["id"] == "simulation-agent" and (busy or reserve):
-                continue
-            if agent_provider_paused(agent):
-                continue
-            tasks = claim_pending_agent_tasks(agent["id"])
-            if tasks and agent["id"] == "simulation-agent":
-                research = None
-                self._mission_turn = True
-            for task in tasks:
-                task_id_raw = task.get("id") if isinstance(task, dict) else None
-                try:
-                    task_id = int(task_id_raw)
-                except Exception:
-                    task_id = 0
-                if task_id:
-                    claimed_task_ids.add(task_id)
-                    self._active_agent_task_ids.add(task_id)
-                coroutines.append(_run_single_task(agent, task))
-
-        run_comparison = research is not None and not busy
-        if run_comparison:
-            self._mission_turn = False
-            self._mission_busy = True
-            coroutines.insert(0, run_research_step(research))
-
-        if coroutines:
-            # Run tasks concurrently, but limit total concurrent tasks to avoid slamming APIs/DBs
-            from asyncio import Semaphore
-            sem = Semaphore(3)  # limit concurrent API calls to avoid rate-limiting
-
-            async def _sem_task(coro):
-                async with sem:
-                    await coro
-
+        async def _run_queue(agent_id: str) -> None:
+            if agent_id in self._busy_agent_queues:
+                return
+            self._busy_agent_queues.add(agent_id)
             try:
-                await asyncio.gather(*[_sem_task(c) for c in coroutines], return_exceptions=True)
+                agent = agents.get(agent_id)
+                handled: list[int] = []
+                comparison = research if agent_id == "simulation-agent" else None
+                for _ in range(limit):
+                    # Claim only when dispatch can begin. Waiting behind a slow
+                    # turn must not start the next task's abandonment timer.
+                    async with self._agent_slots:
+                        reserve = comparison is not None and getattr(self, "_mission_turn", True)
+                        rows = []
+                        if agent and not reserve and not agent_provider_paused(agent):
+                            rows = await asyncio.to_thread(
+                                claim_pending_agent_tasks, agent_id, limit=1, exclude_ids=tuple(handled),
+                            )
+                        if not rows:
+                            if comparison is not None:
+                                self._mission_turn = False
+                                await run_research_step(comparison)
+                            return
+                        if agent_id == "simulation-agent":
+                            comparison = None
+                            self._mission_turn = True
+                        handled.append(int(rows[0]["id"]))
+                        note_progress()
+                        await _run_single_task(agent, rows[0])
             finally:
-                if run_comparison:
-                    self._mission_busy = False
-                for task_id in claimed_task_ids:
-                    self._active_agent_task_ids.discard(task_id)
+                self._busy_agent_queues.discard(agent_id)
+
+        queues = list(agents)
+        if research is not None:
+            queues = ["simulation-agent", *(key for key in queues if key != "simulation-agent")]
+        with worker_heartbeat(lambda: self._record_task_worker_heartbeat("agent")):
+            results = await asyncio.gather(*(_run_queue(key) for key in queues), return_exceptions=True)
+        for result in results:
+            if isinstance(result, Exception):
+                raise result
 
     async def _send_worker_failure(self, target: str, task: dict, error: str) -> None:
         detail = summarize_discord_text(error, limit=280, max_lines=2) or error[:280]

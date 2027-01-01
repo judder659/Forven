@@ -97,3 +97,5 @@ try {
     $env:FORVEN_CLIENT_BASE=$saveOrigin
 }
 'Launcher address checks passed.'
+
+& (Join-Path $PSScriptRoot 'test_watchdog_update.ps1')

@@ -77,6 +77,8 @@ export interface ResumableTask {
 	interrupted_at: string | null;
 	latest_checkpoint: CheckpointSnapshot | null;
 	checkpoint_count: number;
+	review_receipt?: boolean;
+	provider_receipt_hold?: boolean;
 }
 
 export interface ResumableTasksResponse {
@@ -97,7 +99,9 @@ export async function getResumableTasks(): Promise<ResumableTasksResponse> {
 }
 
 export async function resumeTask(taskId: number): Promise<ResumeTaskResponse> {
-	return fetchApi<ResumeTaskResponse>(`/diagnostics/resumable/${taskId}/resume`, {
+	const result = await fetchApi<ResumeTaskResponse>(`/diagnostics/resumable/${taskId}/resume`, {
 		method: 'POST',
 	});
+	if (!result.ok || result.task_id !== taskId) throw new Error('The task restart could not be confirmed.');
+	return result;
 }

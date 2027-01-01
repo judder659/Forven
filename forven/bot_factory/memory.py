@@ -13,7 +13,7 @@ import threading
 from typing import Iterator
 from uuid import uuid4
 
-from forven.bot_factory.legacy_memory import documents
+from forven.bot_factory.legacy_memory import documents, normalize_timestamp
 
 logger = logging.getLogger(__name__)
 _APPLICATION_ID = 0x4656424D  # FVBM
@@ -58,6 +58,29 @@ def _schema_version(db: sqlite3.Connection) -> int:
 def _terms(query: str) -> list[str]:
     # User text is tokenized as words, never interpreted as FTS syntax.
     return list(dict.fromkeys(re.findall(r"[^\W_]+", query[:1024].casefold())))[:32]
+
+
+def _note_metadata(raw: str) -> dict:
+    metadata = json.loads(raw)
+    if not isinstance(metadata, dict):
+        return {}
+    if "timestamp" in metadata:
+        metadata["timestamp"] = normalize_timestamp(metadata["timestamp"])
+    return metadata
+
+
+def _stamp_order(db: sqlite3.Connection, bot_id: str) -> str:
+    # New imports and regular writes use ISO text, which the existing index sorts.
+    # Older imports can contain decimal strings. Correct their order in the read.
+    nonstandard = db.execute(
+        "SELECT 1 FROM notes WHERE bot=? AND stamp<>'' "
+        "AND stamp NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' LIMIT 1",
+        (bot_id,),
+    ).fetchone()
+    if not nonstandard:
+        return "stamp"
+    db.create_function("normalized_memory_stamp", 1, normalize_timestamp, deterministic=True)
+    return "normalized_memory_stamp(stamp)"
 
 
 def _prepare_schema(db: sqlite3.Connection) -> None:
@@ -134,11 +157,12 @@ class BotMemory:
         match = " OR ".join(f'"{word}"' for word in terms)
         try:
             with self._open(read=True) as db:
-                rows = db.execute("""
+                order = _stamp_order(db, self.bot_id)
+                rows = db.execute(f"""
                     SELECT body,metadata,rank FROM contents JOIN notes ON notes.id=contents.rowid
-                    WHERE contents MATCH ? AND bot=? ORDER BY rank,stamp DESC,id DESC LIMIT ?
+                    WHERE contents MATCH ? AND bot=? ORDER BY rank,{order} DESC,id DESC LIMIT ?
                 """, (match, self.bot_id, n_results))
-                return [{"text": body, "metadata": json.loads(meta), "relevance": -rank}
+                return [{"text": body, "metadata": _note_metadata(meta), "relevance": -rank}
                         for body, meta, rank in rows]
         except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
             logger.warning("Bot memory recall unavailable (%s)", type(exc).__name__)
@@ -157,11 +181,12 @@ class BotMemory:
             with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
                 db.execute("PRAGMA trusted_schema=OFF")
                 _schema_version(db)
-                rows = db.execute("""
+                order = _stamp_order(db, self.bot_id)
+                rows = db.execute(f"""
                     SELECT doc,body,metadata FROM contents JOIN notes ON notes.id=contents.rowid
-                    WHERE contents MATCH ? AND bot=? ORDER BY rank,stamp DESC,id DESC LIMIT ?
+                    WHERE contents MATCH ? AND bot=? ORDER BY rank,{order} DESC,id DESC LIMIT ?
                 """, (match, self.bot_id, min(limit, 100)))
-                return [{"id": key, "text": body, "metadata": json.loads(meta)} for key, body, meta in rows]
+                return [{"id": key, "text": body, "metadata": _note_metadata(meta)} for key, body, meta in rows]
         except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
             raise RuntimeError("Bot memory search unavailable. Check the local index.") from exc
 
@@ -170,11 +195,12 @@ class BotMemory:
             return []
         try:
             with self._open(read=True) as db:
-                rows = db.execute("""
+                order = _stamp_order(db, self.bot_id)
+                rows = db.execute(f"""
                     SELECT doc,body,metadata FROM notes JOIN contents ON notes.id=contents.rowid
-                    WHERE bot=? ORDER BY stamp DESC,id DESC LIMIT ?
+                    WHERE bot=? ORDER BY {order} DESC,id DESC LIMIT ?
                 """, (self.bot_id, limit))
-                return [{"id": key, "text": body, "metadata": json.loads(meta)} for key, body, meta in rows]
+                return [{"id": key, "text": body, "metadata": _note_metadata(meta)} for key, body, meta in rows]
         except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
             raise RuntimeError("Bot memory unavailable. Check storage and the legacy snapshot.") from exc
 

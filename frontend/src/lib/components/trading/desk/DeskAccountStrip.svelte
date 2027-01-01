@@ -244,17 +244,24 @@
 {/if}
 
 <style>
-	.summary{display:grid;grid-template-columns:1.6fr 1fr 1.15fr .9fr;align-items:center;padding:15px var(--pad)}
-	.summary button{display:flex;flex-direction:column;gap:4px;justify-content:center;align-items:flex-start;padding:0 clamp(12px,2vw,28px);text-align:left;min-height:70px;min-width:0;overflow-wrap:anywhere}
+	.summary {
+		display:grid;grid-template-columns:1.6fr 1fr 1.15fr 1fr;gap:1px;overflow:hidden;
+		background:var(--line);
+	}
+	.summary button {
+		display:flex;flex-direction:column;gap:4px;justify-content:center;align-items:flex-start;
+		padding:16px var(--pad);text-align:left;min-width:0;overflow-wrap:anywhere;
+		background:#101824;
+	}
+	.summary button:is(:hover,:focus-visible){background-color:#162234;outline-offset:-3px}
 	.summary button:hover span{color:var(--desk-accent)}
-	.summary button+button{border-left:1px solid var(--line)}
-	.summary .equity{padding-left:0;flex-direction:row;align-items:center;justify-content:space-between;gap:12px}
+	.summary .equity{background-image:linear-gradient(120deg,#1e426c55,transparent);flex-direction:row;align-items:center;justify-content:space-between;gap:12px}
 	.summary strong,.summary span{display:flex;align-items:center;gap:4px}
 	.summary strong{font-size:clamp(18px,1.65vw,24px);font-weight:620;line-height:1.4;letter-spacing:-.6px}
 	.summary .equity strong{font-size:clamp(22px,2.1vw,30px)}
-	.summary span,.summary small{font-size:12px}
+	.summary span {font-size:13px}
+	.summary small{font-size:12px}
 	.summary span,.summary small:not([class]){color:var(--muted)}
-	.summary .health{padding-right:0}
 	.health strong{font-size:17px;gap:6px}
 	.good{color:var(--gain)}
 	.trend {min-width:54px;flex-shrink:1}
@@ -264,9 +271,18 @@
 	.meter i{display:block;height:100%}
 	@container (max-width:1000px){.summary button{padding-inline:12px}.summary strong{font-size:18px}.health strong{font-size:15px}.trend{display:none}}
 	@container (max-width:750px){
-		.summary{grid-template-columns:1fr 1fr;row-gap:12px}
+		.summary{grid-template-columns:repeat(2,minmax(0,1fr))}
 		.summary .equity strong{font-size:20px}
-		.summary button{min-height:0;padding:0 0 0 12px}
-		.summary button:nth-child(3){border:0;padding:0}
+		.summary button{padding:12px;justify-content:flex-start}
+		.summary .health strong {flex-wrap:wrap}
+		.budget {flex-wrap:wrap}
+		.meter {min-width:44px}
+	}
+	@container (max-width:390px) {
+		.summary span {font-size:12px}
+		.summary strong,.summary .equity strong {font-size:16px}
+		.summary button{padding:10px}
+		.summary .health strong{font-size:14px}
+		.summary .health strong :global(svg){display:none}
 	}
 </style>

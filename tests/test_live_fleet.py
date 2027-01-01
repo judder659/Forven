@@ -4,12 +4,71 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
 
 from forven.api_domains.live_fleet import build_live_fleet, count_live_armed
 from forven.db import get_db
 
 NOW = datetime(2026, 9, 25, 12, 0, tzinfo=timezone.utc)
 SCANNER_TS = "%Y-%m-%dT%H:%M:%S+00:00"
+
+
+@pytest.mark.parametrize("detail", [
+    "cannot verify pool sizing and open inventory",
+    "pool sizing changed before submission",
+    "Pool sizing, exposure or account changed. Re-evaluate before entry.",
+    "24h volume unavailable. Check public market data and retry.",
+])
+def test_pool_sizing_episode_expires_but_is_retained_in_history(detail: str) -> None:
+    from forven.api_domains.live_fleet import _blocked_entries
+
+    reason = f"BLOCKED XRP live — {detail}"
+    row = {"ts": _ago(hours=7).isoformat(), "incumbent_size": False, "block_reason": reason}
+    old = _blocked_entries([row], NOW, timedelta(hours=6), pool=True)
+    assert old["in_force_at"] is None and old["last_reason"] == reason and old["count"] == 1
+    assert _blocked_entries([row], NOW, timedelta(hours=8), pool=True)["in_force_at"] == row["ts"]
+    assert _blocked_entries([row], NOW, pool=False)["in_force_at"] == row["ts"]
+
+
+def test_dashboard_requires_later_verified_reconciliation(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.db import kv_set
+    from tests.portfolio_fixtures import verified_mainnet
+
+    monkeypatch.setattr("forven.daemon.account_scope", lambda testnet: "verified")
+    kv_set("forven:settings", {"live_allocator": "pool"})
+    _strategy("S1")
+    _scan("S1", _ago(minutes=1))
+    outage = "BLOCKED BTC live — Startup exchange recovery active — DNS failure"
+    pending = "BLOCKED BTC live — Portfolio budget unavailable: reconciliation_pending. Reconcile first."
+    cooldown = "BLOCKED BTC live — Failed-open cooldown for S1: Wait 0.4m before retrying."
+    _blocked_entry("S1", _ago(hours=10), pending)
+    _blocked_entry("S1", _ago(hours=9), outage)
+    _blocked_entry("S1", _ago(hours=8), cooldown)
+
+    def score(**changes: object) -> dict:
+        state = verified_mainnet(_ago(minutes=2).timestamp())
+        kv_set("daemon_state", {**state, **changes})
+        return _by_id(build_live_fleet(now=NOW))["S1"]
+
+    for fault in (
+        {"recovery_active": True}, {"recovery_requires_operator": True},
+        {"last_reconcile_scope": "other"}, {"reconciliation_issues": 1},
+        {"last_reconcile": _ago(minutes=30).isoformat()},
+    ):
+        row = score(**fault)
+        assert row["state"] == "blocked"
+        assert row["blocked_entries"]["in_force_reason"] == outage
+        assert row["blocked_entries"]["last_reason"] == cooldown
+    row = score()
+    assert row["state"] == "watching"
+    assert row["blocked_entries"]["count"] == 3
+    assert row["blocked_entries"]["in_force_reason"] is None
+    _blocked_entry("S1", _ago(minutes=1), pending)
+    assert score()["blocked_entries"]["in_force_reason"] == pending
 
 
 def _ago(**delta: float) -> datetime:
@@ -82,6 +141,71 @@ def _blocked_entry(sid: str, at: datetime, reason: str) -> None:
 
 def _by_id(payload: dict) -> dict[str, dict]:
     return {row["strategy_id"]: row for row in payload["strategies"]}
+
+
+@pytest.mark.usefixtures("forven_db")
+def test_paper_fleet_uses_verified_same_candle_wait_without_rewriting_evaluation() -> None:
+    from forven.api_domains.live_fleet import build_paper_fleet
+    from forven.db import kv_set
+    from forven.execution_observations import SAME_BAR_WAIT
+
+    evaluated = NOW + timedelta(minutes=2)
+    checked = NOW + timedelta(minutes=46)
+    now = NOW + timedelta(minutes=49)
+    names = ("flat", "prior_hold", "open", "live", "no_check", "older_bar", "error", "legacy")
+    for sid in names:
+        _strategy(sid, stage="live_graduated" if sid == "live" else "paper")
+        if sid != "no_check":
+            _scan(sid, _ago(minutes=5) if sid == "older_bar" else evaluated)
+    _blocked_entry("prior_hold", _ago(minutes=10), "insufficient balance")
+    _trade("P1", "open", status="OPEN", execution_type="paper", opened=NOW)
+    diagnostics = {
+        sid: {"strategy_id": sid, "execution_decision": "skipped", "skip_reason": SAME_BAR_WAIT}
+        for sid in names
+    }
+    diagnostics["legacy"] = {"execution_decision": "skipped", "blocked_reason": SAME_BAR_WAIT}
+    diagnostics["error"]["blocked_reason"] = "data unavailable"
+    kv_set("scanner_state", {
+        "mode": "signal_execution", "execution_allowed": True,
+        "last_scan": checked.isoformat(), "last_execution_scan": checked.isoformat(),
+        "diagnostics": diagnostics,
+    })
+    rows = _by_id(build_paper_fleet(now=now))
+    for sid in ("flat", "legacy", "prior_hold"):
+        assert rows[sid]["state"] == ("blocked" if sid == "prior_hold" else "watching")
+        assert rows[sid]["last_scan"]["at"] == evaluated.isoformat()
+        assert rows[sid]["last_scan"]["same_bar_wait_checked_at"] == checked.isoformat()
+    for sid in ("open", "no_check", "older_bar", "error"):
+        assert rows[sid]["state"] == "stale"
+        assert "same_bar_wait_checked_at" not in (rows[sid]["last_scan"] or {})
+    assert _by_id(build_live_fleet(now=now))["live"]["state"] == "stale"
+
+
+@pytest.mark.usefixtures("forven_db")
+@pytest.mark.parametrize("change", [
+    {"last_scan": "invalid"},
+    {"last_scan": "2026-09-25T12:51:00+00:00", "last_execution_scan": "2026-09-25T12:51:00+00:00"},
+    {"last_scan": "2026-09-25T12:10:00+00:00", "last_execution_scan": "2026-09-25T12:10:00+00:00"},
+    {"last_execution_scan": None}, {"execution_allowed": False},
+    {"mode": "signal_only"}, {"diagnostics": []}, {"diagnostics": {"P1": None}},
+])
+def test_paper_fleet_never_asserts_freshness_from_unverified_wait(change: dict) -> None:
+    from forven.api_domains.live_fleet import build_paper_fleet
+    from forven.db import kv_set
+    from forven.execution_observations import SAME_BAR_WAIT
+
+    _strategy("P1", stage="paper")
+    _scan("P1", NOW)
+    checked = (NOW + timedelta(minutes=46)).isoformat()
+    kv_set("scanner_state", {
+        "mode": "signal_execution", "execution_allowed": True,
+        "last_scan": checked, "last_execution_scan": checked,
+        "diagnostics": {"P1": {"execution_decision": "skipped", "skip_reason": SAME_BAR_WAIT}},
+        **change,
+    })
+    row = _by_id(build_paper_fleet(now=NOW + timedelta(minutes=49)))["P1"]
+    assert row["state"] == "stale"
+    assert "same_bar_wait_checked_at" not in row["last_scan"]
 
 
 def test_states_follow_positions_blocks_and_scans(forven_db):

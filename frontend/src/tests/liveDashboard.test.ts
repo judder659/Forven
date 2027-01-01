@@ -109,11 +109,13 @@ describe('failingJobs', () => {
 	it('treats an ok run that reports a message as healthy', () => {
 		const jobs = [
 			job({ id: 'a', lastStatus: 'error', lastError: 'Job execution timed out' }),
-			job({ id: 'b', lastStatus: 'ok', lastError: '0 eligible of 16 scanned' }),
-			job({ id: 'c', lastStatus: 'error', enabled: false }),
+			job({ id: 'b', lastStatus: ' OK ', lastError: '0 eligible of 16 scanned' }),
+			job({ id: 'c', lastStatus: 'failed', enabled: false }),
 			job({ id: 'd', lastStatus: '' }),
+			job({ id: 'e', lastStatus: ' FAILED ' }),
+			job({ id: 'f', lastStatus: 'timeout' }),
 		];
-		expect(failingJobs(jobs).map((entry) => entry.id)).toEqual(['a']);
+		expect(failingJobs(jobs).map((entry) => entry.id)).toEqual(['a', 'e', 'f']);
 	});
 });
 
@@ -130,7 +132,8 @@ describe('buildAttentionItems', () => {
 						window_days: 30,
 						count: 84,
 						last_at: '2026-09-24T09:55:45+00:00',
-						last_reason: 'validated leverage 1.3 cannot be applied exactly at the exchange',
+						last_reason: 'Failed-open cooldown. Wait 0.4m before retrying.',
+						in_force_reason: 'validated leverage 1.3 cannot be applied exactly at the exchange',
 						top_reason: null,
 						top_count: 84,
 					},

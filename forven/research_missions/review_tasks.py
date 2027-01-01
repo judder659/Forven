@@ -33,7 +33,10 @@ def require_enabled(conn: sqlite3.Connection) -> None:
     except ValueError as exc:
         raise Blocked("disabled", str(exc)) from exc
     terms = review_route.terms()
-    if cost_pricing.resolve_rate(terms["provider"], terms["model"]) != (0.0, 0.0):
+    if terms == review_route.OAUTH_TERMS:
+        if cost_pricing.resolve_rate("openai", terms["model"]) != (2.0, 10.0):
+            raise Blocked("price_unavailable", "The subscription reference rate changed.")
+    elif cost_pricing.resolve_rate(terms["provider"], terms["model"]) != (0.0, 0.0):
         raise Blocked("price_unavailable", "The verified offline review rate is unavailable.")
 
 
@@ -121,7 +124,7 @@ def verify(
     if (not attempt or not review or attempt["id"] != lease.attempt_id or attempt["task_id"] != lease.task_id
             or mission["subject"] != "review" or mission["state"] != "active" or mission["version"] != 1
             or mission["deadline"] != lease.deadline or mission["rule_digest"] != review["packet_digest"]
-            or mission["max_tokens"] != terms["max_tokens"] or mission["max_cost_microusd"] != 0
+            or mission["max_tokens"] != terms["max_tokens"] or mission["max_cost_microusd"] != terms["max_cost_microusd"]
             or review["reviewer"] != SKEPTIC_ID or review["model"] != terms["model"]
             or review["route"] != terms["provider"] or review["independence"] != review_route.notice()
             or (queued and attempt["status"] != "queued")

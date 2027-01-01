@@ -103,7 +103,9 @@ def test_paper_session_names_each_coin_and_prices_legs_on_their_own_coin(forven_
         _insert_trade(conn, "S-MCP", 2, "UNI", status="CLOSED", pnl_usd=6.0)
         _insert_trade(conn, "S-MCP", 3, "UNI", status="OPEN", entry=5.0, size=10.0)
     _freeze("S-MCP", ["ETH", "UNI"])
-    kv_set("daemon_state", {"last_prices": {"ETH/USDT": 2500.0, "UNI/USDT": 6.0}})
+    kv_set("daemon_state", {
+        "last_tick_ts": datetime.now(timezone.utc).timestamp(), "last_prices": {"ETH/USDT": 2500.0, "UNI/USDT": 6.0},
+    })
 
     session = next(s for s in paper_domain._collect_compat_paper_sessions() if s["strategy_id"] == "S-MCP")
     assert sorted(t["symbol"] for t in session["trades"]) == ["ETH/USDT", "UNI/USDT"]
@@ -152,7 +154,9 @@ def test_manual_close_of_a_leg_is_priced_on_its_own_coin(forven_db):
         _insert_paper_strategy(conn, "S-MCX")
         _insert_trade(conn, "S-MCX", 1, "UNI", status="OPEN", entry=5.0, size=10.0)
     _freeze("S-MCX", ["ETH", "UNI"])
-    kv_set("daemon_state", {"last_prices": {"ETH/USDT": 2500.0, "UNI/USDT": 6.0}})
+    kv_set("daemon_state", {
+        "last_tick_ts": datetime.now(timezone.utc).timestamp(), "last_prices": {"ETH/USDT": 2500.0, "UNI/USDT": 6.0},
+    })
     session_id = next(s["id"] for s in paper_domain._collect_compat_paper_sessions() if s["strategy_id"] == "S-MCX")
 
     session, trade = paper_control._resolve_open_trade(session_id)

@@ -69,13 +69,6 @@ def effective_risk_settings(saved: Mapping[str, Any]) -> dict[str, Any]:
                     "effective": float(default),
                     "reason": f"Capped at {float(default):g} on mainnet",
                 }
-        concurrent = risk._coerce_position_limit(saved.get("max_concurrent_positions"))
-        cap = risk.MAINNET_MAX_CONCURRENT_POSITIONS
-        if concurrent is None or concurrent > cap:
-            locked["max_concurrent_positions"] = {
-                "effective": cap,
-                "reason": f"Capped at {cap} on mainnet",
-            }
         try:
             result["leverage_cap"] = int(mainnet_leverage_cap())
         except Exception:  # noqa: BLE001
@@ -113,4 +106,17 @@ def with_effective_risk(payload: dict[str, Any]) -> dict[str, Any]:
         payload["risk_effective"] = effective_risk_settings(payload)
     except Exception:  # noqa: BLE001 — Settings must load even if this fails
         log.warning("Could not compute effective risk settings", exc_info=True)
+    if payload.get("trading_mode") == "live":
+        from forven.daemon import live_network_unconfirmed
+
+        try:
+            unconfirmed = live_network_unconfirmed("live")
+        except Exception:
+            unconfirmed = True
+        if unconfirmed:
+            # Keep all enforced limits visible without endorsing the fallback
+            # as the operator's verified network or a saved preference.
+            report = payload.setdefault("risk_effective", {"locked": {}, "leverage_cap": None})
+            report["on_mainnet"] = None
+            payload["hyperliquid_testnet"] = None
     return payload

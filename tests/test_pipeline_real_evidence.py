@@ -50,9 +50,18 @@ def test_confirmation_to_robustness_keeps_real_evidence_and_blocks_missing_tests
     seed_selection_history(workflow, monkeypatch)
 
     result = resume_workflow(workflow["id"])
-    assert result["last_outcome"]["status"] == "passed", result
-    baseline_id = result["last_outcome"]["result_id"]
-    assert tasks._workflow_baseline(workflow)["result_id"] == baseline_id
+    outcome = result["last_outcome"]
+    baseline_id = outcome["result_id"]
+    if strategy_type == "rsi_momentum":
+        # A whole confirmation window without any fills is untestable.
+        # Keep the measured report, but never promote it to a usable baseline.
+        assert outcome["status"] == "failed_gate"
+        assert outcome["reason_code"] == "zero_trade"
+        assert outcome["merit"] is False and outcome["retryable"] is False
+        assert tasks._workflow_baseline(workflow) is None
+    else:
+        assert outcome["status"] == "passed", result
+        assert tasks._workflow_baseline(workflow)["result_id"] == baseline_id
     with get_db() as conn:
         baseline = conn.execute("SELECT * FROM backtest_results WHERE result_id=?", (baseline_id,)).fetchone()
     assert baseline["strategy_id"] == workflow["strategy_id"]
@@ -60,8 +69,9 @@ def test_confirmation_to_robustness_keeps_real_evidence_and_blocks_missing_tests
 
     mc = tasks.run_monte_carlo(workflow, {})
     if strategy_type == "rsi_momentum":
-        assert mc["status"] == "blocked_runtime"
-        assert "zero trades" in mc["message"]
+        assert json.loads(baseline["metrics_json"])["total_trades"] == 0
+        assert mc["status"] == "blocked_data"
+        assert "requires a persisted baseline" in mc["message"]
     else:
         assert mc.get("result_id"), mc
         assert mc.get("verdict") in {"PASS", "FAIL"}, mc

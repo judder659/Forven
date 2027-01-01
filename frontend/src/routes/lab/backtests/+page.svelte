@@ -2,26 +2,22 @@
 	import HistoryStatus from '$lib/components/ui/HistoryStatus.svelte';
 	import { onMount, tick } from 'svelte';
 	import { getResultsPage } from '$lib/api';
-	import StrategyLink from '$lib/components/ui/StrategyLink.svelte';
+	import { buildStrategyHref } from '$lib/utils/strategyLinks';
+	import { parseUtc } from '$lib/utils/forge/time';
+	import AgentIcon from '$lib/components/agents/AgentIcon.svelte';
 	import SortableTh from '$lib/components/ui/SortableTh.svelte';
 
-	type SortField =
-		| 'created'
-		| 'strategy'
-		| 'symbol'
-		| 'timeframe'
-		| 'type'
-		| 'return'
-		| 'cagr'
-		| 'sharpe'
-		| 'drawdown'
-		| 'win_rate'
-		| 'trades'
-		| 'profit_factor'
-		| 'months';
+	const sortLabels = {
+		created: 'Created', strategy: 'Strategy', symbol: 'Market', timeframe: 'Timeframe', type: 'Type',
+		return: 'Return', cagr: 'CAGR', sharpe: 'Sharpe', drawdown: 'Max DD', win_rate: 'Win rate',
+		trades: 'Trades', profit_factor: 'Profit factor', months: 'Months',
+	};
+	type SortField = keyof typeof sortLabels;
+	const columns: SortField[] = ['strategy', 'symbol', 'return', 'sharpe', 'drawdown', 'win_rate', 'trades'];
 	type SortDirection = 'asc' | 'desc';
 	type ResultWithExtras = Awaited<ReturnType<typeof getResultsPage>>['items'][number];
 	let currentEngine: number | undefined;
+	let expanded = new Set<string>();
 
 	const pageSize = 50;
 	const viewKey = 'forven.backtests.view';
@@ -50,7 +46,7 @@
 		try {
 			sessionStorage.setItem(viewKey, JSON.stringify({
 				search, symbolFilter, typeFilter, sortBy, sortDirection, offset,
-				top: list.scrollTop, left: list.scrollLeft
+				top: list.scrollTop, left: list.scrollLeft, expanded: [...expanded]
 			}));
 		} catch { /* Session storage can be disabled. */ }
 	}
@@ -60,7 +56,11 @@
 			const saved = sessionStorage.getItem(viewKey);
 			if (saved) {
 				const state = JSON.parse(saved);
+				if (typeof state.search !== 'string' || typeof state.symbolFilter !== 'string' || typeof state.typeFilter !== 'string'
+					|| !Object.hasOwn(sortLabels, state.sortBy) || !['asc', 'desc'].includes(state.sortDirection)
+					|| !Number.isSafeInteger(state.offset) || state.offset < 0) throw new Error('Invalid saved view');
 				({ search, symbolFilter, typeFilter, sortBy, sortDirection, offset } = state);
+				if (Array.isArray(state.expanded)) expanded = new Set(state.expanded);
 				restore = state;
 				symbolOptions = [...new Set(['all', symbolFilter])];
 				typeOptions = [...new Set(['all', typeFilter])];
@@ -106,6 +106,7 @@
 				return loadResults();
 			}
 			sortedResults = page.items;
+			expanded = new Set(page.items.filter(row => expanded.has(row.id)).map(row => row.id));
 			currentEngine = page.current_engine_version;
 			total = page.total;
 			offset = page.offset;
@@ -133,73 +134,56 @@
 		return String(result.result_type || 'backtest').trim().toLowerCase() || 'backtest';
 	}
 
-	function formatDateTime(value: string | null | undefined): string {
-		if (!value) return '-';
-		const date = new Date(value);
-		if (Number.isNaN(date.getTime())) return '-';
-		return `${date.toLocaleDateString()} ${date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+	const day = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+	const time = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: 'UTC' });
+	function formatDate(value: string | null | undefined, clock = false) {
+		const stamp = parseUtc(value);
+		return stamp == null ? '—' : clock ? time.format(stamp) + ' UTC' : day.format(stamp);
 	}
 
-	function formatDate(value: string | null | undefined): string {
-		if (!value) return '-';
-		const date = new Date(value);
-		if (Number.isNaN(date.getTime())) return '-';
-		return date.toLocaleDateString();
+	function number(value: number | null | undefined, decimals = 2, suffix = '') {
+		return value != null && Number.isFinite(value) ? value.toFixed(decimals) + suffix : '—';
 	}
 
-	function formatPercent(value: number | null | undefined, decimals = 2): string {
-		if (value === null || value === undefined || !Number.isFinite(value)) return '-';
-		return `${value.toFixed(decimals)}%`;
+	function additionalMetrics(row: ResultWithExtras) {
+		return {
+			months: number(row.backtest_months, (row.backtest_months ?? 0) < 1 ? 2 : 1),
+			cagr: number(row.annualized_return_pct, 2, '%'),
+			profit_factor: row.profit_factor_is_infinite ? 'Inf' : number(row.profit_factor),
+		};
 	}
 
-	function formatNumber(value: number | null | undefined, decimals = 2): string {
-		if (value === null || value === undefined || !Number.isFinite(value)) return '-';
-		return value.toFixed(decimals);
-	}
-
-	function formatMonths(value: number | null | undefined): string {
-		if (value === null || value === undefined || !Number.isFinite(value)) return '-';
-		if (value < 1) return value.toFixed(2);
-		return value.toFixed(1);
-	}
-
-	function metricClass(kind: 'return' | 'sharpe' | 'drawdown' | 'win_rate' | 'profit_factor', value: number | null | undefined): string {
-		if (value === null || value === undefined || !Number.isFinite(value)) return 'text-sc-ink3';
-		switch (kind) {
-			case 'return':
-				return value >= 0 ? 'text-emerald-400' : 'text-red-400';
-			case 'sharpe':
-				if (value >= 1.0) return 'text-emerald-400';
-				if (value >= 0.5) return 'text-emerald-300';
-				if (value > 0) return 'text-yellow-300';
-				return 'text-red-400';
-			case 'drawdown':
-				if (value <= 20) return 'text-emerald-400';
-				if (value <= 35) return 'text-yellow-300';
-				return 'text-red-400';
-			case 'win_rate':
-				if (value >= 55) return 'text-emerald-400';
-				if (value >= 45) return 'text-yellow-300';
-				return 'text-red-400';
-			case 'profit_factor':
-				if (value >= 1.5) return 'text-emerald-400';
-				if (value >= 1.0) return 'text-yellow-300';
-				return 'text-red-400';
+	function tone(verdict?: string) {
+		switch (verdict?.trim().toLowerCase()) {
+			case 'promising': case 'robust': return 'gain';
+			case 'weak': case 'failed': case 'not robust': return 'loss';
+			case 'marginal': return 'caution';
+			default: return '';
 		}
 	}
 
-	function verdictClass(verdict: string | undefined): string {
-		const normalized = String(verdict ?? '').trim().toLowerCase();
-		if (normalized.includes('promising') || normalized.includes('robust')) {
-			return 'border-emerald-800 bg-emerald-950/20 text-emerald-300';
+	function describe(results: ResultWithExtras[]) {
+		let positive = 0, negative = 0, flat = 0, unavailable = 0, scale = 0;
+		for (const { total_return: value } of results) {
+			if (value == null || !Number.isFinite(value)) { unavailable++; continue; }
+			scale = Math.max(scale, Math.abs(value));
+			if (value > 0) positive++;
+			else if (value < 0) negative++;
+			else flat++;
 		}
-		if (normalized.includes('marginal')) {
-			return 'border-yellow-800 bg-yellow-950/20 text-yellow-300';
-		}
-		if (normalized.includes('weak') || normalized.includes('failed') || normalized.includes('not robust')) {
-			return 'border-red-800 bg-red-950/20 text-red-300';
-		}
-		return 'border-sc-line2 bg-sc-panel2 text-sc-ink2';
+		return { scale, buckets: [
+			{ label: 'positive', count: positive, color: '#59dabc' },
+			{ label: 'negative', count: negative, color: '#ff94a1' },
+			{ label: 'flat', count: flat, color: '#8dbfff' },
+			{ label: 'unavailable', count: unavailable, color: '#7587a2' },
+		] };
+	}
+	$: returns = describe(sortedResults);
+
+	function toggle(id: string) {
+		if (expanded.has(id)) expanded.delete(id);
+		else expanded.add(id);
+		expanded = new Set(expanded);
 	}
 
 	function clearFilters() {
@@ -226,153 +210,307 @@
 	<meta name="description" content="Sortable backtest result inventory for strategy containers." />
 </svelte:head>
 
-<div class="h-full flex flex-col overflow-auto">
-	<div class="px-4 py-3 bg-sc-panel border-b border-sc-line flex-shrink-0">
-		<div class="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-			<div>
-				<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Backtest history</h1>
-				<p role="status" class="mt-1 text-xs text-sc-ink3">{loadedSummary}</p>
-				{#if remoteCapped}<p class="text-xs text-amber-300">Remote history is limited to the latest 5,000 remote results.</p>{/if}
-			</div>
-			<div class="flex flex-wrap items-center gap-2 self-start md:self-auto">
-				{#if !error}<a href="/backtest/new" class="terminal-button-primary">New backtest</a>{/if}
-				<a
-					href="/lab"
-					class="terminal-button"
-				>
-					The Forge
-				</a>
-				<button
-					type="button"
-					on:click={loadResults}
-					disabled={loading}
-					class="rounded-md text-[12px] border border-sc-line2 px-3 py-1.5 text-sc-ink2 transition-colors hover:border-sc-ink hover:text-sc-ink disabled:opacity-40"
-				>
-					{loading ? 'Loading...' : 'Refresh'}
-				</button>
-			</div>
+<div class="history" data-testid="backtest-history">
+	<header>
+		<div class="title">
+			<h1>Backtest history</h1>
+			<span role="status">{loadedSummary}</span>
 		</div>
-	</div>
+		<div class="actions">
+			<button type="button" on:click={loadResults} disabled={loading} aria-label="Refresh" title="Refresh results"><AgentIcon name="refresh" /></button>
+			<a href="/lab">The Forge</a>
+			<a href="/backtest/new" class="primary"><AgentIcon name="plus" />New backtest</a>
+		</div>
+	</header>
 
-	<section class="flex-1 flex flex-col min-h-0">
-		<div class="border-b border-sc-line px-4 py-2 flex items-center gap-2 flex-wrap bg-sc-panel">
-			<input
-				type="text"
-				aria-label="Search backtests" bind:value={search}
-				placeholder="Search strategy, result id, symbol..."
-				class="rounded-md bg-sc-bg border border-sc-line2 px-3 py-1.5 text-xs w-full focus:outline-none focus:border-sc-ink sm:w-80"
-			/>
-			<select
-				aria-label="Filter by symbol"
-				bind:value={symbolFilter}
-				class="terminal-input !w-full !py-1 !px-2 text-xs sm:!w-44"
-			>
+	<section aria-label="Saved results">
+		<div class="filters">
+			<label class="search">
+				<svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
+					<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6" />
+				</svg>
+				<input type="search" aria-label="Search backtests" bind:value={search} placeholder="Search strategy, ID or market" />
+			</label>
+			<select aria-label="Filter by symbol" bind:value={symbolFilter}>
 				{#each symbolOptions as symbol}
 					<option value={symbol}>{symbol === 'all' ? 'All symbols' : symbol}</option>
 				{/each}
 			</select>
-			<select
-				aria-label="Filter by result type"
-				bind:value={typeFilter}
-				class="terminal-input !w-full !py-1 !px-2 text-xs sm:!w-44"
-			>
+			<select aria-label="Filter by result type" bind:value={typeFilter}>
 				{#each typeOptions as type}
 					<option value={type}>{type === 'all' ? 'All types' : type}</option>
 				{/each}
 			</select>
-			{#if filtered && (loading || error || sortedResults.length)}
-				<button class="terminal-button" on:click={clearFilters}>Clear filters</button>
-			{/if}
-			{#if total > pageSize}
-			<div class="ml-auto flex gap-2">
-				<button class="terminal-button" disabled={loading || offset === 0} on:click={() => { offset -= pageSize; void loadResults(); }}>Previous</button>
-				<button class="terminal-button" disabled={loading || !!error || offset + pageSize >= total} on:click={() => { offset += pageSize; void loadResults(); }}>Next</button>
+			<div class="order">
+				<select aria-label="Sort backtests by" value={sortBy} on:change={e => toggleSort(e.currentTarget.value as SortField)}>
+					{#each Object.entries(sortLabels) as [field, label]}
+						<option value={field}>{field === 'created' ? 'Date created' : label}</option>
+					{/each}
+				</select>
+				<button type="button" on:click={() => toggleSort(sortBy)}
+					aria-label={sortDirection === 'desc' ? 'Sort ascending' : 'Sort descending'}
+					title={sortDirection === 'desc' ? 'Sort ascending' : 'Sort descending'}>{sortDirection === 'desc' ? '↓' : '↑'}</button>
 			</div>
+			{#if filtered && (loading || error || sortedResults.length)}
+				<button class="clear" type="button" on:click={clearFilters}>Clear filters</button>
 			{/if}
 		</div>
+		{#if remoteCapped}<p class="cap">Remote history is limited to the latest 5,000 remote results.</p>{/if}
 
-		<div bind:this={list} class="flex-1 overflow-auto bg-sc-bg min-h-48">
+		{#if !error && sortedResults.length}
+			<div class="summary">
+				{#if !loading}
+					<div class="distribution">
+						<strong>Returns on this page</strong>
+						<div class="band" aria-hidden="true">
+							{#each returns.buckets as bucket}
+								{#if bucket.count}<i style:flex-grow={bucket.count} style:background={bucket.color}></i>{/if}
+							{/each}
+						</div>
+						{#each returns.buckets as bucket}
+							{#if bucket.count}
+								<span><i style:background={bucket.color}></i>{bucket.count} {bucket.label}</span>
+							{/if}
+						{/each}
+					</div>
+				{/if}
+				{#if total > pageSize}
+					<div class="pages">
+						<button type="button" aria-label="Previous" title="Previous page" disabled={loading || !offset}
+							on:click={() => { offset = Math.max(0, offset - pageSize); void loadResults(); }}><AgentIcon name="chevron" /></button>
+						{Math.floor(offset / pageSize) + 1} / {Math.ceil(total / pageSize)}
+						<button type="button" aria-label="Next" title="Next page" disabled={loading || offset + pageSize >= total}
+							on:click={() => { offset += pageSize; void loadResults(); }}><AgentIcon name="chevron" /></button>
+					</div>
+				{/if}
+			</div>
+		{/if}
+
+		<div class="list" bind:this={list} aria-busy={loading}>
 			{#if error || !sortedResults.length}
 				<HistoryStatus kind="backtests" {loading} {error} {filtered} clear={clearFilters} retry={loadResults} />
 			{:else}
-			<table class="w-full min-w-[1280px] text-xs">
-				<thead class="sticky top-0 z-10 bg-sc-panel2">
-					<tr class="border-b border-sc-line text-sc-ink3">
-						<th class="py-2 px-2 text-left">Backtest</th>
-						<SortableTh field="strategy" label="Strategy" active={sortBy === 'strategy'} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)} />
-						<SortableTh field="symbol" label="Pair" active={sortBy === 'symbol'} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)} />
-						<SortableTh field="timeframe" label="TF" active={sortBy === 'timeframe'} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)} />
-						<SortableTh field="type" label="Type" active={sortBy === 'type'} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)} />
-						<SortableTh field="return" label="Return" active={sortBy === 'return'} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)} title="Total return over the tested window." />
-						<SortableTh field="cagr" label="CAGR" active={sortBy === 'cagr'} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)} title="Annualized return when available." />
-						<SortableTh field="sharpe" label="Sharpe" active={sortBy === 'sharpe'} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)} />
-						<SortableTh field="drawdown" label="Max DD" active={sortBy === 'drawdown'} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)} />
-						<SortableTh field="win_rate" label="Win%" active={sortBy === 'win_rate'} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)} />
-						<SortableTh field="trades" label="Trades" active={sortBy === 'trades'} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)} />
-						<SortableTh field="profit_factor" label="PF" active={sortBy === 'profit_factor'} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)} />
-						<SortableTh field="months" label="Months" active={sortBy === 'months'} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)} />
-						<th class="py-2 px-2 text-left">Window</th>
-						<th class="py-2 px-2 text-left">Verdict</th>
-						<SortableTh field="created" label="Created" active={sortBy === 'created'} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)} />
-					</tr>
-				</thead>
-				<tbody>
-					{#if !loading}
-						{#each sortedResults as result (result.id)}
-							{@const strategyId = resultStrategyId(result)}
-							{@const stamped = Number.isSafeInteger(result.engine_version) && (result.engine_version ?? 0) > 0}
-							{@const stale = stamped && currentEngine != null && result.engine_version !== currentEngine}
-							<tr class="border-t border-sc-line hover:bg-sc-panel2">
-								<td class="py-2 px-2 font-mono text-sc-ink2">
-									<div class="text-sc-ink">{result.id}</div>
-									<div class="mt-0.5 text-[10px] text-sc-ink3">{result.job_id}</div>
-									{#if stale}
-										<div class="mt-1 text-xs text-amber-300">Engine {result.engine_version} · Rerun on engine {currentEngine}</div>
-									{:else}
-										<div class="mt-1 text-xs text-sc-ink3">{stamped ? `Engine ${result.engine_version}` : 'Engine unrecorded'}</div>
-									{/if}
-								</td>
-								<td class="py-2 px-2 max-w-[360px]">
-									<StrategyLink
-										strategyId={strategyId}
-										label={result.strategy_name || strategyId || 'Unknown Strategy'}
-										returnTo="/lab/backtests"
-										resultId={result.id}
-										className="max-w-full truncate bg-transparent border-0 px-0 py-0 text-left text-sc-ink hover:text-emerald-400"
-										titlePrefix="Open backtest report"
-									/>
-									{#if strategyId}
-										<div class="mt-0.5 font-mono text-[10px] text-sc-ink3">{strategyId}</div>
-									{/if}
-								</td>
-								<td class="py-2 px-2 font-mono text-sc-ink2">{result.symbol || '-'}</td>
-								<td class="py-2 px-2 font-mono text-sc-ink2">{result.timeframe || '-'}</td>
-								<td class="py-2 px-2">
-									<span class="rounded-md border border-sc-line2 bg-sc-panel2 px-1.5 py-0.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">{resultType(result)}</span>
-								</td>
-								<td class={`py-2 px-2 font-mono ${metricClass('return', result.total_return)}`}>{formatPercent(result.total_return)}</td>
-								<td class={`py-2 px-2 font-mono ${metricClass('return', result.annualized_return_pct)}`}>{formatPercent(result.annualized_return_pct)}</td>
-								<td class={`py-2 px-2 font-mono ${metricClass('sharpe', result.sharpe_ratio)}`}>{formatNumber(result.sharpe_ratio)}</td>
-								<td class={`py-2 px-2 font-mono ${metricClass('drawdown', result.max_drawdown)}`}>{formatPercent(result.max_drawdown)}</td>
-								<td class={`py-2 px-2 font-mono ${metricClass('win_rate', result.win_rate)}`}>{formatPercent(result.win_rate, 1)}</td>
-								<td class="py-2 px-2 font-mono text-sc-ink2">{formatNumber(result.total_trades, 0)}</td>
-								<td class={`py-2 px-2 font-mono ${result.profit_factor_is_infinite ? 'text-emerald-400' : metricClass('profit_factor', result.profit_factor)}`}>
-									{result.profit_factor_is_infinite ? 'Inf' : formatNumber(result.profit_factor)}
-								</td>
-								<td class="py-2 px-2 font-mono text-sc-ink2">{formatMonths(result.backtest_months)}</td>
-								<td class="py-2 px-2 text-sc-ink3">{formatDate(result.start)} to {formatDate(result.end)}</td>
-								<td class="py-2 px-2">
-									<span class={`border px-1.5 py-0.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] ${stale ? 'border-amber-800 text-amber-300' : verdictClass(result.verdict)}`}>
-										{stale ? 'Historical · ' : ''}{result.verdict || '-'}
-									</span>
-								</td>
-								<td class="py-2 px-2 text-sc-ink3">{formatDateTime(result.created_at)}</td>
-							</tr>
-						{/each}
-					{/if}
-				</tbody>
-			</table>
+				<table aria-label="Backtest results">
+					<thead>
+						<tr>
+							{#each columns as field}
+								<SortableTh {field} label={sortLabels[field]} active={sortBy === field} direction={sortDirection}
+									thClass={field} on:sort={() => toggleSort(field)} />
+							{/each}
+							<th>Verdict</th>
+							<SortableTh field="created" label="Created" active={sortBy === 'created'} direction={sortDirection} on:sort={() => toggleSort('created')} />
+							<th><span class="sr-only">Details</span></th>
+						</tr>
+					</thead>
+					<tbody>
+						{#if !loading}
+							{#each sortedResults as result (result.id)}
+								{@const strategyId = resultStrategyId(result)}
+								{@const name = result.strategy_name || strategyId || 'Unknown strategy'}
+								{@const kind = resultType(result)}
+								{@const hasReport = kind === 'backtest' || kind === 'example'}
+								{@const href = buildStrategyHref(strategyId, { returnTo: '/lab/backtests', resultId: hasReport ? result.id : undefined })}
+								{@const stamped = Number.isSafeInteger(result.engine_version) && (result.engine_version ?? 0) > 0}
+								{@const stale = stamped && currentEngine != null && result.engine_version !== currentEngine}
+								{@const value = Number.isFinite(result.total_return) ? result.total_return : null}
+								{@const open = expanded.has(result.id)}
+								{@const extra = additionalMetrics(result)}
+								<tr class:open>
+									<td class="identity">
+										{#if href}
+											<a href={href} title={(hasReport ? 'Open backtest report · ' : 'Open strategy · ') + name}>{name}</a>
+										{:else}<strong>{name}</strong>{/if}
+										<small><span title={result.id}>{result.id}</span> · {kind}</small>
+										{#if sortBy === 'cagr' || sortBy === 'profit_factor' || sortBy === 'months'}
+											<small class="sorted">{sortLabels[sortBy]} {extra[sortBy]}</small>
+										{/if}
+									</td>
+									<td class="market">{result.symbol || '—'}<small>{result.timeframe || '—'}</small></td>
+									<td data-label="Return" class="return" class:gain={value != null && value > 0} class:loss={value != null && value < 0}>
+										{value != null && value > 0 ? '+' : ''}{number(value, 2, '%')}
+										{#if value != null}
+											<div class="bar" aria-hidden="true">
+												<i style:width={(returns.scale ? Math.abs(value) / returns.scale * 50 : 0) + '%'}></i>
+											</div>
+										{/if}
+									</td>
+									<td data-label="Sharpe">{number(result.sharpe_ratio)}</td>
+									<td data-label="Max DD">{number(result.max_drawdown, 2, '%')}</td>
+									<td data-label="Win rate">{number(result.win_rate, 1, '%')}</td>
+									<td data-label="Trades">{number(result.total_trades, 0)}</td>
+									<td class="verdict">
+										<span class={stale ? 'caution' : tone(result.verdict)}>{stale ? 'Historical · ' : ''}{result.verdict || '—'}</span>
+										<small>{stamped ? 'Engine ' + result.engine_version : 'Engine unrecorded'}{stale ? ' · Rerun on engine ' + currentEngine : ''}</small>
+									</td>
+									<td class="created">{formatDate(result.created_at)}<small>{formatDate(result.created_at, true)}</small></td>
+									<td class="disclosure">
+										<button type="button" aria-label={'Run details for ' + result.id} title="Run details" aria-expanded={open} on:click={() => toggle(result.id)}>
+											<AgentIcon name="chevron" />
+										</button>
+									</td>
+								</tr>
+								{#if open}
+									<tr class="detail">
+										<td colspan="10">
+											<dl>
+												<div><dt>Test window (UTC)</dt><dd>{formatDate(result.start)} – {formatDate(result.end)}</dd></div>
+												<div><dt>Months</dt><dd>{extra.months}</dd></div>
+												<div><dt>CAGR</dt><dd>{extra.cagr}</dd></div>
+												<div><dt>Profit factor</dt><dd>{extra.profit_factor}</dd></div>
+												<div><dt>Strategy ID</dt><dd>{strategyId || '—'}</dd></div>
+												<div><dt>Result ID</dt><dd>{result.id}</dd></div>
+												<div><dt>Job ID</dt><dd>{result.job_id || '—'}</dd></div>
+											</dl>
+											{#if result.description}<p>{result.description}</p>{/if}
+											{#if href}<a href={href}>{hasReport ? 'Open full report' : 'Open strategy'} →</a>{/if}
+										</td>
+									</tr>
+								{/if}
+							{/each}
+						{/if}
+					</tbody>
+				</table>
 			{/if}
 		</div>
 	</section>
 </div>
+
+<style>
+	.history {
+		container: history / inline-size; max-width: 1440px; height: 100%; margin: 0 auto;
+		padding: clamp(12px,1.65vw,26px); display: flex; flex-direction: column; gap: 18px;
+		color: #e4edfc; font-size: 14px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+		--sub: #a4b5cc; --line: #253146; --accent: #8dbfff;
+	}
+	header, .title, .actions, .actions > *, .filters, .summary, .distribution, .distribution span, .pages, button, .search, .order {
+		display: flex; align-items: center; gap: 8px;
+	}
+	header, .summary { justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+	.title { flex-wrap: wrap; gap: 3px 12px; }
+	h1 { font-size: 24px; line-height: 1.3; letter-spacing: -.65px; font-weight: 600; }
+	.title span, .summary, dt, small { color: var(--sub); font-size: 12px; }
+	button, select, .search, .actions a {
+		min-width: 0; min-height: 36px; border: 1px solid #2b3b52; border-radius: 8px; padding: 7px 11px;
+		font-size: 13px; color: #ccdbf2; background: #141e2d;
+	}
+	button { justify-content: center; padding: 7px 9px; min-width: 36px; }
+	button:hover, .actions a:hover, select:hover { background: #20314a; color: white; }
+	.actions .primary { color: #07182c; font-weight: 600; background: #92c5ff; border-color: #acd2ff; }
+	.actions .primary:hover { background: #b4d8ff; color: #07182c; }
+	button:disabled { opacity: .45; }
+	section { min-height: 290px; border: 1px solid var(--line); border-radius: 14px; background: #101824; display: flex; flex-direction: column; overflow: hidden; }
+	.filters { padding: 15px 18px; flex-wrap: wrap; }
+	.filters > select { width: clamp(130px,14cqi,210px); }
+	.search, select { background: #0b121d; }
+	.search { min-width: min(100%,240px); flex: 1; color: var(--sub); }
+	.search:focus-within { border-color: var(--accent); }
+	.search input { background: transparent; outline: none; flex: 1; min-width: 0; color: #e4edfc; }
+	.order { gap: 5px; min-width: 0; }
+	.order button { font-size: 17px; line-height: 1; }
+	.clear { background: transparent; border: none; color: var(--accent); }
+	.cap { color: #efbc77; padding: 0 18px 12px; font-size: 13px; }
+	.summary { padding: 10px 18px; border-top: 1px solid var(--line); }
+	.distribution { flex-wrap: wrap; gap: 6px 14px; }
+	.distribution strong { color: #c5d6ec; font-weight: 500; }
+	.distribution span { gap: 5px; }
+	.distribution span i { width: 7px; height: 7px; border-radius: 50%; }
+	.band { display: flex; gap: 2px; height: 6px; width: 120px; border-radius: 4px; overflow: hidden; }
+	.pages { margin-left: auto; }
+	.pages button { min-width: 28px; min-height: 28px; padding: 4px; }
+	.pages button:first-child { transform: rotate(180deg); }
+	.list { overflow: auto; min-height: 140px; border-top: 1px solid var(--line); }
+	table { width: 100%; table-layout: fixed; font-size: 13px; }
+	thead { position: sticky; top: 0; background: #0d1521; z-index: 1; }
+	thead :global(th) { color: var(--sub); font-size: 12px; font-weight: 500; text-align: left; padding: 10px 8px; }
+	thead :global(button) { color: inherit; white-space: nowrap; }
+	thead :global(button:hover), thead :global(th[aria-sort=ascending]), thead :global(th[aria-sort=descending]) { color: var(--accent); }
+	thead :global(button:focus-visible) { outline: 1px solid var(--accent); outline-offset: 2px; }
+	thead :global(th:first-child) { width: 24%; padding-left: 18px; }
+	thead :global(th:nth-child(2)) { width: 11%; }
+	thead :global(th:nth-child(3)) { width: 10%; }
+	thead :global(th:nth-child(8)) { width: 14%; }
+	thead :global(th:nth-child(9)) { width: 11%; }
+	thead :global(th:last-child) { width: 48px; }
+	td { padding: 12px 8px; border-top: 1px solid var(--line); }
+	tbody tr:hover, .open { background: #162234; }
+	.identity { padding-left: 18px; }
+	.identity a, .identity strong { display: block; width: fit-content; max-width: 100%; color: #e7f0ff; font-weight: 550; font-size: 14px; }
+	.identity a:hover, .detail a { color: var(--accent); }
+	small { display: block; margin-top: 3px; font-size: 11.5px; }
+	.identity small { display: flex; gap: 4px; }
+	.identity .sorted { color: var(--accent); font-size: 12px; }
+	.identity span { max-width: 65%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+	.return { font-weight: 600; }
+	.bar { position: relative; width: min(90%,90px); height: 4px; background: #263348; border-radius: 5px; margin-top: 6px; }
+	.bar::before { content: ''; position: absolute; left: 50%; top: -2px; height: 8px; width: 1px; background: #7486a0; }
+	.bar i { position: absolute; left: 50%; height: 100%; background: currentColor; border-radius: 2px; }
+	.loss .bar i { left: auto; right: 50%; }
+	.gain { color: #59dabc; }
+	.loss { color: #ff94a1; }
+	.caution { color: #efbc77; }
+	.verdict span { font-weight: 500; }
+	.disclosure button { border: none; background: transparent; }
+	.disclosure button:hover { background: #223149; }
+	.open .disclosure button { transform: rotate(90deg); color: var(--accent); }
+	.detail td { padding: 16px 18px; background: #0e1622; box-shadow: inset 2px 0 var(--accent); }
+	dl { display: grid; grid-template-columns: 2fr .7fr .8fr 1fr 1fr 1.5fr 1.5fr; gap: 16px; }
+	dd { margin-top: 4px; }
+	.detail p, .detail a { display: block; margin-top: 12px; }
+	.detail p { white-space: pre-wrap; max-width: 75ch; color: #bccce4; }
+
+	@media (max-height: 730px) {
+		section { flex-shrink: 0; }
+		.list { max-height: 65dvh; }
+	}
+	@container history (max-width: 1120px) {
+		thead :global(th:first-child) { width: 20%; }
+		thead :global(th:nth-child(8)) { width: 13%; }
+		thead :global(th:nth-child(9)) { width: 12%; }
+		td, thead :global(th) { padding-inline: 5px; }
+		dl { grid-template-columns: 2fr repeat(3,1fr); }
+	}
+	@container history (max-width: 950px) {
+		.list { min-height: 180px; }
+		table, tbody { display: block; }
+		thead { display: none; }
+		tr { display: grid; grid-template-columns: repeat(5,minmax(0,1fr)) 36px; gap: 12px; padding: 14px; align-items: center; border-top: 1px solid var(--line); }
+		td, .identity { padding: 0; border: none; }
+		.identity { grid-area: 1/1/2/3; }
+		.market { grid-area: 1/3; }
+		.verdict { grid-area: 1/4; }
+		.created { grid-area: 1/5; }
+		.disclosure { grid-area: 1/6; }
+		td[data-label] { align-self: start; }
+		td[data-label]::before { content: attr(data-label); display: block; color: var(--sub); font-size: 12px; font-weight: 400; margin-bottom: 3px; }
+		.detail { display: block; padding: 0; }
+		.detail td { display: block; }
+	}
+	@container history (max-width: 760px) {
+		.filters, .summary { padding: 12px; }
+		.search { flex-basis: 100%; }
+		.filters > select, .order { flex: 1; }
+		.order select { flex: 1; }
+		.band { width: 80px; }
+		.distribution { gap: 5px 10px; }
+	}
+	@container history (max-width: 620px) {
+		.title { width: 100%; }
+		h1 { font-size: 21px; }
+		.filters { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+		.filters > select { width: 100%; }
+		.search, .order { grid-column: 1/-1; }
+		.clear { grid-column: 1/-1; padding: 0; min-height: 24px; }
+		.distribution { width: 100%; }
+		.distribution strong { min-width: 54%; }
+		.band { flex: 1 0 38%; }
+		.pages { margin: 0; }
+		tr { grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px 6px; }
+		.identity { grid-area: 1/1/2/4; padding-right: 38px; }
+		.disclosure { grid-area: 1/3; justify-self: end; }
+		.market { grid-area: 2/1; }
+		.verdict { grid-area: 2/2; }
+		.created { grid-area: 2/3; }
+		dl { grid-template-columns: repeat(2,minmax(0,1fr)); }
+		dl div:first-child { grid-column: 1/-1; }
+	}
+</style>

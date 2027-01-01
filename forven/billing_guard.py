@@ -47,6 +47,17 @@ def get_daily_cost_cap() -> float:
     return max(0.0, cap)
 
 
+def planning_hold(conn: sqlite3.Connection) -> bool:
+    """A dispute survives daily resets, even if the original charge was released."""
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='research_planning_calls'"
+    ).fetchone():
+        return False  # The profile can predate the optional planning journal.
+    from forven.research_missions import planning_ledger
+
+    return planning_ledger.profile_hold(conn)
+
+
 def _today(conn: sqlite3.Connection, now: datetime | None = None) -> Spend:
     if not conn.in_transaction:
         conn.execute("BEGIN")
@@ -55,6 +66,8 @@ def _today(conn: sqlite3.Connection, now: datetime | None = None) -> Spend:
     spend = Spend()
     for value in daily_spend(conn, start, start + timedelta(days=1)).values():
         spend.include(value)
+    if not spend.unknown and planning_hold(conn):
+        spend.unknown = 1
     return spend
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import json
 import logging
 import sqlite3
@@ -12,7 +13,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
-from forven.db import create_task_container, get_db, kv_get, kv_set, log_activity
+from forven.db import create_task_container, get_db, get_db_immediate, kv_get, kv_set, log_activity
 from forven.notification_catalog import category_for_event, normalize_severity
 from forven.notification_policy import merge_notification_preferences, resolve_notification_policy
 from forven.notification_renderers import render_discord_message, render_discord_thread
@@ -600,46 +601,31 @@ def list_notification_deliveries(notification_id: int, *, limit: int = 20) -> li
     return [dict(row) for row in rows]
 
 
-def acknowledge_notification(notification_id: int) -> dict[str, Any]:
-    """Mark a notification as acknowledged."""
-    now_iso = _now()
-    with get_db() as conn:
-        conn.execute(
-            """
-            UPDATE notifications
-            SET status = 'acknowledged', acknowledged_at = ?
-            WHERE id = ?
-            """,
-            (now_iso, int(notification_id)),
-        )
-        row = conn.execute(
-            """
-            SELECT
-                id,
-                event_type,
-                severity,
-                source,
-                title,
-                summary,
-                body,
-                status,
-                delivery_mode,
-                resolved_channel_name,
-                resolved_channel_id,
-                dedupe_key,
-                metadata,
-                created_at,
-                delivered_at,
-                acknowledged_at,
-                delivery_error
-            FROM notifications
-            WHERE id = ?
-            """,
-            (int(notification_id),),
-        ).fetchone()
-    if row is None:
+class NotificationChanged(ValueError):
+    """A notification was replaced between display and acknowledgement."""
+
+
+def notification_scope() -> str:
+    """Namespace cached notifications by the configured profile, across worker restarts."""
+    from forven.db import FORVEN_DB
+
+    return hashlib.sha256(str(FORVEN_DB).encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
+def notification_ack_token(row: Mapping[str, Any]) -> str:
+    """Compare the original message. Delivery progress does not replace it."""
+    fields = ("id", "created_at", "event_type", "severity", "source", "title", "summary", "body", "dedupe_key", "metadata")
+    identity = [notification_scope(), *(row.get(key) for key in fields)]
+    return hashlib.sha256(json.dumps(identity, default=str).encode("utf-8")).hexdigest()
+
+
+def acknowledge_notification(notification_id: int, *, expected_ack_token: str | None = None) -> dict[str, Any]:
+    """Acknowledge a single notification using the same atomic check as bulk actions."""
+    expected = {notification_id: expected_ack_token} if expected_ack_token is not None else None
+    items = acknowledge_notifications([notification_id], expected_ack_tokens=expected)
+    if not items:
         raise ValueError(f"Notification not found: {notification_id}")
-    return _row_to_notification(dict(row))
+    return items[0]
 
 
 def acknowledge_open_by_dedupe_key(
@@ -681,7 +667,9 @@ def acknowledge_open_by_dedupe_key(
         return int(cursor.rowcount or 0)
 
 
-def acknowledge_notifications(notification_ids: list[int]) -> list[dict[str, Any]]:
+def acknowledge_notifications(
+    notification_ids: list[int], *, expected_ack_tokens: Mapping[int, str] | None = None,
+) -> list[dict[str, Any]]:
     """Mark multiple notifications as acknowledged in one update."""
     normalized_ids: list[int] = []
     seen: set[int] = set()
@@ -699,11 +687,16 @@ def acknowledge_notifications(notification_ids: list[int]) -> list[dict[str, Any
         return []
 
     placeholders = ",".join("?" for _ in normalized_ids)
-    with get_db() as conn:
-        found_rows = conn.execute(
-            f"SELECT id FROM notifications WHERE id IN ({placeholders})",
-            tuple(normalized_ids),
-        ).fetchall()
+    with get_db_immediate() as conn:
+        query = f"SELECT {_NOTIFICATION_SELECT_COLUMNS} FROM notifications WHERE id IN ({placeholders})"
+        found_rows = conn.execute(query, tuple(normalized_ids)).fetchall()
+        # Legacy clients send only IDs. If a review was supplied, every
+        # requested row must match in this transaction or none are changed.
+        if expected_ack_tokens is not None and (
+            set(expected_ack_tokens) != seen or len(found_rows) != len(seen)
+            or any(notification_ack_token(dict(row)) != expected_ack_tokens[row["id"]] for row in found_rows)
+        ):
+            raise NotificationChanged("The notification or profile changed. Refresh and review the current alerts.")
         found_ids = {int(row["id"]) for row in found_rows}
         missing_ids = [notification_id for notification_id in normalized_ids if notification_id not in found_ids]
         if missing_ids:
@@ -719,31 +712,7 @@ def acknowledge_notifications(notification_ids: list[int]) -> list[dict[str, Any
             """,
             (now_iso, *normalized_ids),
         )
-        rows = conn.execute(
-            f"""
-            SELECT
-                id,
-                event_type,
-                severity,
-                source,
-                title,
-                summary,
-                body,
-                status,
-                delivery_mode,
-                resolved_channel_name,
-                resolved_channel_id,
-                dedupe_key,
-                metadata,
-                created_at,
-                delivered_at,
-                acknowledged_at,
-                delivery_error
-            FROM notifications
-            WHERE id IN ({placeholders})
-            """,
-            tuple(normalized_ids),
-        ).fetchall()
+        rows = conn.execute(query, tuple(normalized_ids)).fetchall()
 
     items_by_id = {int(row["id"]): _row_to_notification(dict(row)) for row in rows}
     return [items_by_id[notification_id] for notification_id in normalized_ids if notification_id in items_by_id]
@@ -1187,7 +1156,8 @@ def _update_notification_status(
         conn.execute(
             """
             UPDATE notifications
-            SET status = ?, delivered_at = COALESCE(?, delivered_at), delivery_error = ?
+            SET status = CASE WHEN status = 'acknowledged' THEN status ELSE ? END,
+                delivered_at = COALESCE(?, delivered_at), delivery_error = ?
             WHERE id = ?
             """,
             (normalized_status, delivered_at, delivery_error, int(notification_id)),
@@ -1266,6 +1236,7 @@ def _default_dedupe_key(event: Mapping[str, Any]) -> str | None:
 
 def _row_to_notification(row: dict[str, Any]) -> dict[str, Any]:
     payload = dict(row)
+    payload["ack_token"] = notification_ack_token(row)
     payload["metadata"] = _parse_json(payload.get("metadata"))
     payload["group_key"] = str(payload.get("group_key") or "").strip() or _notification_group_key(payload)
     payload["severity"] = normalize_severity(payload.get("severity"))

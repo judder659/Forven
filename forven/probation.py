@@ -224,6 +224,15 @@ def _probation_count(conn: Any) -> int:
     ).fetchone()[0])
 
 
+def _home_hold(strategy_id: str, *, conn: Any = None) -> str | None:
+    try:
+        with _db().kv_read_scope(connection=conn) as reader:
+            return _mod("forven.paper_integrity").increase_hold(reader, strategy_id)
+    except Exception:
+        log.warning("Cannot review home evidence for %s", strategy_id, exc_info=True)
+        return "Unable to verify prior home-market evidence before increasing size."
+
+
 def _allocation_block(strategy_id: str, size: float, *, conn: Any = None) -> str | None:
     """Use the same wallet and conflict guard at entry and each proposed size."""
     try:
@@ -257,6 +266,8 @@ def _save(
             )):
                 raise ProbationError("Probation changed during the check. Refresh and try again.")
             if fields.get("size_pct", current["size_pct"]) > current["size_pct"]:
+                if hold := _home_hold(strategy_id, conn=conn):
+                    raise ProbationError(hold)
                 if automatic:
                     switch = "auto_graduate" if fields["size_pct"] == 100 else "auto_entry"
                     if current["size_locked"] or not automation_enabled(switch, conn=conn):
@@ -486,6 +497,8 @@ def _paper_sample(rows: list[Any], since: str | None, contract: dict, *, admissi
     require_net = type(contract.get("engine_version")) is int and contract["engine_version"] >= 14
     started = _parse_ts(since)
     now = _now()
+    stop_issue = _mod("forven.evidence_quality").stop_issue
+
     matched, rejected, unresolved = [], 0, 0
     last_matched = None
     seen = set()
@@ -509,6 +522,7 @@ def _paper_sample(rows: list[Any], since: str | None, contract: dict, *, admissi
                 or (sd.get("validation_timeframe") and sd["validation_timeframe"] != row["timeframe"])
                 or (require_net and (row["net_pnl_pct"] is None or sd.get("funding_complete") is not True))
                 or recorded_weight(sd, row.get("asset")) is None
+                or stop_issue(row, sd) is not None
                 or (admission and not execution.kernel_terms_match(row, sd, contract))
                 or not execution.paper_costs_complete(sd, trade=row if admission else None) or value is None
                 or not _unique_trade(row, sd, seen)):
@@ -2170,7 +2184,7 @@ def set_size(strategy_id: str, size_pct: float | None, *, actor: str, confirm: s
         if size > rec["size_pct"]:
             if not _is_operator(actor) and (rec["size_locked"] or not automation_enabled("auto_entry")):
                 raise ProbationError("An automatic size increase is no longer authorized.")
-            if block := _size_increase_block(record, blocks_new_entries(strategy_id), k):
+            if block := _home_hold(strategy_id) or _size_increase_block(record, blocks_new_entries(strategy_id), k):
                 raise ProbationError(block)
             if size > earned:
                 raise ProbationError(
@@ -2210,6 +2224,9 @@ def graduation_check(strategy_id: str, rec: dict, cfg: dict | None = None, recor
                profit_block or f"live total {total:+.6g}%, {record['live_net_usd']:+.6g} USD"),
         _check("no_triggers", "Inside the backtest's range", range_ok, range_detail),
     ]
+    if hold := _home_hold(strategy_id):
+        checks.append(_check("home_evidence", "Home-market paper evidence", False, hold,
+                             code="unresolved_paper_admission"))
     refusal = _allocation_block(strategy_id, 100.0)
     checks.append(_check("live_admission", "Account allocation at full size", refusal is None,
                          refusal or "No allocation conflict at full size"))
@@ -2456,7 +2473,7 @@ def status(strategy_id: str, cfg: dict | None = None) -> dict[str, Any]:
         out["ladder_size_pct"] = rules.ladder_size_pct(record["live_trades"], k)
         if rec["in_probation"]:
             out["graduation"] = graduation_check(strategy_id, rec, cfg, record)
-            block = _size_increase_block(record, out["entry_block"], k)
+            block = _home_hold(strategy_id) or _size_increase_block(record, out["entry_block"], k)
             if not block and _earned_size(record, k) > rec["size_pct"]:
                 block = _allocation_block(strategy_id, _earned_size(record, k))
             out["size_increase_block"] = block
@@ -2466,7 +2483,7 @@ def status(strategy_id: str, cfg: dict | None = None) -> dict[str, Any]:
     return out
 
 
-def _verdict(rec: dict, record: dict, cfg: dict, k: dict) -> dict[str, Any]:
+def _verdict(rec: dict, record: dict, cfg: dict, k: dict, *, home_hold: str | None = None) -> dict[str, Any]:
     """What a probation row asks of the operator, for the live desk's colours.
 
     ``failed``: a demotion trigger is hit, or it finished its probation trades
@@ -2506,7 +2523,7 @@ def _verdict(rec: dict, record: dict, cfg: dict, k: dict) -> dict[str, Any]:
         return {"verdict": None, "verdict_detail": "; ".join(f"{c['label']}: {c['detail']}" for c in report["failing"])}
     ladder = rules.ladder_size_pct(trades, k)
     if not get_automation()["auto_entry"] and not rec.get("size_locked") and ladder < 100.0 and ladder > float(rec.get("size_pct") or 0):
-        if reason := _live_profit_block(record) or _allocation_block(rec["strategy_id"], ladder):
+        if reason := home_hold or _live_profit_block(record) or _allocation_block(rec["strategy_id"], ladder):
             return {"verdict": None, "verdict_detail": reason}
         return {"verdict": "step", "verdict_detail": f"Earned {ladder:g}% size: raise it on its page"}
     return {"verdict": None, "verdict_detail": None}
@@ -2544,7 +2561,7 @@ def overview(cfg: dict | None = None) -> dict[str, Any]:
             "unresolved_trades": record.get("unresolved_trades"),
             "triggers": record.get("triggers", []),
             "next_step": rules.next_step(int(record.get("live_trades") or 0), k),
-            **_verdict(rec, record, cfg, k),
+            **_verdict(rec, record, cfg, k, home_hold=_home_hold(rec["strategy_id"])),
         })
     return {
         "shared_pool_active": pool_on,
@@ -2793,7 +2810,7 @@ def _tick_one(sid: str, rec: dict, cfg: dict, k: dict, auto: dict, out: dict) ->
             out["graduated"].append(sid)
         return
     if (state != rules.STATE_ACTIVE or rec["size_locked"]
-            or _size_increase_block(record, None, k)):
+            or _size_increase_block(record, None, k) or _home_hold(sid)):
         return
     ladder = rules.ladder_size_pct(record["live_trades"], k)
     if ladder >= 100.0:
@@ -2950,6 +2967,10 @@ def _refresh_ready(cfg: dict, k: dict, auto: dict, out: dict) -> None:
     for entry in _ready_entries(cfg, holdout_submits=HOLDOUT_SUBMITS_PER_TICK):
         entry = _recheck_ready(entry)
         sid = entry["strategy_id"]
+        try:
+            _mod("forven.shadow_policy").freeze(entry, cfg)
+        except Exception:
+            log.warning("Shadow observation unavailable for %s", sid, exc_info=True)
         if entry["eligible"] and auto["auto_entry"] and automation_enabled("auto_entry"):
             try:
                 start(sid, actor=ACTOR, cfg=cfg)

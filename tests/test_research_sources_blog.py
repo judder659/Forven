@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import httpx
+import pytest
 
 from forven.research_sources import blog
 
@@ -53,12 +54,54 @@ def test_search_multi_feed_aggregates():
     assert any(r["feed"] == "https://example.com/rss" for r in res["results"])
 
 
-def test_search_404_feed_skipped_silently():
-    client = blog._client(rate_per_min=1000)
-    _mock(client, [httpx.Response(404)])
-    res = blog.search_blog_articles("x", feeds=["https://dead.example/feed"], limit=5, client=client)
-    assert res["ok"] is True
-    assert res["count"] == 0
+@pytest.mark.parametrize(("status", "body", "code"), [
+    (404, "", "http_4xx"),
+    (429, "", "rate_limited"),
+    (503, "", "http_5xx"),
+    (200, "<html><title>Maintenance</title></html>", "parse"),
+    (200, "<rss", "parse"),
+])
+def test_search_reports_unreadable_feeds(status: int, body: str, code: str) -> None:
+    with blog.SourceHttpClient(max_retries=1) as client:
+        _mock(client, [httpx.Response(status, text=body)])
+        res = blog.search_blog_articles("x", feeds=["https://dead.example/feed"], client=client)
+    assert res["ok"] is False
+    assert res["error_code"] == code
+    assert res["error"]
+
+
+def test_search_valid_empty_feed_is_not_an_outage() -> None:
+    feeds = ["https://dead.example/feed", "https://empty.example/feed"]
+    empty = '<rss version="2.0"><channel><title>New blog</title></channel></rss>'
+    with blog._client() as client:
+        _mock(client, [httpx.Response(404), httpx.Response(200, text=empty)])
+        res = blog.search_blog_articles("mean", feeds=feeds, client=client)
+    assert res["ok"] is True and res["count"] == 0 and res["results"] == []
+
+
+def test_search_uses_recovered_item_and_stops_at_limit() -> None:
+    feeds = ["https://partial.example/rss", "https://unused.example/rss"]
+    # The item is complete even though the channel and feed closing tags are missing.
+    body = '<rss version="2.0"><channel><item><title>Mean reversion</title><link>https://partial.example/a</link></item>'
+    with blog._client() as client:
+        _mock(client, [httpx.Response(200, text=body)])
+        res = blog.search_blog_articles("mean", feeds=feeds, limit=1, client=client)
+    assert res["ok"] is True and res["count"] == 1
+    assert res["results"][0]["url"] == "https://partial.example/a"
+
+
+def test_search_preserves_per_domain_limits_and_other_domains() -> None:
+    feeds = ["https://one.example/rss", "https://one.example/second", "https://two.example/atom"]
+    with blog._client(rate_per_min=1) as client:
+        _mock(client, [
+            httpx.Response(200, content=(FIX / "blog_rss.xml").read_bytes()),
+            httpx.Response(200, content=(FIX / "blog_atom.xml").read_bytes()),
+        ])
+        res = blog.search_blog_articles("mean", feeds=feeds, client=client)
+        assert res["ok"] is True
+        assert [entry["feed"] for entry in res["results"]] == [feeds[0], feeds[2]]
+        limited = blog.search_blog_articles("mean", feeds=feeds, client=client)
+    assert limited["ok"] is False and limited["error_code"] == "rate_limited"
 
 
 def test_search_empty_query():

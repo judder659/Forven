@@ -522,12 +522,19 @@ def _swarm_cluster_breakdown(
                 f"SELECT {columns} FROM strategies WHERE {' AND '.join(clauses)}",
                 tuple(params),
             ).fetchall()
+            from forven.experiment_lineage import identities
+
+            try:
+                groups = identities(conn)
+            except Exception:
+                groups = {}  # A legacy schema still pays the entire original family penalty.
+            group = groups.get(strategy_id)
             cluster = [
                 sibling
                 for sibling in rows
                 if _base_asset(sibling["symbol"]) == asset
-                and (infer_strategy_family(sibling["type"], sibling["runtime_type"], sibling["name"]) or "other")
-                == family
+                and ((infer_strategy_family(sibling["type"], sibling["runtime_type"], sibling["name"]) or "other")
+                     == family or (group and groups.get(sibling["id"]) == group))
             ]
             other: list = []
             if scope == SWARM_SCOPE_SAME_ORIGIN:

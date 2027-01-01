@@ -166,7 +166,7 @@
 				{#each Object.entries(week.groups) as [key,n]}
 					{@const latest=week.examples[key]}
 					<div>
-						<div class="flex justify-between"><span>{reasonText(key)}</span><b class="text-sc-ink">{n} / {week.signals}</b></div>
+						<div class="flex justify-between"><span>{reasonText(key)}</span><b class="text-sc-ink">{n}{week.signals != null ? ` / ${week.signals}` : ''}</b></div>
 						<div aria-hidden="true" class="my-1 h-1.5 rounded bg-sc-line2"><div class="h-full rounded bg-sc-accent" style:width={width(n,week.signals)}></div></div>
 						{#if latest}<a class="text-sc-accent" href={receiptLink(latest.id)}>{latest.strategy} · {latest.asset} · {reasonText(latest.reason||latest.outcome)} →</a>{/if}
 					</div>

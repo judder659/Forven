@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 import forven
 from forven import frontend_deps
@@ -54,6 +59,56 @@ def test_install_records_the_lockfile_hash(tmp_path, monkeypatch):
 def test_install_without_npm_fails_cleanly(tmp_path, monkeypatch):
     monkeypatch.setattr(frontend_deps, "_npm", lambda: None)
     assert frontend_deps.install(_frontend(tmp_path)) == 1
+
+
+@pytest.mark.parametrize(
+    ("version", "supported"),
+    [("v18.20.3", False), ("v20.18.9", False), ("v20.19.0", True), ("v21.0.0", False),
+     ("v22.11.9", False), ("v22.12.0", True), ("v23.9.0", False), ("v24.0.0", True)],
+)
+def test_dashboard_node_version_respects_package_engines(version: str, supported: bool) -> None:
+    manifest = json.loads((Path(__file__).resolve().parents[1] / "frontend/package.json").read_text())
+    assert frontend_deps._node_supported(version, manifest["engines"]["node"]) == supported
+
+
+def test_dashboard_verifies_manual_install_and_refuses_stale_or_incomplete_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    package_entries = {
+        "": {"name": "forven-frontend"},
+        "node_modules/vite": {"version": "7.3.1"},
+        "node_modules/@sveltejs/kit": {"version": "2.70.4"},
+        "node_modules/optional-other-platform": {"version": "1.0.0", "optional": True},
+    }
+    frontend = _frontend(tmp_path, json.dumps({"packages": package_entries}).encode())
+    (frontend / "package.json").write_text(json.dumps({"engines": {"node": "^20.19.0 || ^22.12.0 || >=24.0.0"}}))
+    modules = frontend / "node_modules"
+    for entry in ("vite/bin/vite.js", "@sveltejs/kit/svelte-kit.js"):
+        path = modules / entry
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    hidden_lock = modules / ".package-lock.json"
+    actual = {key: package for key, package in package_entries.items() if key and not package.get("optional")}
+    hidden_lock.write_text(json.dumps({"packages": actual}))
+
+    def node_version(command: list[str], **kwargs: object) -> SimpleNamespace:
+        assert command == ["node", "--version"]
+        assert kwargs["timeout"] == 10
+        return SimpleNamespace(stdout="v24.1.0\n")
+
+    monkeypatch.setattr(frontend_deps.shutil, "which", lambda _name: "node")
+    monkeypatch.setattr(frontend_deps.subprocess, "run", node_version)
+    assert frontend_deps.verify(frontend) == 0
+    assert not frontend_deps._stamp_path(frontend).exists()
+
+    actual["node_modules/vite"] = {"version": "7.0.0"}
+    hidden_lock.write_text(json.dumps({"packages": actual}))
+    assert frontend_deps.verify(frontend) != 0
+    assert "run npm ci in frontend" in capsys.readouterr().err
+
+    (modules / "vite/bin/vite.js").unlink()
+    hidden_lock.write_text(json.dumps({"packages": package_entries}))
+    assert frontend_deps.verify(frontend) != 0
 
 
 def test_archive_version_reads_a_filled_in_release(tmp_path):

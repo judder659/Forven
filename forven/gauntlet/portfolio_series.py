@@ -165,8 +165,9 @@ def _project_trades(source: FileRevision, window: Window) -> tuple[Interval, ...
 
 # Never cache a roster, missing file, failed parse or DB eligibility. Store only
 # compact projections, and do not expose mutable cache entries to callers.
-_cached_equity = lru_cache(maxsize=64)(_project_equity)
-_cached_trades = lru_cache(maxsize=64)(_project_trades)
+# Keep a full active cohort hot. The file digests are still verified on every use.
+_cached_equity = lru_cache(maxsize=256)(_project_equity)
+_cached_trades = lru_cache(maxsize=256)(_project_trades)
 
 
 def daily_returns(path: str | FileRevision, window: Window | None = None, *, refresh: bool = False) -> dict[int, float]:

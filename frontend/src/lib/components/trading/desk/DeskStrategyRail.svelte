@@ -1,14 +1,16 @@
 <script lang="ts">
 	/** Strategy list: state, the open position's P&L, the lifetime result, a plain reason, the next bar and the equity curve. */
 	import { createEventDispatcher } from 'svelte';
+	import type { LiveFleet } from '$lib/api/dashboard';
 	import type { DeskMode } from '$lib/api/desk';
 	import type { LifecycleStrategy } from '$lib/api';
 	import { buildStrategyHref } from '$lib/utils/strategyLinks';
 	import { describeRefusal } from '$lib/utils/tradingDesk/describe';
 	import { ago, cap1, fmtDateTime, fmtDay, fmtPct, fmtPx, fmtQty, fmtTime, fmtUsd, lastBarClose, toneClass } from '$lib/utils/tradingDesk/format';
 	import { legAsset } from '$lib/utils/tradingDesk/position';
-	import { STATE_LABEL, type DeskRow, type RailFilter } from '$lib/utils/tradingDesk/rows';
+	import { paperSameBarWaitAt, STATE_LABEL, type DeskRow, type RailFilter } from '$lib/utils/tradingDesk/rows';
 	import { metrics, rankedRows, strategyValue, type Metric } from '$lib/utils/tradingDesk/portfolio';
+	import { closeBreakdown } from '$lib/utils/tradingDesk/stats';
 	import DeskCoin from './DeskCoin.svelte';
 	import DeskIcon from './DeskIcon.svelte';
 	import DeskSparkline from './DeskSparkline.svelte';
@@ -20,6 +22,7 @@
 	export let mode: DeskMode;
 	export let readOnly = false;
 	export let rows: DeskRow[] = [];
+	export let fleet: LiveFleet | null = null;
 	export let shown: DeskRow[] = [];
 	export let selectedId: string | null = null;
 	export let filter: RailFilter = 'all';
@@ -52,8 +55,7 @@
 		sort = key;
 	}
 
-	function cell(row: DeskRow, key: Metric): string {
-		const value = strategyValue(row, key);
+	function cell(value: number | null, key: Metric): string {
 		if (value == null) return '—';
 		if (key === 'win') return fmtPct(value * 100, 1, false);
 		if (key === 'trades') return String(value);
@@ -84,14 +86,14 @@
 		...(mode === 'paper' ? [['archived', 'Archived', archived.length || null]] : []),
 	] as Array<[RailFilter, string, number | null]>;
 
-	function reason(row: DeskRow): { text: string; tone: string } {
+	function reason(row: DeskRow, mode: DeskMode, fleet: LiveFleet | null, now: number): { text: string; tone: string; status?: string } {
 		if (row.session.pending_close_reconcile || row.legs.some(leg => leg.pendingClose)) {
-			return { text: 'Exit pending · verify the venue', tone: 'text-amber-300' };
+			return { status: 'Exit pending', text: 'Exit pending · verify the venue', tone: 'text-amber-300' };
 		}
 		if (row.session.pending_open_reconcile || row.legs.some(leg => leg.pendingOpen || leg.entryUnconfirmed)) {
-			return { text: 'Entry pending · verify the fill and stop', tone: 'text-amber-300' };
+			return { status: 'Entry pending', text: 'Entry pending · verify the fill and stop', tone: 'text-amber-300' };
 		}
-		if (row.openPnl === null) return { text: 'Mark unavailable · refresh prices', tone: 'text-amber-300' };
+		if (row.openPnl === null) return { status: 'Mark unavailable', text: 'Mark unavailable · refresh prices', tone: 'text-amber-300' };
 		if (row.legs.length) {
 			const leg = row.legs[0];
 			const asset = legAsset(leg, row.asset);
@@ -101,11 +103,17 @@
 		}
 		if (row.state === 'stale') return { text: `Not evaluated since ${ago(row.fleet?.last_scan?.at, now)}`, tone: 'text-[#f3a39d]' };
 		if (row.session.status === 'blocked' && row.session.blocked_reason) {
-			return { text: describeRefusal(row.session.blocked_reason).short, tone: 'text-[#e7b24a]' };
+			return { text: row.session.blocked_reason, tone: 'text-sc-ink3' };
 		}
 		if (row.state === 'blocked' && row.fleet) {
 			const blocked = row.fleet.blocked_entries;
-			return { text: describeRefusal(blocked.last_reason || blocked.top_reason).short, tone: 'text-[#e7b24a]' };
+			return { text: blocked.in_force_reason || blocked.last_reason || blocked.top_reason || 'Blocked', tone: 'text-sc-ink3' };
+		}
+		if (paperSameBarWaitAt(mode, row, fleet, now) !== null) {
+			return {
+				text: `Waiting for the next candle at last check · evaluated ${ago(row.fleet?.last_scan?.at, now)}`,
+				tone: 'text-sc-ink2', status: 'Awaiting candle at last check',
+			};
 		}
 		const pending = row.session.pending_signals?.[0];
 		if (pending) return { text: `${pending.signal_type === 'exit' ? 'Exit' : 'Entry'} ${fmtPct(pending.distance_pct, 1, false)} away: ${pending.description}`, tone: 'text-sc-ink2' };
@@ -113,15 +121,19 @@
 	}
 
 	function resultTitle(row: DeskRow): string {
-		if (row.stats.coverage) return `Lifetime result unavailable. ${row.stats.coverage}.`;
+		if (!row.display && row.stats.coverage) {
+			const details = mode === 'live' ? closeBreakdown(row.stats) : null;
+			return ['Lifetime result unavailable', row.stats.coverage, details?.amounts, details?.reason].filter(Boolean).join(' · ');
+		}
 		if (strategyValue(row, 'total') === null) return 'Lifetime result unavailable. Verify the position and mark.';
-		const perf = row.perf;
+		const perf = row.display?.perf ?? row.perf;
 		const since = perf.since !== null ? `Since ${fmtDay(perf.since)}` : 'Since inception';
 		const parts = [`${since}: ${fmtUsd(perf.total, { signed: true })}`, `closed trades ${fmtUsd(perf.realized, { signed: true })}`];
 		if (row.legs.length) parts.push(`open ${fmtUsd(perf.open, { signed: true })}`);
 		if (perf.openCosts !== null && Math.abs(perf.openCosts) >= 0.005) parts.push(`fees and funding on open legs ${fmtUsd(perf.openCosts, { signed: true })}`);
 		const book = perf.balance !== null ? ` Paper book ${fmtUsd(perf.balance, { digits: 0 })}, open P&L included. This book started with ${fmtUsd(perf.capital, { digits: 0 })}.` : '';
-		return `Lifetime result. ${parts.join(', ')}.${perf.returnPct !== null ? ` Return ${fmtPct(perf.returnPct, 2)} ${perf.returnBasis}.` : ''}${book}`;
+		const description = row.display ? `Estimated result. ${row.display.label}.${row.display.missing ? ' Missing closes excluded.' : ''}` : 'Lifetime result.';
+		return `${description} ${parts.join(', ')}.${perf.returnPct !== null ? ` Return ${fmtPct(perf.returnPct, 2)} ${perf.returnBasis}.` : ''}${book}`;
 	}
 
 	function onRowKeydown(event: KeyboardEvent, onSelect: () => void): void {
@@ -216,10 +228,14 @@
 				{/each}
 			</div>
 			{#each shown as row (row.session.id)}
-				{@const why = reason(row)}
+				{@const why = reason(row, mode, fleet, now)}
 				{@const href = buildStrategyHref(row.sid, { returnTo })}
 				{@const total = strategyValue(row, 'total')}
+				{@const display = row.display}
+				{@const perf = display?.perf ?? row.perf}
+				{@const totalDescription = resultTitle(row)}
 				<div role="button" tabindex="0" class="score strategy hover:bg-sc-hover" aria-pressed={selectedId === row.session.id}
+					title={why.text + (display || row.stats.coverage ? ' · ' + totalDescription : '')}
 					data-session-id={row.session.id} data-testid="desk-rail-item" on:click={() => dispatch('select', row.session.id)}
 					on:keydown={(event) => onRowKeydown(event, () => dispatch('select', row.session.id))}>
 					<div class="identity">
@@ -234,24 +250,34 @@
 							{#if row.state === 'in_position' && row.legs.length === 1 && why.tone === 'text-sc-ink2'}
 								<span class={row.legs[0].side === 'long' ? 'text-[#53deb1]' : 'text-[#ff8291]'} title={why.text}>· {cap1(row.legs[0].side)}</span>
 							{:else}
-								<span class={why.tone} title={why.text}>· {STATE_LABEL[row.state]}</span>
+								<span class={why.tone} title={why.text}>· {why.status ?? STATE_LABEL[row.state]}</span>
 							{/if}
 							{#if !readOnly && probation.get(row.sid)}
 								{@const p = probation.get(row.sid)}
 								<ProbationBadge state={p?.state ?? 'active'} sizePct={p?.size_pct ?? null} compact />
 							{/if}
 						</div>
-						{#if why.tone !== 'text-sc-ink2'}<div class={`text-xs ${why.tone}`}>{why.text}</div>{/if}
-						{#if row.stats.coverage}<div class="text-xs text-amber-300">{row.stats.coverage}</div>{/if}
+						{#if mode === 'paper' && row.stats.coverage}
+							<div class="text-xs text-sc-ink3">{row.stats.coverage}</div>
+						{/if}
 						</div>
 					</div>
 					{#each columns as key}
+						{@const value = strategyValue(row, key)}
 						<div class="number" data-label={metrics[key]} data-testid={key === 'open' ? 'desk-rail-open' : key === 'total' ? 'desk-rail-result' : undefined}
-							title={key === 'total' ? resultTitle(row) : metrics[key]}>
-							{#if key === 'total' && total !== null && row.perf.curve.length > 1}
-								<span class="trend"><DeskSparkline points={row.perf.curve.map(point => point.value - row.perf.base)} label={`${row.sid} P&L since inception`} /></span>
+							title={key === 'total' ? totalDescription : display && key !== 'open' ? `${metrics[key]} · ${display.label}` : metrics[key]}>
+							{#if key === 'total' && total !== null && perf.curve.length > 1}
+								<span class="trend"><DeskSparkline points={perf.curve.map(point => point.value - perf.base)} label={`${row.sid} ${display ? 'estimated ' : ''}P&L since inception`} /></span>
 							{/if}
-							<span class={key === 'total' || key === 'open' ? toneClass(strategyValue(row, key)) : 'text-sc-ink2'}>{cell(row,key)}</span>
+							<span class={key === 'total' || key === 'open' ? toneClass(value) : 'text-sc-ink2'}>
+								{#if key === 'trades' && display?.missing}
+									{perf.trades}/{row.stats.n}
+								{:else if key === 'factor' && mode === 'live' && perf.winRate !== null && perf.wins && !perf.losses}
+									No losses
+								{:else}
+									{key === 'total' && value !== null && display ? '≈' : ''}{cell(value, key)}
+								{/if}
+							</span>
 						</div>
 					{/each}
 				</div>
@@ -264,7 +290,10 @@
 				<span>Since launch · {shown.some(row => row.stats.historyGap) ? 'History incomplete' : `${shown.reduce((sum,row) => sum+row.perf.trades,0)} closed trades`}</span>
 				<span>Metrics <DeskIcon name="info" size={13} /></span>
 			</summary>
-			<p class="mt-2">Total P&amp;L includes realized net and open P&amp;L{mode === 'paper' ? ', including costs charged to the book' : ''}. Win rate counts all closes. Profit factor divides gains by losses. Max DD is the largest decline from a running peak, including the current mark. Missing history or marks can leave results unavailable.</p>
+			<p class="mt-2">Total P&amp;L includes closed trades and open P&amp;L{mode === 'paper' ? ', including costs charged to the book' : ''}. Win rate and profit factor use closed trades. Max DD is the largest decline from a running peak, including the current mark.</p>
+			{#if mode === 'live'}
+				<p class="mt-2">≈ marks rows that include estimated exits or costs. Trade counts such as 2/3 show how many closes contributed to the estimate. Open P&amp;L uses the current mark. Gross amounts exclude costs and stay separate from net results.</p>
+			{/if}
 		</details>
 	{/if}
 </aside>

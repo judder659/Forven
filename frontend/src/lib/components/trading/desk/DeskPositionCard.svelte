@@ -71,6 +71,9 @@
 </script>
 
 <article class="grid min-w-0 gap-3 border-b border-sc-line pb-3 last:border-0 last:pb-0" data-testid="desk-position-card">
+	{#if readOnly}
+		<p class="text-[12px] text-amber-300">Recorded leg only. Verify its current exposure and stops on Hyperliquid.</p>
+	{/if}
 	{#if waiting || !math || !geometry}
 	<div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
 		<span class={`rounded-full border px-2 text-[11.5px] ${leg.side === 'long' ? 'border-[#139a9f]/55 text-[#5ccac4]' : 'border-[#e0663f]/55 text-[#f2956f]'}`}>{cap1(leg.side)}</span>
@@ -111,12 +114,9 @@
 			</div>
 			<div class="estimate">
 				<div class="pair"><span>Est. P&amp;L at stop</span><b class={toneClass(stopPnl)}>{fmtUsd(stopPnl, { signed:true })}</b></div>
-				<small>{mode === 'live' ? 'Verify the reduce-only stop at the venue. ' : ''}Excludes exit fees and slippage.</small>
 			</div>
 		</div>
-		{#if readOnly}
-			<p class="text-[12px] text-amber-300">Recorded leg only. Verify its current exposure and stops on Hyperliquid.</p>
-		{:else if controllable}
+		{#if !readOnly && controllable}
 			<div class="actions">
 				<button type="button" disabled={busy} aria-expanded={actionPanel==='edit'} on:click={event => toggleActions('edit', event.currentTarget)}>Edit exits</button>
 				<div class="split">
@@ -158,11 +158,14 @@
 					</div>
 				</div>
 			{/if}
-		{:else}
+		{:else if !readOnly}
 			<p class="text-[12px] text-sc-ink3">Manual controls act on the first leg. This {leg.side} leg closes by the strategy{mode === 'live' ? ' or on the exchange' : ''}.</p>
 		{/if}
 		<details class="text-xs text-sc-ink3">
 			<summary class="cursor-pointer">Price ladder, margin &amp; funding</summary>
+			{#if leg.stop !== null}
+				<p>Stop P&amp;L excludes exit fees and slippage.{mode === 'live' ? ' Check the reduce-only stop at the venue.' : ''}</p>
+			{/if}
 			<p>Mark {fmtPx(math.mark)} · Value {fmtUsd(math.notional)} · {fmtPct(math.pnlPctOfMargin)} of margin</p>
 			{#if leg.stopSource}<p>Stop source · {leg.stopSource.replace(/_/g, ' ')}</p>{/if}
 			<div class="relative mx-1.5 mt-1 h-14" aria-label="Stop, entry, mark and target on one scale">
@@ -202,7 +205,6 @@
 	.side.short{color:var(--loss)}
 	.profit span {color:inherit}
 	.levels {display:grid;gap:10px;border-block:1px solid var(--line);padding-block:15px}
-	.estimate small {display:block;margin-top:5px;font-size:11px}
 	.actions {display:grid;grid-template-columns:1fr 1fr;gap:9px;font-weight:600}
 	.actions>button {border:1px solid var(--line);border-radius:8px}
 	.actions button {min-height:38px}

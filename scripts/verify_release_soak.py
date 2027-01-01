@@ -13,8 +13,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-# Reference output of the fixed SMA fixture, independent of the first sample.
-EXPECTED_DIGEST = "96670aeb357ed3b87240ac8b6030aec751f5b91683d10c6343ba59edd5b29417"
+# All 23 closed SMA trades, including the recorded entry cost. Independent of the first sample.
+EXPECTED_DIGEST = "8c5cb9e89893d3e5256e20bcb69f16429e309819f171eae65fa03a1914833c93"
 DURATION = 86400
 INTERVAL = 30
 

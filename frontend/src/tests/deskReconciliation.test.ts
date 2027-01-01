@@ -16,6 +16,41 @@ function desk(positions: PaperPosition[], prices: Record<string, number>) {
 }
 
 describe('position evidence in the trading desk', () => {
+	it('confirms edits only on the reviewed position with the requested value', () => {
+		const position = { ...confirmed, stop_loss_price: 90, take_profit_price: 130, manual_pause: false };
+		const before = desk([position], {}).session;
+		const changed = (patch: Partial<PaperPosition>) => desk([{ ...position, ...patch }], {}).session;
+		for (const [action, expected] of [
+			['Stop change', { stop_loss_price: 95 }],
+			['Target change', { take_profit_price: null }],
+			['Auto-management', { manual_pause: true }],
+		] as const) {
+			expect(actionWarning(action, before, before, expected)).toMatch(/not be confirmed/);
+			expect(actionWarning(action, before, changed({ id: 'other', ...expected }), expected)).toMatch(/not be confirmed/);
+			expect(actionWarning(action, before, changed(expected), expected)).toBeNull();
+		}
+		const empty = { ...before, position: null, positions: [] };
+		expect(actionWarning('Open', empty, before, { side: 'short' })).toMatch(/not be confirmed/);
+		expect(actionWarning('Open', empty, before, { side: 'long' })).toBeNull();
+		expect(actionWarning('Partial close', before, {
+			...before, closed_size: 0.5, requested_close_size: 0.5,
+		})).toMatch(/not be confirmed/);
+		expect(actionWarning('Partial close', before, {
+			...changed({ size: 1.5 }), closed_size: 0.5, requested_close_size: 0.5,
+		})).toBeNull();
+	});
+
+	it('keeps live remainders out of paper results without promoting another leg to primary', () => {
+		const live = { ...confirmed, execution_type: 'live' };
+		const paper = { ...confirmed, id: 'paper', execution_type: 'paper_challenger' };
+		const session = desk([live, paper], {}).session;
+		const [row] = buildRows({ mode: 'paper', sessions: [session], fleet: null, prices: { BTC: 115 },
+			stats: new Map(), now: Date.now() });
+		expect(row.legs.map(leg => leg.id)).toEqual(['paper']);
+		expect(row.legs[0].primary).toBe(false);
+		expect(row.openPnl).toBe(29);
+	});
+
 	it('separates a confirmed close from a partial, ambiguous or unrelated response', () => {
 		const before = desk([confirmed], { BTC: 115 }).session;
 		const after = { ...before, position: null, positions: [] };

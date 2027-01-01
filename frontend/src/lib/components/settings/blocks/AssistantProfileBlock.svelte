@@ -1,9 +1,8 @@
 <script lang="ts">
 	// "What the assistant knows about you": the operator profile (USER.md) fed to
-	// the assistant and Brain at every chat. Saves on its own button, apart from
-	// the Settings save bar. Moved here from the old /settings/profile page.
-	import { onMount } from 'svelte';
-	import { beforeNavigate } from '$app/navigation';
+	// the assistant and Brain at every chat. Saves on its own button.
+	import { getContext, onDestroy, onMount } from 'svelte';
+	import { PROFILE_GUARD, type ProfileGuard } from '$lib/settings/dirty';
 	import {
 		getProfile,
 		putProfile,
@@ -11,6 +10,7 @@
 		type OperatorProfileStructured
 	} from '$lib/api/profile';
 
+	const notifyGuard = getContext<((state: ProfileGuard) => void) | undefined>(PROFILE_GUARD);
 	let profile: OperatorProfileResponse | null = null;
 	let loading = true;
 	let saving = false;
@@ -24,15 +24,15 @@
 	let riskPerTrade: number | null = null;
 	let exchange = '';
 	let assetUniverse = '';
-	let riskAppetite: 'conservative' | 'balanced' | 'aggressive' | '' = '';
-	let responseStyle: 'terse' | 'conversational' | 'verbose' | '' = '';
+	type RiskAppetite = 'conservative' | 'balanced' | 'aggressive' | '';
+	type ResponseStyle = 'terse' | 'conversational' | 'verbose' | '';
+	let riskAppetite: RiskAppetite = '';
+	let responseStyle: ResponseStyle = '';
 	let quietHours = '';
-	// Notification channels are managed in the dedicated Notifications settings
-	// area; we round-trip whatever the backend already has so saving the profile
-	// never clobbers channels configured elsewhere.
-	let notificationChannels: string[] = [];
 	let rules: string[] = [];
 	let body = '';
+	let savedTimer: ReturnType<typeof setTimeout> | undefined;
+	let disposed = false;
 
 	// Dirty-tracking: snapshot the loaded form so we can warn before navigating
 	// away with unsaved edits (mirrors the parent /settings beforeNavigate guard).
@@ -50,7 +50,6 @@
 			riskAppetite,
 			responseStyle,
 			quietHours,
-			notificationChannels,
 			rules,
 			body
 		});
@@ -61,6 +60,7 @@
 		!loading &&
 		(name, timezone, startingCapital, riskPerTrade, exchange, assetUniverse, riskAppetite, responseStyle, quietHours, rules, body, true) &&
 		snapshot() !== pristine;
+	$: notifyGuard?.({ dirty, saving });
 
 	function applyStructured(s: OperatorProfileStructured | null) {
 		name = s?.name ?? '';
@@ -72,7 +72,6 @@
 		riskAppetite = (s?.preferences?.risk_appetite as typeof riskAppetite) ?? '';
 		responseStyle = (s?.preferences?.response_style as typeof responseStyle) ?? '';
 		quietHours = s?.preferences?.quiet_hours ?? '';
-		notificationChannels = [...(s?.preferences?.notification_channels ?? [])];
 		rules = [...(s?.rules ?? [])];
 	}
 
@@ -91,10 +90,12 @@
 	}
 
 	async function load() {
+		if (disposed) return;
 		loading = true;
 		error = null;
 		try {
 			const p = await getProfile();
+			if (disposed) return;
 			profile = p;
 			applyStructured(p.structured);
 			body = p.body ?? '';
@@ -106,7 +107,23 @@
 		}
 	}
 
+	function changes<T extends object>(next: T, previous: T): Partial<T> {
+		return Object.fromEntries(
+			(Object.keys(next) as Array<keyof T>).filter((key) => JSON.stringify(next[key]) !== JSON.stringify(previous[key]))
+				.map((key) => [key, next[key]]),
+		) as Partial<T>;
+	}
+
+	function reflected(submitted: object, savedValues: object): boolean {
+		const normalize = (value: unknown) => value === '' ? null : value ?? null;
+		const result = savedValues as Record<string, unknown>;
+		return Object.entries(submitted).every(([key, value]) =>
+			JSON.stringify(normalize(value)) === JSON.stringify(normalize(result[key])),
+		);
+	}
+
 	async function save() {
+		if (!dirty || saving) return;
 		const validationError = validate();
 		if (validationError) {
 			error = validationError;
@@ -117,32 +134,54 @@
 		error = null;
 		saved = null;
 		try {
-			const cleanRules = rules.map((r) => r.trim()).filter(Boolean);
+			const original = profile?.structured;
+			const earlier = original?.preferences;
 			const payload = {
 				structured: {
-					name: name.trim() || null,
-					timezone: timezone.trim() || null,
-					starting_capital_usd: startingCapital,
-					risk_per_trade_pct: riskPerTrade,
-					exchange: exchange.trim() || null,
-					asset_universe: assetUniverse.trim() || null,
-					preferences: {
-						notification_channels: notificationChannels,
-						quiet_hours: quietHours.trim() || null,
-						risk_appetite: riskAppetite || null,
-						response_style: responseStyle || null
-					},
-					rules: cleanRules
+					...changes({
+						name: name.trim(),
+						timezone: timezone.trim(),
+						starting_capital_usd: startingCapital ?? null,
+						risk_per_trade_pct: riskPerTrade ?? null,
+						exchange: exchange.trim(),
+						asset_universe: assetUniverse.trim(),
+						rules: rules.map((r) => r.trim()).filter(Boolean),
+					}, {
+						name: original?.name ?? '',
+						timezone: original?.timezone ?? '',
+						starting_capital_usd: original?.starting_capital_usd ?? null,
+						risk_per_trade_pct: original?.risk_per_trade_pct ?? null,
+						exchange: original?.exchange ?? '',
+						asset_universe: original?.asset_universe ?? '',
+						rules: original?.rules ?? [],
+					}),
+					preferences: changes<{ quiet_hours: string; risk_appetite: RiskAppetite; response_style: ResponseStyle }>({
+						quiet_hours: quietHours.trim(),
+						risk_appetite: riskAppetite,
+						response_style: responseStyle,
+					}, {
+						quiet_hours: earlier?.quiet_hours ?? '',
+						risk_appetite: earlier?.risk_appetite ?? '',
+						response_style: earlier?.response_style ?? '',
+					}),
 				},
-				body
+				...(body !== (profile?.body ?? '') ? { body } : {}),
 			};
 			const updated = await putProfile(payload);
+			if (disposed) return;
+			const { preferences, ...fields } = payload.structured;
+			if (updated?.exists !== true || !updated.structured || updated.parse_error || typeof updated.body !== 'string'
+				|| !reflected(fields, updated.structured) || !reflected(preferences, updated.structured.preferences ?? {})
+				|| (payload.body !== undefined && payload.body.trimEnd() !== updated.body.trimEnd())) {
+				throw new Error('The server did not confirm the profile changes. Your edits are still here.');
+			}
 			profile = updated;
 			applyStructured(updated.structured);
 			body = updated.body ?? '';
 			pristine = snapshot();
 			saved = 'Saved.';
-			setTimeout(() => (saved = null), 3000);
+			clearTimeout(savedTimer);
+			savedTimer = setTimeout(() => (saved = null), 3000);
 		} catch (exc) {
 			error = exc instanceof Error ? exc.message : String(exc);
 		} finally {
@@ -185,13 +224,10 @@
 	}
 
 	onMount(load);
-
-	beforeNavigate((navigation) => {
-		if (!dirty) return;
-		const proceed = window.confirm(
-			'You have unsaved changes to what the assistant knows about you. Leave and discard them?'
-		);
-		if (!proceed) navigation.cancel();
+	onDestroy(() => {
+		disposed = true;
+		clearTimeout(savedTimer);
+		notifyGuard?.({ dirty: false, saving: false });
 	});
 </script>
 
@@ -199,7 +235,8 @@
 	{#if loading}
 		<p class="m-0 text-xs text-sc-ink3">Loading…</p>
 	{:else if error && !profile}
-		<p class="m-0 text-xs text-red-300">{error}</p>
+		<p class="m-0 text-xs text-red-300" role="alert">{error}</p>
+		<button type="button" class="terminal-button w-fit text-xs" on:click={load}>Retry loading profile</button>
 	{:else}
 		<p class="m-0 text-xs text-sc-ink3">
 			The assistant and Brain read this at every chat. Leave out anything that does not matter; empty fields are skipped.
@@ -215,6 +252,7 @@
 			</p>
 		{/if}
 
+		<fieldset class="contents" disabled={saving}>
 		<section class="grid gap-2">
 			<h4 class="m-0 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">About you</h4>
 			<div class="grid gap-3 sm:grid-cols-2">
@@ -284,6 +322,7 @@
 			<h4 class="m-0 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Anything else</h4>
 			<textarea class="rounded border border-sc-line bg-sc-bg px-2 py-1.5 text-[13px] text-sc-ink focus:border-sc-ink3 focus:outline-none w-full resize-y" rows="6" bind:value={body} placeholder="Anything else the assistant should know"></textarea>
 		</section>
+		</fieldset>
 
 		<div class="flex flex-wrap items-center gap-3">
 			<button

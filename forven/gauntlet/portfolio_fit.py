@@ -23,6 +23,7 @@ import hashlib
 import json
 import logging
 import math
+from pathlib import Path
 import sqlite3
 from collections import Counter
 from contextlib import nullcontext
@@ -31,6 +32,7 @@ from typing import Any, Mapping, Sequence, TypedDict
 import numpy as np
 
 from forven.candle_intervals import INTERVAL_TO_MS
+from forven.gauntlet.peer_replay import PeerReplay
 from forven.gauntlet.portfolio_series import (
     DAY, METHOD, FileRevision, Window, daily_returns, finite as _safe_float, timestamp, trade_intervals,
 )
@@ -83,14 +85,8 @@ def _resolve_evidence(
 ) -> PortfolioEvidence:
     """Only a bound admission or the current workflow's passed confirmation can qualify."""
     from forven.config import repo_results_dir
-    from forven.engine_provenance import artifact_data_fingerprint
-    from forven.result_artifacts import result_artifact_candidate_ids
-    from forven.scored_artifacts import verified_files
     from forven.strategies.execution_contract import accepted_for_stage, contract_error
-    from forven.strategies.live_revalidation import _check_scored_window, validated_contract
-    from forven.transition_evidence import (
-        VISIBLE_BASELINE_SQL, confirmation_metrics, result_object, workflow_confirmation,
-    )
+    from forven.transition_evidence import VISIBLE_BASELINE_SQL, workflow_confirmation
 
     sid = row["id"]
     stage = row.get("stage") or row.get("status")
@@ -118,6 +114,19 @@ def _resolve_evidence(
         raise ValueError("ineligible_stage")
     if result is None:
         raise ValueError("missing_bound_result")
+    return _portfolio_item(row, profile, result, binding, repo_results_dir())
+
+
+def _portfolio_item(
+    row: dict, profile: str, result: sqlite3.Row | dict, binding: dict | None, root: Path,
+) -> PortfolioEvidence:
+    from forven.engine_provenance import artifact_data_fingerprint
+    from forven.result_artifacts import result_artifact_candidate_ids
+    from forven.scored_artifacts import verified_files
+    from forven.strategies.live_revalidation import _check_scored_window, validated_contract
+    from forven.transition_evidence import confirmation_metrics, result_object
+
+    sid = row["id"]
     metrics = confirmation_metrics(result)
     config = result_object(result["config_json"])
     if not metrics or not config or result_object(row.get("params")) is None:
@@ -153,7 +162,6 @@ def _resolve_evidence(
     if stem != rid:
         raise ValueError("ambiguous_artifact_name")
     files = verified_files(sid, result, config, metrics, binding)
-    root = repo_results_dir()
     revision = hashlib.sha256(json.dumps(dict(result), sort_keys=True).encode()).hexdigest()
     return PortfolioEvidence(
         result_id=rid, revision=revision, source_identity=contract["execution_identity"],
@@ -168,6 +176,7 @@ def _resolve_evidence(
 
 def _find_strategy_artifacts(
     conn: sqlite3.Connection, strategy_ids: Sequence[str], *, rejected: dict[str, str] | None = None,
+    paper_candidate: str | None = None,
 ) -> dict[str, PortfolioEvidence]:
     ids = sorted(set(strategy_ids))
     if not ids:
@@ -178,6 +187,11 @@ def _find_strategy_artifacts(
     for row in rows:
         sid = row["id"]
         try:
+            if paper_candidate and paper_candidate != sid:
+                replayed = peer_replays.comparison(conn, dict(row))
+                if replayed is not None:
+                    evidence[sid] = replayed
+                    continue
             evidence[sid] = _resolve_evidence(conn, dict(row), profile)
         except (ValueError, KeyError, TypeError, IndexError, OverflowError) as exc:
             if rejected is not None:
@@ -211,6 +225,29 @@ def _scored_sources(item: PortfolioEvidence) -> tuple[FileRevision, ...]:
     if "trades_is" in files:
         sources.append(FileRevision.inspect(item["in_sample_path"], files["trades_is"]))
     return tuple(sources)
+
+
+def _check_original(row: dict, original: sqlite3.Row, old: dict, cfg: dict) -> None:
+    from forven.strategies.live_revalidation import _check_report_identity, _check_scored_window
+
+    _check_report_identity(row, original, old, admission=None, require_fresh=False)
+    _check_scored_window(original, cfg, json.loads(original["metrics_json"]), require_dates=True)
+
+
+peer_replays = PeerReplay(_check_original, _portfolio_item, _scored_sources)
+
+
+def peer_snapshot(conn: sqlite3.Connection) -> tuple[set[str], dict[str, str]]:
+    """One verification per cohort per sweep. A change only authorizes another normal gate check."""
+    ids = _peer_ids(conn, "")
+    evidence = _find_strategy_artifacts(conn, ids, paper_candidate="*")
+    revisions = {}
+    for sid, item in evidence.items():
+        try:
+            revisions[sid] = _projection_revision(item, _scored_sources(item))
+        except (OSError, ValueError):
+            continue
+    return set(ids), revisions
 
 
 def verified_quality_scores(conn: sqlite3.Connection, ids: Sequence[str]) -> dict[str, float]:
@@ -317,7 +354,9 @@ def _build_cohort_bundle(
     }
     try:
         with (nullcontext(read_conn) if read_conn is not None else get_db()) as conn:
-            evidence = _find_strategy_artifacts(conn, ids, rejected=bundle["reasons"])
+            evidence = _find_strategy_artifacts(
+                conn, ids, rejected=bundle["reasons"], paper_candidate=candidate if not sizing else None,
+            )
     except Exception:
         log.exception("Portfolio cohort lookup failed")
         bundle["errors"]["cohort"] = "lookup_failed"
@@ -694,7 +733,7 @@ def paper_comparison_current(
             return not candidate["files"] or _projection_revision(
                 candidate, _scored_sources(candidate),
             ) == receipt["projection_revisions"].get(strategy_id)
-        current = _find_strategy_artifacts(conn, peers)
+        current = _find_strategy_artifacts(conn, peers, paper_candidate=strategy_id)
         if len(current) != len(peers):
             return False
         # Reuse the validated revision for the candidate's curve as well.

@@ -13,7 +13,7 @@ from uuid import uuid4
 
 from filelock import Timeout
 
-from forven.storage_archive import codec, snapshot, store
+from forven.storage_archive import MAX_UPGRADE_BACKUP_SECONDS, codec, snapshot, store
 from forven.storage_archive.codec import ArchiveError
 
 log = logging.getLogger(__name__)
@@ -25,6 +25,20 @@ _FAILED = "Remote database backup failed. Check the archive connection, free spa
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _backup_timeout(reason: str, source: Path) -> float:
+    """Allow verification of large pre-upgrade archives outside the scheduled job budget."""
+    if reason != "pre-migration":
+        return _TIMEOUT
+    try:
+        size = source.lstat().st_size
+    except OSError:
+        # The snapshot reader will report a missing or unreadable source.
+        return _TIMEOUT
+    # The reader checks the full database, then the archive is read back.
+    # Budget nine minutes per 3 GiB, retaining a hard upper bound on startup.
+    return min(MAX_UPGRADE_BACKUP_SECONDS, _TIMEOUT * max(1.0, size / (3 * 1024**3)))
 
 
 def status(profile: store.ArchiveStore, settings: dict) -> dict | None:
@@ -132,7 +146,7 @@ def create(
     reserve: int,
 ) -> Path:
     """Fail closed. A remote failure never starts local pruning or a local copy."""
-    deadline = time.monotonic() + _TIMEOUT
+    deadline = time.monotonic() + _backup_timeout(reason, source)
     lock = profile.job_lock()
     result: Future[tuple[Path, codec.Receipt, int]] = Future()
 

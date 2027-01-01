@@ -126,6 +126,8 @@ def _check_window(report: sqlite3.Row) -> None:
 
 def original(conn: sqlite3.Connection, sid: str) -> tuple[dict, dict, sqlite3.Row]:
     grant, row, admission = access.admission_record(conn, sid)
+    if hold := access.increase_hold(conn, sid):
+        raise live.ReviewEvidenceError(hold)
     prior = live.accepted_live_baseline(conn, row)
     _, _, previous = scanner_execution_bindings(row, read_conn=conn, include_exit_settings=True)
     latest = conn.execute(

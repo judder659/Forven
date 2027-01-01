@@ -33,6 +33,7 @@
 	let rows: CatalogRow[] = [];
 	let totalSeries = 0;
 	let jobs: DataJob[] = [];
+	let jobsUnavailable = false;
 	let selectedSymbols = new Set<string>(
 		STARTER_COINS.filter((c) => c.defaultSelected).map((c) => c.symbol),
 	);
@@ -56,7 +57,11 @@
 	})();
 
 	$: existingSymbolSet = new Set(rows.map((r) => r.symbol.toUpperCase()));
-	$: hasAllCoreStarters = ['BTC-USDT', 'ETH-USDT', 'SOL-USDT'].every((s) => existingSymbolSet.has(s));
+	$: storedStarterMarkets = new Set(rows.filter((row) => row.venue === 'canonical' && row.rows > 0)
+		.map((row) => `${row.symbol}:${row.timeframe}`));
+	$: hasAllCoreStarters = STARTER_COINS.filter((coin) => coin.defaultSelected).every(
+		(coin) => STARTER_TIMEFRAMES.every((timeframe) => storedStarterMarkets.has(`${coin.symbol}:${timeframe}`)),
+	);
 
 	function stopPoll(): void {
 		if (pollTimer !== null) {
@@ -80,24 +85,26 @@
 			loadError = null;
 		}
 		try {
-			const [catalog, jobList] = await Promise.all([
+			const [catalog, jobList] = await Promise.allSettled([
 				getCatalog({ stream: ['ohlcv'], state: ['fresh', 'late', 'breach', 'frozen'], limit: 100 }),
 				listJobs({ kind: ['download'], limit: 12 }),
 			]);
 			if (disposed) return;
-			loadError = null;
-			rows = catalog?.rows ?? [];
-			totalSeries = typeof catalog?.total === 'number' ? catalog.total : rows.length;
-			jobs = jobList?.jobs ?? [];
-			onStatusChange(totalSeries);
+			if (catalog.status === 'fulfilled') {
+				loadError = null;
+				rows = catalog.value.rows ?? [];
+				totalSeries = typeof catalog.value.total === 'number' ? catalog.value.total : rows.length;
+				onStatusChange(totalSeries);
+			} else {
+				loadError = catalog.reason instanceof Error ? catalog.reason.message : 'Could not check local market data right now.';
+			}
+			jobsUnavailable = jobList.status === 'rejected';
+			if (jobList.status === 'fulfilled') jobs = jobList.value.jobs ?? [];
 			if (jobs.some((j) => j.status === 'running' || j.status === 'queued')) {
 				ensurePolling();
 			} else {
 				stopPoll();
 			}
-		} catch (err) {
-			if (disposed) return;
-			loadError = err instanceof Error ? err.message : 'Could not check local market data right now.';
 		} finally {
 			refreshing = false;
 			loading = false;
@@ -196,6 +203,12 @@
 			<button type="button" class="terminal-button text-xs" data-testid="catalog-retry" on:click={() => refreshData()}>Retry</button>
 		</div>
 	{:else}
+		{#if jobsUnavailable}
+			<p class="text-xs text-amber-300" role="status">
+				Recent download status is unavailable.
+				<button type="button" class="underline" on:click={() => refreshData(true)}>Retry job status</button>
+			</p>
+		{/if}
 		{#if totalSeries > 0}
 			<div class="rounded-lg border border-emerald-500/30 bg-emerald-500/[0.05] p-4 space-y-3" data-testid="data-existing-summary">
 				<div class="flex flex-wrap items-center justify-between gap-2">

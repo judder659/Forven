@@ -316,9 +316,12 @@ def test_history_extend_job_specific_series_and_streams(client, env, fake_bv):
     assert bad.status_code == 400
 
 
-def test_history_extend_cancel_between_symbols_and_old_status(client, env, fake_bv):
+@pytest.mark.parametrize("symbols", [("AAA-USDT",), ("AAA-USDT", "BBB-USDT", "CCC-USDT")])
+def test_history_extend_cancel_between_symbols_and_old_status(
+    client: TestClient, env: Path, fake_bv: tuple, symbols: tuple[str, ...],
+) -> None:
     calls, hooks = fake_bv
-    for sym in ("AAA-USDT", "BBB-USDT", "CCC-USDT"):
+    for sym in symbols:
         _series(env, sym)
     started, release = threading.Event(), threading.Event()
 
@@ -338,7 +341,7 @@ def test_history_extend_cancel_between_symbols_and_old_status(client, env, fake_
         assert started.wait(5)
         status = client.get("/api/data/backfill/status").json()
         assert status["running"] is True
-        assert status["progress"] == {"done": 0, "total": 3, "current_symbol": "AAA-USDT"}
+        assert status["progress"] == {"done": 0, "total": len(symbols), "current_symbol": "AAA-USDT"}
         assert client.post("/api/data/backfill").status_code == 409  # one at a time (old contract)
         assert client.post("/api/data/backfill/cancel").json()["status"] == "cancelling"
         assert client.get("/api/data/backfill/status").json()["cancel_requested"] is True
@@ -384,6 +387,11 @@ def test_history_extend_refuses_to_start_when_disk_is_low(client, env, fake_bv, 
     job = client.post("/api/data/history/extend", json={}).json()["job"]
     done = _wait(job)
     assert done["status"] == "failed" and done["error"]["code"] == "disk_full"
+
+    cleared = client.post("/api/data/jobs/clear-failed", params={"routine": "false"})
+    assert cleared.status_code == 200 and cleared.json()["deleted"] == 1
+    remaining = client.get("/api/data/jobs", params={"status": "failed"}).json()["jobs"]
+    assert remaining == []
 
 
 # ---------------------------------------------------------------- universe seed
@@ -690,6 +698,51 @@ def test_expired_trash_is_purged_automatically(env):
     result = storage.purge_expired_trash(now=time.time() + 8 * DAY)
     assert result["purged"] == 1 and result["ids"] == [item["id"]]
     assert storage.list_trash()["items"] == []
+
+
+@pytest.mark.parametrize("operation", ["delete", "restore"])
+def test_trash_can_restore_a_series_after_an_interrupted_move(
+    client: TestClient, env: Path, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    cold = _series(env, "BTC-USDT", tail=5)
+    tail = data_mod.tail_path("BTC-USDT", "1h")
+    original = {path: path.read_bytes() for path in (cold, tail)}
+    replace = storage._replace
+
+    def crash_before_second_move(source: Path, destination: Path) -> None:
+        if source.name == tail.name:
+            raise SystemExit("simulated termination before the tail rename")
+        replace(source, destination)
+
+    if operation == "restore":
+        item = data_mod.trash_dataset("BTC-USDT", "1h")
+    with monkeypatch.context() as crash:
+        crash.setattr(storage, "_replace", crash_before_second_move)
+        with pytest.raises(SystemExit):
+            if operation == "delete":
+                data_mod.trash_dataset("BTC-USDT", "1h")
+            else:
+                storage.restore_trash(item["id"])
+
+    (remaining,) = client.get("/api/data/trash").json()["items"]
+    restored = client.post(f"/api/data/trash/{remaining['id']}/restore")
+    assert restored.status_code == 200, restored.text
+    assert remaining["bytes"] == len(original[cold if operation == "delete" else tail])
+    assert {path: path.read_bytes() for path in original} == original
+    assert client.get("/api/data/trash").json()["items"] == []
+
+
+def test_trash_restore_reports_missing_payload_and_keeps_remaining_files(client: TestClient, env: Path) -> None:
+    cold = _series(env, "BTC-USDT", tail=5)
+    tail = data_mod.tail_path("BTC-USDT", "1h")
+    item = data_mod.trash_dataset("BTC-USDT", "1h")
+    payload = storage.trash_root(env) / item["id"] / storage._PAYLOAD
+    (payload / tail.relative_to(env)).unlink()
+
+    restored = client.post(f"/api/data/trash/{item['id']}/restore")
+    assert restored.status_code == 409, restored.text
+    assert "missing" in restored.json()["detail"]["message"]
+    assert (payload / cold.relative_to(env)).exists() and not cold.exists()
 
 
 def test_reclaim_dedupes_on_the_selection_not_the_kind(client, messy_lake, monkeypatch):
@@ -1072,11 +1125,10 @@ def test_old_activity_endpoint_keeps_its_shape(client, log_feed):
 # ---------------------------------------------------------------- startup
 
 
-def test_startup_maintenance_recovers_prunes_and_purges(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_startup_maintenance_recovers_prunes_and_purges(env: Path) -> None:
     from forven.api_domains.data_ops import run_startup_maintenance
     from forven.db import get_db
 
-    monkeypatch.setattr(jobs, "_now_iso", lambda: "2027-01-01T12:00:00Z")
     with get_db() as conn:
         for job_id, status, created in (("dj-q", "queued", "2026-09-28T00:00:00Z"), ("dj-r", "running", "2026-09-28T00:00:00Z"),
                                          ("dj-ancient", "succeeded", "2020-01-01T00:00:00Z")):

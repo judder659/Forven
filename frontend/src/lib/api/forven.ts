@@ -850,6 +850,7 @@ export interface ForvenModelPolicyResponse {
 	provider_priority: string[];
 	default_models: Record<string, string>;
 	fallback_chains: Record<string, ForvenModelPolicyFallbackEntry[]>;
+	skeptic?: ForvenModelPolicyFallbackEntry;
 }
 
 /**
@@ -866,6 +867,7 @@ export interface ForvenModelPolicyUpdatePayload {
 	provider_priority?: string[];
 	default_models?: Record<string, string>;
 	fallback_chains?: Record<string, ForvenModelPolicyFallbackEntry[]>;
+	skeptic?: ForvenModelPolicyFallbackEntry;
 }
 
 export interface ForvenAgentTerminalResponse {
@@ -959,6 +961,7 @@ export interface ManualExchangeReconcileResponse {
 
 export interface ForvenNotification {
 	id: number;
+	ack_token?: string;
 	group_key: string;
 	event_type: string;
 	severity: 'info' | 'warn' | 'fail' | 'critical' | string;
@@ -1023,6 +1026,7 @@ export interface NotificationRepairTaskSummary {
 
 export interface NotificationFeedResponse {
 	items: ForvenNotification[];
+	notification_scope?: string;
 	stats: NotificationFeedStats;
 	preferences: NotificationPreferences;
 }
@@ -1044,6 +1048,7 @@ export interface NotificationGroupPagination {
 
 export interface NotificationGroupedResponse {
 	groups: NotificationGroup[];
+	notification_scope?: string;
 	pagination: NotificationGroupPagination;
 	stats: NotificationFeedStats;
 	preferences: NotificationPreferences;
@@ -1261,8 +1266,8 @@ export async function processAgentTaskQueues(
 
 export async function updateForvenSchedulerJob(
 	jobId: string | number,
-	scheduleType: string,
-	scheduleExpr: string,
+	scheduleType?: string,
+	scheduleExpr?: string,
 	enabled?: boolean
 ): Promise<{ ok: boolean; error?: string }> {
 	return fetchApi(`/scheduler/${jobId}`, {
@@ -1495,16 +1500,20 @@ export async function getNotificationFeedGrouped(params: {
 	return fetchApi(`/notifications/grouped${query ? `?${query}` : ''}`);
 }
 
-export async function acknowledgeNotification(notificationId: number): Promise<{ ok: boolean; item: ForvenNotification }> {
-	return fetchApi(`/notifications/${notificationId}/acknowledge`, { method: 'POST' });
+export async function acknowledgeNotification(
+	notificationId: number, expectedAckToken?: string,
+): Promise<{ ok: boolean; item: ForvenNotification }> {
+	const query = expectedAckToken === undefined ? '' : '?' + new URLSearchParams({ expected_ack_token: expectedAckToken });
+	return fetchApi(`/notifications/${notificationId}/acknowledge${query}`, { method: 'POST' });
 }
 
 export async function acknowledgeNotifications(
 	notificationIds: number[],
+	expectedAckTokens?: Record<number, string>,
 ): Promise<NotificationBulkAcknowledgeResponse> {
 	return fetchApi('/notifications/acknowledge-all', {
 		method: 'POST',
-		body: JSON.stringify({ ids: notificationIds }),
+		body: JSON.stringify({ ids: notificationIds, expected_ack_tokens: expectedAckTokens }),
 	});
 }
 
@@ -1597,10 +1606,13 @@ export async function getSystemMode(): Promise<SystemModeResponse> {
 	return fetchApi('/system/mode');
 }
 
-export async function setSystemMode(mode: SystemMode): Promise<SystemModeResponse> {
+export async function setSystemMode(
+	mode: SystemMode,
+	reviewed?: Pick<SystemModeResponse, 'system_mode' | 'system_mode_at'>,
+): Promise<SystemModeResponse> {
 	return fetchApi('/system/mode', {
 		method: 'POST',
-		body: JSON.stringify({ mode }),
+		body: JSON.stringify({ mode, reviewed }),
 	});
 }
 
@@ -2470,7 +2482,7 @@ export interface ForvenSettings {
 	hyperliquid_wallet: string;
 	hyperliquid_api_address: string;
 	hyperliquid_has_key: boolean;
-	hyperliquid_testnet: boolean;
+	hyperliquid_testnet: boolean | null;
 	// Enforced risk keys (exchange/risk.py reads these); the legacy twins below
 	// are kept in sync by the backend risk-section writer.
 	max_risk_per_trade_pct: number;
@@ -2584,7 +2596,9 @@ export async function getSettings(): Promise<ForvenSettings> {
 	return fetchApi('/settings');
 }
 
-export async function updateSettingsSection(section: string, data: Record<string, unknown>): Promise<{ status: string }> {
+export async function updateSettingsSection(
+	section: string, data: Record<string, unknown>,
+): Promise<{ status?: string; created_at?: string; updated_at?: string }> {
 	if (section === 'api-keys') {
 		const key = data.polygon;
 		if (Object.keys(data).length !== 1 || typeof key !== 'string' || !key.trim()) {

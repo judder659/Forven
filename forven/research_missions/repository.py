@@ -2,39 +2,18 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 from typing import Any
 from uuid import uuid4
 
-from forven.research_missions.models import MissionError, OPERATOR, TERMINAL
-
-
-MISSIONS = """SELECT m.*, COALESCE(s.schema_version,1) AS schema_version,
-                     COALESCE(s.subject,'strategy') AS subject, s.study_json
-              FROM research_missions m LEFT JOIN research_studies s ON m.id=s.mission_id """
+from forven.research_missions import events, policy
+from forven.research_missions.journal import MISSIONS as MISSIONS, digest as digest, encode, get
+from forven.research_missions.models import MissionError, TERMINAL
 
 
 def new_id() -> str:
     return uuid4().hex
-
-
-def encode(value: object) -> str:
-    return json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":"))
-
-
-def digest(value: object) -> str:
-    return hashlib.sha256(encode(value).encode()).hexdigest()
-
-
-def get(conn: sqlite3.Connection, mission_id: str) -> sqlite3.Row:
-    row = conn.execute(
-        MISSIONS + "WHERE m.id=? AND m.owner=?", (mission_id, OPERATOR),
-    ).fetchone()
-    if row is None:
-        raise MissionError("Mission not found in this profile.", 404)
-    return row
 
 
 def latest(conn: sqlite3.Connection, mission_id: str) -> sqlite3.Row | None:
@@ -74,15 +53,14 @@ def event(
     actor: str = "worker", command_id: str | None = None, prior: str | None = None,
     reason: str | None = None, payload: dict[str, Any] | None = None,
 ) -> None:
-    mission = get(conn, mission_id)
-    if prior is None and action != "create":
-        prior = mission["state"]
-    conn.execute(
-        """INSERT INTO research_events(mission_id,actor,action,command_id,version,from_state,to_state,
-                reason,payload_json,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        (mission_id, actor, action, command_id, mission["version"], prior, mission["state"],
-         reason, json.dumps(payload or {}, ensure_ascii=False, allow_nan=False, sort_keys=True), timestamp),
-    )
+    events.record(conn, mission_id, action, timestamp, actor=actor, command_id=command_id, prior=prior,
+                  reason=reason, payload=payload, shadow_enabled=policy.shadow_enabled)
+
+
+def capture(conn: sqlite3.Connection, source: str, inserted: sqlite3.Cursor) -> None:
+    """Capture only a new insert. A no-op conflict leaves lastrowid unchanged."""
+    if inserted.rowcount and policy.shadow_enabled():
+        events.capture(conn, source, inserted.lastrowid)
 
 
 def change(

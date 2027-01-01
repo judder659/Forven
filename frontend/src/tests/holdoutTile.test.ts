@@ -158,6 +158,23 @@ describe('HoldoutTile', () => {
 		expect(api.submitHoldout).toHaveBeenCalledTimes(1);
 	});
 
+	it('requires status verification after an accepted one-shot submission loses its follow-up read', async () => {
+		api.getHoldoutSummary.mockResolvedValueOnce({ enabled: true, state: 'missing' })
+			.mockRejectedValueOnce(new Error('Status unavailable'))
+			.mockResolvedValueOnce({ enabled: true, state: 'pass' });
+		api.submitHoldout.mockResolvedValueOnce({ status: 'queued' });
+		app = mount(HoldoutTile, { target, props: { strategyId: 'S6' } });
+		await settle();
+		target.querySelector<HTMLButtonElement>('[data-testid="holdout-run"]')?.click();
+		await settle();
+		expect(target.querySelector('[data-testid="holdout-run"]')).toBeNull();
+		expect(target.querySelector('[role="alert"]')?.textContent).toContain('Status unavailable');
+		target.querySelector<HTMLButtonElement>('[role="alert"] button')?.click();
+		await settle();
+		expect(target.textContent).toContain('PASSED');
+		expect(api.submitHoldout).toHaveBeenCalledExactlyOnceWith('S6');
+	});
+
 	it('checks only an active running test and stops after a verdict', async () => {
 		vi.useFakeTimers();
 		try {

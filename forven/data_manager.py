@@ -423,8 +423,17 @@ def _save_stream_parquet(df: pd.DataFrame, path: Path, stream: str, symbol: str)
     try:
         table = frame_to_arrow(df)
         meta = dict(table.schema.metadata or {})
+        # This writer is shared with the global feeds. A futures venue on
+        # their footers would misattribute the observations in evidence.
+        provider = {
+            "dvol": b"deribit",
+            "fear_greed": b"alternative.me",
+            "btc_dominance": b"coingecko",
+        }.get(stream, b"yfinance" if stream.startswith("macro_") else b"binanceusdm")
+        if stream == "dvol":
+            meta[b"forven_market"] = b"index"
         meta.update({
-            b"forven_source": b"binanceusdm",
+            b"forven_source": provider,
             b"forven_stream": stream.encode(),
             b"forven_symbol": symbol.encode(),
             b"forven_updated_at": _now_iso().encode(),
@@ -711,6 +720,14 @@ def _last_timestamp(df: pd.DataFrame | None) -> int | None:
 
 _stream_locks_guard = threading.Lock()
 _stream_locks: "weakref.WeakValueDictionary[str, threading.Lock]" = weakref.WeakValueDictionary()
+
+
+def _history_lock_key(stream: str, symbol: str, timeframe: str) -> str:
+    """Archive writers share the same locks as the incremental collectors."""
+    if stream == "oi":
+        return f"oi::{symbol}::{timeframe}"
+    prefix = {"long_short_ratio": "lsr", "taker_volume": "taker"}.get(stream, stream)
+    return f"{prefix}::{symbol}"
 
 
 def _get_stream_lock(key: str) -> threading.Lock:
@@ -1918,15 +1935,14 @@ class DataManager:
         stream: str,
         timeframe: str = "1h",
     ) -> bool:
-        """Return True if there is more than 30 days of history to fetch from BV."""
+        """Check for earlier monthly archives, including short months like February."""
         bv_start = bv_client.probe_start_date(bv_symbol, stream, timeframe=timeframe)
         if bv_start is None:
             return False
         if oldest_ts is None:
             return True  # no local data at all
-        bv_start_dt = datetime(bv_start[0], bv_start[1], 1, tzinfo=timezone.utc)
-        gap_days = (oldest_ts.to_pydatetime().replace(tzinfo=timezone.utc) - bv_start_dt).days
-        return gap_days > 30
+        oldest = pd.to_datetime(oldest_ts, utc=True)
+        return (oldest.year, oldest.month) > bv_start
 
     def _backfill_ohlcv(self, fs_sym: str, bv_symbol: str, *, timeframes=None) -> dict:
         """``timeframes`` limits the stored series extended (None = all)."""
@@ -1953,7 +1969,7 @@ class DataManager:
                 log.info("BV backfill OHLCV %s/%s: +%d rows", fs_sym, tf, added)
             except Exception as exc:
                 log.warning("BV OHLCV backfill failed for %s/%s: %s", fs_sym, tf, exc)
-                out[f"ohlcv:{tf}_error"] = str(exc)
+                out[f"ohlcv:{tf}_error"] = str(exc).strip() or type(exc).__name__
         return out
 
     @staticmethod
@@ -2015,10 +2031,13 @@ class DataManager:
                 log.info("BV backfill funding %s: skipped (%s)", fs_sym, skip_reason)
         except Exception as exc:
             log.warning("BV funding backfill failed for %s: %s", fs_sym, exc)
-            out["funding_error"] = str(exc)
+            out["funding_error"] = str(exc).strip() or type(exc).__name__
         return out
 
-    def _backfill_metrics(self, fs_sym: str, bv_symbol: str, *, days_bound: int | None = None) -> dict:
+    def _backfill_metrics(
+        self, fs_sym: str, bv_symbol: str, *, days_bound: int | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> dict:
         """Deep-backfill OI + long/short ratio + taker ratio from BV daily
         metrics files in ONE pass (each daily zip carries all three; the legacy
         _backfill_oi re-downloaded it per timeframe and discarded the ratios)."""
@@ -2034,6 +2053,7 @@ class DataManager:
                 save_fn=_save_stream_parquet,
                 load_fn=_load_stream_parquet,
                 days_bound=days_bound,
+                cancel_event=cancel_event,
             )
             for stream_name, rows in (added or {}).items():
                 out[f"metrics:{stream_name}"] = rows
@@ -2041,7 +2061,7 @@ class DataManager:
                     log.info("BV metrics backfill %s %s: +%d rows", fs_sym, stream_name, rows)
         except Exception as exc:
             log.warning("BV metrics backfill failed for %s: %s", fs_sym, exc)
-            out["metrics_error"] = str(exc)
+            out["metrics_error"] = str(exc).strip() or type(exc).__name__
         return out
 
     def _backfill_basis(self, fs_sym: str, bv_symbol: str) -> dict:
@@ -2066,7 +2086,7 @@ class DataManager:
                 log.info("BV backfill basis %s: +%d rows", fs_sym, added)
         except Exception as exc:
             log.warning("BV basis backfill failed for %s: %s", fs_sym, exc)
-            out["basis_error"] = str(exc)
+            out["basis_error"] = str(exc).strip() or type(exc).__name__
         return out
 
     def _backfill_oi(self, fs_sym: str, bv_symbol: str) -> dict:
@@ -2093,7 +2113,7 @@ class DataManager:
                 log.info("BV backfill OI %s/%s: +%d rows", fs_sym, tf, added)
             except Exception as exc:
                 log.warning("BV OI backfill failed for %s/%s: %s", fs_sym, tf, exc)
-                out[f"oi:{tf}_error"] = str(exc)
+                out[f"oi:{tf}_error"] = str(exc).strip() or type(exc).__name__
         return out
 
     def backfill_symbols(self) -> list[str]:
@@ -2156,9 +2176,11 @@ class DataManager:
             if "funding" in streams:
                 summary[fs_sym].update(self._backfill_funding(fs_sym, bv_symbol))
             if "oi" in streams or "metrics" in streams:
-                summary[fs_sym].update(self._backfill_metrics(fs_sym, bv_symbol))
+                summary[fs_sym].update(self._backfill_metrics(fs_sym, bv_symbol, cancel_event=cancel_event))
             if "basis" in streams:
                 summary[fs_sym].update(self._backfill_basis(fs_sym, bv_symbol))
+        if cancel_event is not None and cancel_event.is_set():
+            summary["cancelled"] = True
         return summary
 
     def _check_and_backfill(self) -> None:

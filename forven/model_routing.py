@@ -181,6 +181,10 @@ _DEFAULT_MODEL_ROUTING = {
         ],
     },
     "auxiliary": copy.deepcopy(_DEFAULT_AUXILIARY_ROUTING),
+    "skeptic": {
+        "provider": "openai",
+        "model_id": "gpt-6.2-sol",
+    },
 }
 
 
@@ -366,6 +370,13 @@ def _coerce_model_routing(raw: object) -> dict:
                 continue
             base["auxiliary"][task_kind] = coerced
 
+    raw_skeptic = raw.get("skeptic")
+    if isinstance(raw_skeptic, dict):
+        skeptic_provider = _coerce_provider(raw_skeptic.get("provider"))
+        skeptic_model = _coerce_model_for_provider(skeptic_provider, raw_skeptic.get("model_id"))
+        if skeptic_provider and skeptic_model:
+            base["skeptic"] = {"provider": skeptic_provider, "model_id": skeptic_model}
+
     return base
 
 
@@ -487,6 +498,15 @@ def patch_model_policy(updates: dict) -> dict:
             policy["provider_priority"] = priority
         policy["default_models"].update(defaults)
         policy["fallback_chains"].update(updates.get("fallback_chains") or {})
+        if "skeptic" in updates and updates["skeptic"] is not None:
+            raw_skeptic = updates["skeptic"]
+            if not isinstance(raw_skeptic, dict):
+                raise ValueError("Choose a supported Skeptic provider and model together.")
+            skeptic_provider = _coerce_provider(raw_skeptic.get("provider"))
+            skeptic_model = _coerce_model_for_provider(skeptic_provider, raw_skeptic.get("model_id"))
+            if not skeptic_provider or not skeptic_model:
+                raise ValueError("Choose a supported Skeptic provider and model together.")
+            policy["skeptic"] = {"provider": skeptic_provider, "model_id": skeptic_model}
 
     policy, _ = edit_model_routing(apply)
     return policy
@@ -514,6 +534,19 @@ def get_primary_provider_model() -> tuple[str, str]:
             return provider, model_id
 
     return "openai", _DEFAULT_MODEL_ROUTING["default_models"]["openai"]
+
+
+def saved_brain_selection(
+    provider: str | None, model_id: str | None, primary: Callable[[], tuple[str, str]],
+) -> tuple[str, str]:
+    """Prefer Brain's own choice. The caller supplies a snapshot-appropriate global fallback."""
+    from forven.ai import normalize_provider_and_model
+
+    provider = str(provider or "").strip()
+    model_id = str(model_id or "").strip()
+    if provider or model_id:
+        return normalize_provider_and_model(provider or None, model_id)
+    return normalize_provider_and_model(*primary())
 
 
 def _provider_has_credentials(provider: str) -> bool:
@@ -657,6 +690,33 @@ def get_auxiliary_routing(task_kind: str) -> dict[str, str | None]:
         for entry in (policy.get("fallback_chains") or {}).get(f"aux:{task_kind}", [])
         if isinstance(entry, dict) and entry.get("provider") and entry.get("model_id")
     ]
+    return resolved
+
+
+def get_skeptic_route() -> tuple[str, str]:
+    """Return the configured ``(provider, model_id)`` for Independent review (Skeptic)."""
+    policy = get_model_routing()
+    entry = policy.get("skeptic") if isinstance(policy.get("skeptic"), dict) else {}
+    provider = _coerce_provider(entry.get("provider"))
+    model_id = _coerce_model_for_provider(provider, entry.get("model_id"))
+    if provider and model_id:
+        return provider, model_id
+    default = _DEFAULT_MODEL_ROUTING["skeptic"]
+    return str(default["provider"]), str(default["model_id"])
+
+
+def get_skeptic_fallback_chain() -> list[tuple[str, str]]:
+    """Return ordered fallback ``(provider, model_id)`` pairs configured for ``agent:@skeptic``."""
+    policy = get_model_routing()
+    raw = (policy.get("fallback_chains") or {}).get("agent:@skeptic", [])
+    resolved: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in raw:
+        coerced = _coerce_chain_entry(entry)
+        if not coerced or coerced in seen:
+            continue
+        seen.add(coerced)
+        resolved.append(coerced)
     return resolved
 
 

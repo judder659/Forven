@@ -280,14 +280,25 @@ def execution_check(strategy_id: str) -> dict[str, Any]:
         binding, error = contract_module.execution_binding(row, read_conn=conn)
         candidates = []
         if live and live_revalidation.retained_review_required(conn, strategy_id):
+            binding_error = error
             if error is None:
                 from forven.portfolio.pool_access import permission
 
                 try:
                     permission(conn, strategy_id)
-                except (ValueError, KeyError, TypeError, ArithmeticError):
+                except ValueError as exc:
+                    # These are admission holds from paper_integrity.increase_hold.
+                    # A replay cannot clear them, even with a current binding.
+                    code, separator, detail = str(exc).partition(" · ")
+                    if separator and code in {
+                        "missing_home_evidence", "unresolved_home_evidence", "nonpositive_home", "market_changed",
+                    }:
+                        error = f"Shared-pool approval held. {detail}"
+                    else:
+                        error = "The retained shared-pool approval is unavailable. Check the account and admission history."
+                except (KeyError, TypeError, ArithmeticError):
                     error = "The retained shared-pool approval is unavailable. Check the account and admission history."
-            if error is not None:
+            if binding_error is not None:
                 base["candidate_block"] = live_revalidation.RETAINED_REVIEW
                 base["pool_review"] = True
         elif live and error is not None:

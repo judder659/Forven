@@ -19,7 +19,7 @@ const session = {
 function close(strategy_id: string, day: string, net_pnl_usd: number | null) {
 	return { strategy_id, status: 'CLOSED', closed_at: day + 'T12:00:00Z', net_pnl_usd } as DeskFill;
 }
-function rows(fills: DeskFill[] = [], overrides = {}, prices = { ETH: 40 }) {
+function rows(fills: DeskFill[] = [], overrides = {}, prices: Record<string, number> = { BTC: 100, ETH: 40 }) {
 	return buildRows({
 		mode: 'live', fleet: null, prices, stats: statsByStrategy(fills), now: Date.now(),
 		sessions: [
@@ -30,6 +30,26 @@ function rows(fills: DeskFill[] = [], overrides = {}, prices = { ETH: 40 }) {
 }
 
 afterEach(cleanup);
+
+it('combines reconstructed closes and current open legs once, keeping the account curve verified', () => {
+	const fill: DeskFill = {
+		...close('S00001', '2026-10-02', null), measurement_status: 'unavailable', opened_at: '2026-10-01T12:00:00Z',
+		reconstruction: { method: 'shared', exit_price: 17, gross_usd: -2.9, fees_usd: 0.12,
+			funding_credit_usd: 0.02, exit_time_ms: Date.parse('2026-10-02T12:00:00Z'), daily_allocation: true, estimated_pnl_usd: -3 },
+	};
+	const data = rows([fill, close('S00002', '2026-10-02', 25)]);
+	const row = data[0];
+	expect(strategyValue(row, 'open')).toBe(26);
+	expect(strategyValue(row, 'total')).toBe(23);
+	expect(strategyValue(row, 'drawdown')).toBe(3);
+	expect(row.display?.perf.curve.map(point => point.value)).toEqual([0, -3, 23]);
+	expect(rankedRows(data, 'total', false)[0].sid).toBe(row.sid);
+	expect(realizedCurve(data)).toEqual([]);
+	const missingMark = rows([fill], {}, { ETH: 0 })[0];
+	expect(strategyValue(missingMark, 'total')).toBeNull();
+	expect(strategyValue(missingMark, 'drawdown')).toBeNull();
+	expect(strategyValue(missingMark, 'win')).toBe(0);
+});
 
 describe('portfolio risk', () => {
 	it('matches dashboard P&L per fill even when the snapshot repeats the wallet total', () => {

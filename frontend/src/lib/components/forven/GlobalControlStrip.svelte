@@ -77,10 +77,10 @@
 
 	function pausedManualSummary(counts: PausedManualCounts): string {
 		if (counts.total <= 0) {
-			return 'Manual mode pauses autonomous work. Trading has separate controls.';
+			return 'Manual mode pauses autonomous work, automatic scans and local stop checks. Open positions stay open.';
 		}
 		const pausedLabel = counts.total === 1 ? '1 queued run paused' : `${counts.total} queued runs paused`;
-		return `Manual mode — background work frozen (${pausedLabel}).`;
+		return `Manual mode. ${pausedLabel}. Automatic scans and local stop checks are paused.`;
 	}
 
 	$: current = $shellHealth === 'ready';

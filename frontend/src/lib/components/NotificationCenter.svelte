@@ -7,7 +7,9 @@
 		clearSnooze,
 		dismissAll,
 		dismissToast,
+		dismissingNotificationIds,
 		getSnoozeOptions,
+		hydrateBackendNotifications,
 		snoozeNotifications,
 		snoozeUntil,
 		toasts,
@@ -24,6 +26,7 @@
 	let pendingMute: ToastItem | null = null;
 	let undoMute: ToastItem | null = null;
 	let savingMute = false;
+	let dismissalError = '';
 	let muteButton: HTMLButtonElement;
 	let cancelMute: HTMLButtonElement;
 	let undoButton: HTMLButtonElement;
@@ -38,6 +41,7 @@
 
 	$: snoozeActive = $snoozeUntil > now;
 	$: count = $toasts.length;
+	$: if (pendingMute && !$toasts.some(item => item.id === pendingMute?.id)) pendingMute = null;
 	$: badgeLabel = count > 99 ? '99+' : String(count);
 	$: hasError = $toasts.some((t) => t.critical || t.type === 'error');
 	$: hasWarning = !hasError && $toasts.some((t) => t.type === 'warning');
@@ -50,7 +54,10 @@
 	function togglePanel() {
 		open = !open;
 		if (!open) closePanel();
-		else now = Date.now();
+		else {
+			now = Date.now();
+			void hydrateBackendNotifications();
+		}
 	}
 
 	function closePanel() {
@@ -64,12 +71,22 @@
 		if (t.href) void goto(t.href);
 	}
 
-	function dismiss(t: ToastItem) {
-		dismissToast(t.id);
+	async function dismiss(t: ToastItem) {
+		dismissalError = '';
+		try {
+			await dismissToast(t.id);
+		} catch (err) {
+			dismissalError = err instanceof Error ? err.message : 'Could not acknowledge this notification.';
+		}
 	}
 
-	function handleDismissAll() {
-		dismissAll();
+	async function handleDismissAll() {
+		dismissalError = '';
+		try {
+			await dismissAll();
+		} catch (err) {
+			dismissalError = err instanceof Error ? err.message : 'Could not acknowledge the notifications.';
+		}
 	}
 
 	function muteKey(t: ToastItem): string | null {
@@ -270,7 +287,8 @@
 						<button
 							type="button"
 							data-testid="dismiss-all-notifications"
-							class="rounded text-[11px] px-2 py-1 border border-sc-line2 text-sc-ink2 hover:bg-sc-panel2 hover:text-sc-ink transition-colors"
+							class="rounded text-[11px] px-2 py-1 border border-sc-line2 text-sc-ink2 hover:bg-sc-panel2 hover:text-sc-ink transition-colors disabled:opacity-50"
+							disabled={$dismissingNotificationIds.size > 0}
 							on:click={handleDismissAll}
 						>
 							Dismiss all
@@ -278,6 +296,10 @@
 					{/if}
 				</div>
 			</div>
+
+			{#if dismissalError}
+				<p class="m-0 border-b border-sc-line px-3 py-2 text-xs text-red-300" role="alert">{dismissalError}</p>
+			{/if}
 
 			{#if snoozeActive}
 				<div
@@ -368,7 +390,8 @@
 								<button
 									type="button"
 									aria-label="Dismiss notification"
-									class="text-sc-ink3 hover:text-sc-ink transition-colors p-1"
+									class="text-sc-ink3 hover:text-sc-ink transition-colors p-1 disabled:opacity-50"
+									disabled={t.backendId !== undefined && $dismissingNotificationIds.has(t.backendId)}
 									title="Dismiss"
 									on:click|stopPropagation={() => dismiss(t)}
 								>

@@ -222,7 +222,11 @@ def test_unlinked_idea_records_its_first_effect_and_refuses_blind_recovery(
             """SELECT COUNT(*) FROM agent_model_calls m JOIN agent_call_reservations r ON r.id=m.id
                WHERE r.task_id=? AND r.state='settled'""", (task["id"],),
         ).fetchone()[0] == 1
-    assert db.recover_dangling_runtime_tasks()["agent_failed"] == 1
+    assert db.recover_dangling_runtime_tasks()["agent_blocked"] == 1
+    with db.get_db() as conn:
+        row = conn.execute("SELECT status, error FROM agent_tasks WHERE id=?", (task["id"],)).fetchone()
+        assert row["status"] == "blocked" and "prior tool was interrupted" in row["error"]
+    assert load_execution(task["id"], DEV).checkpoint["inflight"] is True
     assert db.claim_pending_agent_tasks(DEV) == []
     assert strategy_creation.submit_idea(**request)["task_id"] == task["id"]
     assert len(transport.requests) == 1

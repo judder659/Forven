@@ -281,6 +281,49 @@ describe('/lab — the Forge', () => {
 		expect(target.textContent).toContain('S2 · The selected stage changed.');
 	});
 
+	it('keeps partial archive failures visible after refreshing the strategy rows', async () => {
+		apiMocks.batchTransitionStrategies.mockResolvedValueOnce({
+			ok: false, transitioned: ['S07681'], failed: [{ id: 'S07699', error: 'Strategy has an open position.' }],
+		});
+		app = mount(LabPage, { target });
+		await flush();
+		target.querySelector<HTMLInputElement>('input[aria-label="Select all strategies on this page"]')!.click();
+		await flush();
+		const archive = () => [...target.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === 'Archive')!;
+		archive().click();
+		await flush();
+		const dialog = target.querySelector('[role="dialog"]')!;
+		[...dialog.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Archive')!.click();
+		await vi.waitFor(() => expect(apiMocks.batchTransitionStrategies).toHaveBeenCalledTimes(1));
+		await flush(12);
+		expect(target.textContent).toContain('Archived 1 strategy. 1 failed.');
+		expect(target.querySelector('[role="alert"]')?.textContent).toContain('S07699: Strategy has an open position.');
+	});
+
+	it('archives confirmed strategies in batches supported by the server', async () => {
+		apiMocks.getForvenStrategiesQuery.mockImplementation(async ({ status }: { status: string }) =>
+			status === 'paper' ? Array.from({ length: 501 }, (_, i) => strategyRow(`S${i + 1}`, status)) : []);
+		apiMocks.batchTransitionStrategies
+			.mockImplementationOnce(async (ids) => ({ transitioned: ids, failed: [] }))
+			.mockRejectedValueOnce(new Error('Connection interrupted.'));
+		app = mount(LabPage, { target });
+		await flush();
+		target.querySelector<HTMLInputElement>('input[aria-label="Select all strategies on this page"]')!.click();
+		await flush();
+		const clickNamed = (container: Element, name: string) => [...container.querySelectorAll('button')]
+			.find((button) => button.textContent?.trim() === name)!.click();
+		clickNamed(target, 'Select all 501 matching');
+		await flush();
+		clickNamed(target, 'Archive');
+		await flush();
+		clickNamed(target.querySelector('[role="dialog"]')!, 'Archive');
+		await vi.waitFor(() => expect(apiMocks.batchTransitionStrategies).toHaveBeenCalledTimes(2));
+		await flush(12);
+		expect(apiMocks.batchTransitionStrategies.mock.calls.map(([ids]) => ids.length)).toEqual([500, 1]);
+		expect(target.textContent).toContain('Archived 500 strategies.');
+		expect(target.textContent).toContain('Archive paused after checking 500 of 501.');
+	});
+
 	it('reviews each shared-pool offer before batch confirmation and sends only the displayed terms', async () => {
 		const ids = ['S1', 'S2', 'S3'];
 		apiMocks.getForvenStrategiesQuery.mockImplementation(async ({ status }: { status: string }) =>

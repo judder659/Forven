@@ -11,19 +11,24 @@ from forven.util import requested_stage
 from forven.agent_context import experiment_review_active
 from forven.roster import is_experiment_review
 from forven.db import (
-    MISSION_TASK_SQL,
+    NON_TASK_DECISIONS,
+    PENDING_APPROVAL_SQL,
     ApprovalTransitionConflict,
     agent_task_is_mission,
     agent_task_is_retired,
+    approval_task_ref,
+    approval_task_row,
     create_pending_task,
     create_task_container,
     get_approval,
     get_db,
     get_db_immediate,
     insert_approval,
+    latest_task_approval,
     list_approvals,
     log_activity,
     mark_approval_auto_approved,
+    record_queue_reentry,
     reopen_approval_after_failed_apply,
     tool_outcome_unknown,
     unresolved_agent_call,
@@ -53,10 +58,6 @@ _DETHRONE_APPROVAL_TYPE = "strategy_dethrone_recommendation"
 _PROMOTION_APPROVAL_TYPE = "strategy_promotion_approval"
 _REGIME_CHAMPION_APPROVAL_TYPE = "regime_champion_promotion"
 _SKILL_UPDATE_APPROVAL_TYPE = "skill_update_proposal"
-_SPECIAL_DECISIONS = {
-    _PROMOTION_APPROVAL_TYPE, _DETHRONE_APPROVAL_TYPE, _SKILL_UPDATE_APPROVAL_TYPE,
-    _REGIME_CHAMPION_APPROVAL_TYPE,
-}
 _OPEN_REQUEST_STATES = ("pending", "pending_approval", "in_progress")
 _TASK_SUMMARY_COLUMNS = """
     id,
@@ -118,34 +119,18 @@ def _approval_payload(approval: Mapping[str, object]) -> dict[str, object]:
     return dict(payload) if isinstance(payload, dict) else {}
 
 
-def _approval_task_ref(approval: Mapping[str, object]) -> tuple[int | None, str | None]:
-    payload = _approval_payload(approval)
-    task_id_raw = payload.get("task_id")
-    task_display_raw = payload.get("task_display_id")
-    task_id: int | None = None
-    if isinstance(task_id_raw, int):
-        task_id = task_id_raw
-    else:
-        try:
-            task_id = int(task_id_raw) if task_id_raw is not None else None
-        except Exception:
-            task_id = None
-    task_display_id = str(task_display_raw or "").strip() or None
-    return task_id, task_display_id
-
-
 def _linked_task_map(approvals: list[dict[str, object]]) -> dict[int, dict[str, object] | None]:
     task_ids: set[int] = set()
     display_ids: set[str] = set()
     for approval in approvals:
-        task_id, display_id = _approval_task_ref(approval)
+        task_id, display_id = approval_task_ref(approval)
         if task_id is not None and task_id > 0:
             task_ids.add(task_id)
-        if display_id:
-            display_ids.add(display_id.lower())
+        elif display_id:
+            display_ids.add(display_id)
 
     by_id: dict[int, dict[str, object]] = {}
-    by_display: dict[str, dict[str, object]] = {}
+    by_display: dict[str, dict[str, object] | None] = {}
     with get_db() as conn:
         if task_ids:
             placeholders = ",".join("?" for _ in sorted(task_ids))
@@ -158,30 +143,27 @@ def _linked_task_map(approvals: list[dict[str, object]]) -> dict[int, dict[str, 
                 if not summary:
                     continue
                 by_id[int(summary["id"])] = summary
-                display_id = str(summary.get("display_id") or "").strip().lower()
-                if display_id:
-                    by_display[display_id] = summary
         if display_ids:
             placeholders = ",".join("?" for _ in sorted(display_ids))
             rows = conn.execute(
-                f"SELECT {_TASK_SUMMARY_COLUMNS} FROM agent_tasks WHERE LOWER(COALESCE(display_id, '')) IN ({placeholders})",
+                f"SELECT {_TASK_SUMMARY_COLUMNS} FROM agent_tasks WHERE display_id IN ({placeholders})",
                 tuple(sorted(display_ids)),
             ).fetchall()
             for row in rows:
                 summary = _task_row_to_summary(dict(row))
                 if not summary:
                     continue
-                by_id[int(summary["id"])] = summary
-                display_id = str(summary.get("display_id") or "").strip().lower()
-                if display_id:
-                    by_display[display_id] = summary
+                display_id = str(row["display_id"])
+                by_display[display_id] = None if display_id in by_display else summary
 
     mapped: dict[int, dict[str, object] | None] = {}
     for approval in approvals:
-        task_id, display_id = _approval_task_ref(approval)
+        task_id, display_id = approval_task_ref(approval)
         summary = by_id.get(task_id) if task_id is not None else None
-        if summary is None and display_id:
-            summary = by_display.get(display_id.lower())
+        if task_id is None and display_id:
+            summary = by_display.get(display_id)
+        if summary and display_id and summary["display_id"] != display_id:
+            summary = None
         mapped[int(approval["id"])] = summary
     return mapped
 
@@ -676,6 +658,12 @@ def get_approvals_list(
         limit=max(1, min(limit, 500)),
         offset=max(0, offset),
     )
+    if str(status or "").strip().lower() == "pending_approval":
+        # Present legacy task reviews in the current decision queue without
+        # rewriting the stored receipt or changing the unfiltered history.
+        for row in rows:
+            if row.get("status") in ("pending", "in_progress"):
+                row["status"] = "pending_approval"
     return _augment_approval_rows(rows)
 
 
@@ -942,24 +930,8 @@ def _update_open_request(approval_id: int, **changes: Any) -> dict | None:
 
 def _current_approval_task(conn: sqlite3.Connection, approval: Mapping[str, object]) -> sqlite3.Row:
     """Resolve every supplied reference to the same blocked task and current owner."""
-    payload = _approval_payload(approval)
-    task_id = payload.get("task_id")
-    display_id = str(payload.get("task_display_id") or "").strip() or None
-    target = approval.get("target_id") if approval.get("target_type") == "task" else None
-    if task_id is None and not display_id and not target:
-        raise ApprovalTransitionConflict("No linked task.")
-    task = conn.execute(
-        """SELECT t.* FROM agent_tasks t JOIN agents a ON t.agent_id=a.id
-           WHERE a.enabled=1 AND t.status='blocked' AND t.dismissed_at IS NULL
-             AND (:task_id IS NULL OR t.id=:task_id)
-             AND (:display IS NULL OR t.display_id=:display)
-             AND (:target IS NULL OR t.display_id=:target OR t.id=:target)""",
-        {"task_id": task_id, "display": display_id, "target": target},
-    ).fetchone()
-    if not task or any(
-        field in payload and payload[field] != task[column]
-        for field, column in (("agent_id", "agent_id"), ("task_type", "type"), ("strategy_id", "strategy_id"))
-    ):
+    task = approval_task_row(conn, approval)
+    if not task or task["enabled"] != 1 or task["status"] != "blocked" or task["dismissed_at"] is not None:
         raise ApprovalTransitionConflict("The original task or agent changed.")
     if agent_task_is_mission(conn, task["id"]):
         raise HTTPException(409, "Use Missions to control a directed comparison.")
@@ -989,6 +961,20 @@ def _apply_task_decision(
             )
             task = _current_approval_task(conn, approval)
             task_id, display_id = task["id"], task["display_id"]
+            details = {"approval_id": approval_id, "task_id": task_id, "task_display_id": display_id}
+            review = latest_task_approval(conn, task_id, display_id)
+            if review and review["status"] in _OPEN_REQUEST_STATES:
+                if manual:
+                    raise HTTPException(409, "Resolve the other open reviews before completing this task manually.")
+                log_activity(
+                    "info", "operator", f"Approval {approval_id} recorded. Task {display_id or task_id} still awaits review.",
+                    details, conn=conn,
+                )
+                return {"ok": True, **details, "status": "approved"}
+            if not review or review["status"] != "approved" or (
+                review["id"] != approval_id and review["decision"] == "completed_by_user"
+            ):
+                raise ApprovalTransitionConflict("A newer decision prevents this task from resuming.")
             changed = conn.execute(
                 """UPDATE agent_tasks SET status=?, error=NULL, completed_at=?,
                           output_data=COALESCE(?, output_data)
@@ -1000,7 +986,8 @@ def _apply_task_decision(
             ).rowcount
             if changed != 1:
                 raise ApprovalTransitionConflict("The task is no longer awaiting a decision.")
-            details = {"approval_id": approval_id, "task_id": task_id, "task_display_id": display_id}
+            if not manual and task["retry_at"] is None:
+                record_queue_reentry(conn, task_id)
             message = f"Task queued after approval {approval_id}: {display_id or task_id}"
             if manual:
                 message = f"User completed task {display_id or task_id} (approval {approval_id})"
@@ -1023,6 +1010,13 @@ def _apply_task_decision(
     return {"ok": True, **details, "status": "approved"}
 
 
+def _is_task_review(approval: Mapping[str, object], approval_type: str) -> bool:
+    return approval_type not in NON_TASK_DECISIONS and (
+        approval_type == "task_approval" or approval.get("target_type") == "task"
+        or bool({"task_id", "task_display_id"}.intersection(_approval_payload(approval)))
+    )
+
+
 def post_approve_approval(approval_id: int, body: ApprovalDecisionBody) -> dict[str, object]:
     """Approve an approval and apply it.
 
@@ -1038,10 +1032,7 @@ def post_approve_approval(approval_id: int, body: ApprovalDecisionBody) -> dict[
     _refuse_retired_action(approval)
     approval_type = str(approval.get("approval_type") or "").strip().lower()
     previous_status = str(approval.get("status") or "pending_approval")
-    if approval_type not in _SPECIAL_DECISIONS and (
-        approval_type == "task_approval" or approval.get("target_type") == "task"
-        or {"task_id", "task_display_id"}.intersection(_approval_payload(approval))
-    ):
+    if _is_task_review(approval, approval_type):
         return _apply_task_decision(approval_id, approval, body, manual=False)
 
     # Validate the GO LIVE ceremony before claiming the row at all.
@@ -1172,11 +1163,54 @@ def _apply_approved_decision(
     }
 
 
+def _deny_task_review(
+    approval_id: int, approval: dict, body: ApprovalDecisionBody,
+) -> dict[str, object]:
+    """Close an open review and its original blocked task in one transaction."""
+    if experiment_review_active(body.actor):
+        raise HTTPException(status_code=403, detail="Experiment reviewers cannot decide approvals.")
+    try:
+        with get_db_immediate() as conn:
+            if get_approval(approval_id, conn=conn) != approval:
+                raise ApprovalTransitionConflict("The request changed during review.")
+            update_approval(
+                approval_id, status="denied", actor=body.actor or "operator", decision="denied",
+                feedback=body.feedback, reason=body.reason, expected_current_status=_OPEN_REQUEST_STATES,
+                require_unexpired=True, conn=conn,
+            )
+            # Obsolete requests may still be dismissed. Never change a
+            # reassigned task, a mission or a task awaiting reconciliation.
+            try:
+                task = _current_approval_task(conn, approval)
+            except ApprovalTransitionConflict:
+                task = None
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+                task = None
+            if task is not None:
+                reason = body.feedback or body.reason or "Denied by operator"
+                conn.execute(
+                    "UPDATE agent_tasks SET status='failed', error=? WHERE id=? AND status='blocked'",
+                    (f"Denied: {reason}"[:500], task["id"]),
+                )
+                log_activity(
+                    "info", "operator", f"Denied task {task['display_id'] or task['id']} (approval {approval_id})",
+                    conn=conn,
+                )
+    except ApprovalTransitionConflict as exc:
+        raise _decision_conflict(approval_id) from exc
+    return {"ok": True, "approval_id": approval_id, "status": "denied"}
+
+
 def post_deny_approval(approval_id: int, body: ApprovalDecisionBody) -> dict[str, object]:
     approval = get_approval(approval_id)
     if not approval:
         raise HTTPException(status_code=404, detail=f"Approval {approval_id} not found")
     approval_type = str(approval.get("approval_type") or "").strip().lower()
+
+    if _is_task_review(approval, approval_type):
+        return _deny_task_review(approval_id, approval, body)
 
     updated = _update_open_request(
         approval_id,
@@ -1234,19 +1268,6 @@ def post_deny_approval(approval_id: int, body: ApprovalDecisionBody) -> dict[str
             "status": updated["status"] if updated else "denied",
             "model_version_id": model_version_id,
         }
-
-    payload = approval.get("payload") or {}
-    task_id = payload.get("task_id") if isinstance(payload, dict) else None
-    if task_id:
-        denial_reason = body.feedback or body.reason or "Denied by operator"
-        with get_db() as conn:
-            conn.execute(
-                "UPDATE agent_tasks SET status = 'failed', error = ? WHERE id = ? AND status = 'blocked' "
-                f"AND NOT {MISSION_TASK_SQL} "
-                "AND NOT EXISTS (SELECT 1 FROM research_attempts WHERE task_id=agent_tasks.id)",
-                (f"Denied: {denial_reason}"[:500], task_id),
-            )
-        log_activity("info", "operator", f"Denied task {payload.get('task_display_id', task_id)} (approval {approval_id})")
 
     return {
         "ok": True,
@@ -1307,7 +1328,7 @@ def post_user_complete_approval(approval_id: int, body: ApprovalDecisionBody) ->
         raise HTTPException(status_code=404, detail=f"Approval {approval_id} not found")
     _refuse_retired_action(approval)
 
-    if str(approval.get("approval_type") or "").strip().lower() in _SPECIAL_DECISIONS:
+    if str(approval.get("approval_type") or "").strip().lower() in NON_TASK_DECISIONS:
         raise HTTPException(
             status_code=409,
             detail="This request requires a decision. Open Agents and approve or deny it there.",
@@ -1324,11 +1345,13 @@ def expire_overdue_approvals(approval_id: int | None = None) -> int:
     """
     try:
         with get_db() as conn:
+            # Legacy task requests use the same open states as the decision
+            # writer. Expiry records no approval and never queues a task.
             cur = conn.execute(
                 "UPDATE approvals SET status = 'expired', "
                 "decided_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now'), "
                 "updated_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') "
-                "WHERE status = 'pending_approval' "
+                f"WHERE {PENDING_APPROVAL_SQL} "
                 "AND expires_at IS NOT NULL "
                 "AND expires_at <> '' "
                 "AND julianday(expires_at) <= julianday('now') "

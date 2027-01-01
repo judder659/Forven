@@ -50,6 +50,8 @@ def _recover(conn: sqlite3.Connection, mission: sqlite3.Row, attempt: sqlite3.Ro
     repo.event(conn, mission["id"], "interrupted", now, payload={"attempt_id": attempt["id"]})
     experiment = repo.latest(conn, mission["id"])
     try:
+        if mission["initiator"] != "operator":
+            raise Blocked("interrupted", "The delegated worker stopped. Review the original assignment.")
         if attempt["attempt_number"] >= 2 or not experiment or experiment["id"] != attempt["experiment_id"]:
             raise Blocked("interrupted", "Review the interrupted task and its receipts before resuming.")
         details = lifecycle.enqueue(conn, mission, experiment, now)
@@ -59,10 +61,13 @@ def _recover(conn: sqlite3.Connection, mission: sqlite3.Row, attempt: sqlite3.Ro
     repo.change(conn, mission, "active", "recovered", now, payload=details)
 
 
-def _take(conn: sqlite3.Connection) -> authority.Lease | review_tasks.ReviewLease | review_worker.Interrupted | bool:
+def _take(conn: sqlite3.Connection, *, delegated_only: bool = False) -> authority.Lease | review_tasks.ReviewLease | review_worker.Interrupted | bool:
     now = policy.now()
+    restrict = " AND m.initiator!='operator'" if delegated_only else ""
+    tasks = (" AND mission_id IN (SELECT id FROM research_missions WHERE initiator!='operator')"
+             if delegated_only else "")
     due = conn.execute(
-        repo.MISSIONS + f"""WHERE m.state IN {_OPEN} AND m.deadline<=?
+        repo.MISSIONS + f"""WHERE m.state IN {_OPEN} AND m.deadline<=?{restrict}
             ORDER BY m.deadline,m.sequence LIMIT 1""", (now,),
     ).fetchone()
     if due:
@@ -72,10 +77,10 @@ def _take(conn: sqlite3.Connection) -> authority.Lease | review_tasks.ReviewLeas
             lifecycle.expire(conn, due, now)
         return True
     stale = conn.execute(
-        """SELECT * FROM research_attempts WHERE status IN ('running','stopping') AND lease_until<=?
+        f"""SELECT * FROM research_attempts WHERE status IN ('running','stopping') AND lease_until<=?{tasks}
            ORDER BY lease_until LIMIT 1""", (now,),
     ).fetchone()
-    if not stale:
+    if not stale and not delegated_only:
         stale = conn.execute(_LATE_RETURN).fetchone()
     if stale:
         mission = repo.get(conn, stale["mission_id"])
@@ -85,7 +90,7 @@ def _take(conn: sqlite3.Connection) -> authority.Lease | review_tasks.ReviewLeas
             _recover(conn, mission, stale, now)
         return True
     attempt = conn.execute(
-        "SELECT * FROM research_attempts WHERE status='queued' ORDER BY created_at,rowid LIMIT 1",
+        f"SELECT * FROM research_attempts WHERE status='queued'{tasks} ORDER BY created_at,rowid LIMIT 1",
     ).fetchone()
     if not attempt:
         return False
@@ -136,10 +141,21 @@ def _stop(lease: authority.Lease, exc: Blocked) -> None:
             lifecycle.block(conn, mission, now, exc)
 
 
-def process_one() -> bool:
+def process_one(
+    *, delegated_only: bool = False, policy_version: int | None = None, runner_token: str | None = None,
+) -> bool:
     """Perform a single housekeeping action or comparison. No lock spans a simulation."""
     with get_db_immediate() as conn:
-        lease = _take(conn)
+        if runner_token is not None:
+            from forven.research_missions import research_runner
+            research_runner.require_current(conn, runner_token)
+        if policy_version is not None:
+            from forven.research_missions import research_policy
+            current = research_policy.status(conn)
+            if (not delegated_only or current["version"] != policy_version
+                    or current["effective_mode"] not in ("assisted", "autonomous")):
+                return False
+        lease = _take(conn, delegated_only=True) if delegated_only else _take(conn)
     if isinstance(lease, bool):
         return lease
     if isinstance(lease, review_worker.Interrupted):

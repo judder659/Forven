@@ -21,6 +21,7 @@ import time
 import zoneinfo
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,6 +30,7 @@ import pandas as pd
 
 from forven import data as fdata
 from forven.dataeng import jobs, lake
+from forven.dataeng.download_pages import DownloadPages
 
 log = logging.getLogger("forven.dataeng.acquire")
 
@@ -685,9 +687,10 @@ def _fetch_calls(params: dict[str, Any], tf_ms: int, now_ms: int) -> list[dict[s
         return [{"limit": None, "all_available": True}]
     start, end = _requested_range(history, tf_ms, now_ms, None)
     first, last = _stored_bounds(params["venue"], params["symbol"], params["timeframe"])
-    last_closed = (now_ms // tf_ms) * tf_ms - tf_ms
+    # Include the entire final candle for providers which build candles from trades.
+    # Using an open-ended fetch here would move the cutoff after a restart.
     return [
-        {"limit": None, "since_ms": a, "until_ms": None if b >= last_closed else b}
+        {"limit": None, "since_ms": a, "until_ms": b + tf_ms - 1}
         for a, b in _missing_windows(int(start or 0), end, first, last, tf_ms)
     ]
 
@@ -720,16 +723,25 @@ def _download_factory(params: dict[str, Any]) -> Callable[[jobs.JobContext], dic
         jobs.check_free_disk()
         symbol, timeframe, exchange = params["symbol"], params["timeframe"], params["exchange"]
         tf_ms = fdata._timeframe_to_ms(timeframe)
+        from forven.db import FORVEN_DB
+
+        # Pin relative requests to the original job even across a day boundary.
+        job = jobs.get_job(ctx.job_id)
+        assert job is not None
+        started_ms = int(datetime.fromisoformat(job["created_at"]).timestamp() * 1000)
+        pages = DownloadPages(FORVEN_DB, ctx.job_id, params, fdata.DATA_DIR, started_ms)
+        previous = job["progress"]["done"]
         total = params.get("total_estimate")
         fetched = 0
 
         def on_page(_cursor_ms: int, _bound_ms: int, batch: int) -> None:
             nonlocal fetched
             fetched += int(batch or 0)
-            ctx.progress(fetched, max(int(total), fetched) if total else None, unit="bars")
+            if fetched >= previous:
+                ctx.progress(fetched, max(int(total), fetched) if total else None, unit="bars")
             ctx.check_cancel()  # raises JobCancelled out of the paging loop
 
-        ctx.progress(0, total, unit="bars")
+        ctx.progress(previous, total, unit="bars")
         warnings: list[str] = []
         capped = False
         bars_fetched = bars_new = 0
@@ -743,10 +755,10 @@ def _download_factory(params: dict[str, Any]) -> Callable[[jobs.JobContext], dic
             record.update(destination="venue", venue=HL_VENUE)
         else:
             record = {}
-            for kwargs in _fetch_calls(params, tf_ms, int(time.time() * 1000)):
+            for kwargs in _fetch_calls(params, tf_ms, started_ms):
                 ctx.check_cancel()
                 record = fdata.fetch_ohlcv_chunked(
-                    symbol, timeframe, exchange_id=exchange, progress_callback=on_page, **kwargs
+                    symbol, timeframe, exchange_id=exchange, progress_callback=on_page, pages=pages, **kwargs
                 )
                 bars_fetched += int(record.get("bars_fetched") or 0)
                 bars_new += int(record.get("bars_new") or 0)
@@ -771,6 +783,10 @@ def _download_factory(params: dict[str, Any]) -> Callable[[jobs.JobContext], dic
             "warning": " ".join(warnings) or None,
             "capped": capped,
         }
+        if bars_new > 0:
+            from forven.dataeng import collector
+
+            collector.note_series_rectified(collector.series_id("ohlcv", result["venue"], symbol, timeframe))
         streams = params.get("streams") or []
         if streams and result["destination"] == "canonical" and fdata.market_for_source(result["source"]) == "perp":
             result["streams"] = _collect_streams(ctx, symbol, timeframe, streams)
@@ -1259,6 +1275,9 @@ def commit_import(
                 fdata._save_venue_frame_locked(
                     to_write, "csv", "unknown", fs_symbol, timeframe, patched_ranges=patched
                 )
+            from forven.dataeng import collector
+
+            collector.note_series_rectified(collector.series_id("ohlcv", venue, fs_symbol, timeframe))
 
     kept = int(identical.sum()) + (0 if overwrite else int(conflicting.sum()))
     if conflicting.any() and not overwrite:

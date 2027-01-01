@@ -182,6 +182,8 @@ export interface AgentYield {
 
 export type AgentRun = TaskContainer & {
 	spend_details?: SpendDetails;
+	brain_mission_hold?: string;
+	provider_receipt_hold?: boolean;
 };
 
 export interface ActivityRun extends FleetRunRef {
@@ -249,11 +251,14 @@ export function getAgentWorkspace(agentId: string): Promise<AgentWorkspace> {
 }
 
 /** Pause (false) or resume (true) an agent. The task worker only claims runs for enabled agents. */
-export function setAgentEnabled(agentId: string, enabled: boolean): Promise<Record<string, unknown>> {
-	return fetchApi(`/agents/${encodeURIComponent(agentId)}`, {
+export async function setAgentEnabled(agentId: string, enabled: boolean): Promise<void> {
+	const result = await fetchApi<{ id: string; enabled: boolean | number }>(`/agents/${encodeURIComponent(agentId)}`, {
 		method: 'PATCH',
 		body: JSON.stringify({ enabled }),
 	});
+	if (result?.id !== agentId || (result.enabled !== enabled && result.enabled !== Number(enabled))) {
+		throw new Error('The server did not confirm the agent state. Review the latest status before retrying.');
+	}
 }
 
 export function renameAgent(agentId: string, name: string): Promise<Record<string, unknown>> {
@@ -310,8 +315,9 @@ export async function forEachRun(
 		for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
 			try {
 				const reply = await action(id);
-				if (reply && typeof reply === 'object' && 'ok' in reply && reply.ok === false) {
-					throw new Error('error' in reply ? String(reply.error) : 'The server refused this action.');
+				if (!reply || typeof reply !== 'object' || !('ok' in reply) || reply.ok !== true) {
+					const detail = reply && typeof reply === 'object' && 'error' in reply ? reply.error : null;
+					throw new Error(typeof detail === 'string' && detail.trim() ? detail : 'The server did not confirm this action.');
 				}
 				result.ok += 1;
 			} catch (error) {

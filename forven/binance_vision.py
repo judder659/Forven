@@ -9,10 +9,12 @@ import hashlib
 import io
 import logging
 import re
+import threading
 import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timedelta, timezone
-from typing import Iterator
+from functools import partial
+from typing import Callable, Iterator
 
 import httpx
 import pandas as pd
@@ -96,39 +98,20 @@ class BinanceVisionClient:
     # ------------------------------------------------------------------
 
     def _fetch_zip_csv(self, url: str) -> bytes | None:
-        """Download a ZIP from Binance Vision and return the raw ZIP bytes.
-
-        Returns None on 404 or any network error. Never raises.
-        The caller's _parse_* methods handle ZIP extraction internally.
-        """
+        """Only a missing archive is skippable. Failed reads must stay retryable."""
+        response = httpx.get(url, timeout=60, follow_redirects=True)
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
         try:
-            response = httpx.get(url, timeout=60, follow_redirects=True)
-            if response.status_code == 404:
-                return None
-            response.raise_for_status()
-            # L8: reject an over-cap download (honest Content-Length first, then the
-            # actual body length as a backstop). Defensive int() guard keeps mocked
-            # responses (MagicMock headers) working.
-            try:
-                declared = response.headers.get("content-length")
-                if declared is not None and int(declared) > _MAX_ZIP_BYTES:
-                    log.warning("BV download exceeds size cap (declared %s bytes): %s", declared, url)
-                    return None
-            except (TypeError, ValueError):
-                pass
-            data = response.content  # raw ZIP bytes — parse methods handle extraction
-            if len(data) > _MAX_ZIP_BYTES:
-                log.warning("BV download exceeds size cap (%d bytes): %s", len(data), url)
-                return None
-            return data
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 404:
-                return None
-            log.warning("BV download error %s: %s", url, exc)
-            return None
-        except Exception as exc:
-            log.warning("BV download error %s: %s", url, exc)
-            return None
+            declared = int(response.headers.get("content-length") or 0)
+        except (TypeError, ValueError):
+            declared = 0
+        if declared > _MAX_ZIP_BYTES or len(response.content) > _MAX_ZIP_BYTES:
+            raise ValueError("Binance Vision download exceeds the size limit")
+        if not response.content:
+            raise ValueError("Empty Binance Vision download")
+        return response.content
 
     # ------------------------------------------------------------------
     # CSV parsing
@@ -172,10 +155,22 @@ class BinanceVisionClient:
                 )
             df = df.rename(columns={"open_time": "timestamp"})
             df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+            if df["timestamp"].isna().any() or not (df["close"].abs() < float("inf")).all():
+                return None
             return df.sort_values("timestamp").reset_index(drop=True)
         except Exception as exc:
             log.warning("BV OHLCV parse error: %s", exc)
             return None
+
+    @classmethod
+    def _parse_candles_csv(cls, zip_bytes: bytes) -> pd.DataFrame | None:
+        """Apply the lake's price checks only to candles. Premium indices can be negative."""
+        from forven.data import _reject_invalid_ohlc
+
+        frame = cls._parse_ohlcv_csv(zip_bytes)
+        if frame is not None and len(_reject_invalid_ohlc(frame)) != len(frame):
+            return None
+        return frame
 
     @staticmethod
     def _parse_funding_csv(zip_bytes: bytes) -> pd.DataFrame | None:
@@ -208,6 +203,8 @@ class BinanceVisionClient:
                 )
             df = df.rename(columns={"calc_time": "timestamp", "last_funding_rate": "funding_rate"})
             df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+            if df["timestamp"].isna().any() or not (df["funding_rate"].abs() < float("inf")).all():
+                return None
             return df.sort_values("timestamp").reset_index(drop=True)
         except Exception as exc:
             log.warning("BV funding parse error: %s", exc)
@@ -315,6 +312,10 @@ class BinanceVisionClient:
         save_fn,
         load_fn,
         days_bound: int | None = None,
+        cancel_event: threading.Event | None = None,
+        only: str | None = None,
+        interval: tuple[datetime, datetime] | None = None,
+        before_request: Callable[[], None] | None = None,
     ) -> dict:
         """Deep-backfill OI + long/short ratio + taker ratio from daily metrics
         files in ONE pass per day. ``days_bound`` caps how far back to walk (BV
@@ -323,6 +324,8 @@ class BinanceVisionClient:
         stream. Returns rows-added per stream.
         """
         bv_symbol = self.fs_to_bv(fs_symbol)
+        if before_request:
+            before_request()
         start = self.probe_start_date(bv_symbol, "openInterest")
         if start is None:
             return {}
@@ -331,55 +334,98 @@ class BinanceVisionClient:
         if days_bound and days_bound > 0:
             start_dt = max(start_dt, now - timedelta(days=int(days_bound)))
 
-        # Resume: skip days already present in the first OI timeframe's file.
+        if only is not None and (only not in {"oi", "ls_ratio", "taker"} or not interval):
+            raise ValueError("Scoped metrics need a specific stream and interval")
+        if interval:
+            start_dt = max(start_dt, interval[0].replace(hour=0, minute=0, second=0, microsecond=0))
+        # A previous write may have reached OI but not the companion files.
         covered: set = set()
         first_tf = oi_timeframes[0] if oi_timeframes else None
-        if first_tf is not None:
-            existing = load_fn(oi_paths[first_tf])
+        if only:
+            path = oi_paths[first_tf] if only == "oi" else lsr_path if only == "ls_ratio" else taker_path
+            existing = load_fn(path)
             if existing is not None and not existing.empty:
+                times = pd.to_datetime(existing["timestamp"], utc=True)
+                per_day = pd.Timedelta(days=1) // pd.Timedelta(first_tf if only == "oi" else "1h")
+                counts = times.drop_duplicates().dt.date.value_counts()
+                covered = set(counts.loc[lambda n: n >= per_day].index)
+        else:
+            for index, path in enumerate([*(oi_paths[tf] for tf in oi_timeframes), lsr_path, taker_path]):
+                existing = load_fn(path)
+                if existing is None or existing.empty:
+                    covered = set()
+                    break
                 ts = pd.to_datetime(existing["timestamp"], utc=True, errors="coerce").dropna()
-                covered = {t.date() for t in ts}
+                days = set(ts.dt.date)
+                covered = days if index == 0 else covered & days
+                if not covered:
+                    break
 
-        collected_oi: dict = {tf: [] for tf in oi_timeframes}
-        collected_lsr: list = []
-        collected_taker: list = []
+        # Group all days for one write per file. Scoped recovery performs its own
+        # locked re-read and membership checks in the supplied save function.
+        targets = [("oi", tf, oi_paths[tf], "oi") for tf in oi_timeframes]
+        targets.extend([("lsr", "", lsr_path, "long_short_ratio"), ("taker", "", taker_path, "taker_volume")])
+        if only:
+            selected = "lsr" if only == "ls_ratio" else only
+            targets = [target for target in targets if target[0] == selected]
+        collected: dict[tuple[str, str], list[pd.DataFrame]] = {(k, tf): [] for k, tf, _, _ in targets}
+
+        def save_collected() -> dict[str, int]:
+            added = {"oi": 0, "lsr": 0, "taker": 0}
+            for key, tf, path, stream in targets:
+                parts = collected[key, tf]
+                if not parts:
+                    continue
+                combined = pd.concat(parts, ignore_index=True)
+                if only:
+                    added[key] += save_fn(combined, path, stream, fs_symbol)
+                else:
+                    added[key] += self._merge_and_save_stream(combined, path, stream, fs_symbol, save_fn, load_fn)
+            return added
+
         current = start_dt
-        while current.date() < now.date():
+        requests = 0
+        while current.date() < now.date() and (not interval or current < interval[1]):
+            if cancel_event is not None and cancel_event.is_set():
+                break
             day = current.date()
             current += timedelta(days=1)
             if day in covered:
                 continue
+            if only and requests >= 90:
+                break
+            if before_request:
+                before_request()
+            requests += 1
             url = self._daily_metrics_url(bv_symbol, day.year, day.month, day.day)
-            zip_bytes = self._fetch_zip_csv(url)
-            if zip_bytes is None:
-                continue
-            frames = self._parse_metrics_multi(zip_bytes, oi_timeframes)
-            if frames is None:
-                continue
-            for tf, frame in frames["oi"].items():
-                if frame is not None and not frame.empty:
-                    collected_oi[tf].append(frame)
-            if frames["lsr"] is not None and not frames["lsr"].empty:
-                collected_lsr.append(frames["lsr"])
-            if frames["taker"] is not None and not frames["taker"].empty:
-                collected_taker.append(frames["taker"])
+            try:
+                zip_bytes = self._fetch_zip_csv(url)
+                if zip_bytes is None:
+                    continue
+                frames = self._parse_metrics_multi(zip_bytes, oi_timeframes)
+                if frames is None:
+                    raise ValueError(f"Invalid metrics archive for {bv_symbol} on {day}")
+                daily = {}
+                for key, tf, _, _ in targets:
+                    frame = frames["oi"].get(tf) if key == "oi" else frames[key]
+                    if frame is None:  # Older archives can lack individual streams.
+                        continue
+                    if frame.empty:
+                        raise ValueError(f"Invalid {key} metrics archive for {bv_symbol} on {day}")
+                    if only:
+                        frame = frame.loc[(frame["timestamp"] >= interval[0]) & (frame["timestamp"] < interval[1])]
+                    if not frame.empty:
+                        daily[key, tf] = frame
+                for key_tf, frame in daily.items():
+                    collected[key_tf].append(frame)
+            except (httpx.HTTPError, OSError, ValueError):
+                # Preserve completed days on a bulk outage. A scoped recovery
+                # must finish all checks before committing its assigned window.
+                if not only:
+                    save_collected()
+                raise
 
-        added = {"oi": 0, "lsr": 0, "taker": 0}
-        for tf, frames_list in collected_oi.items():
-            if frames_list:
-                combined = pd.concat(frames_list, ignore_index=True)
-                added["oi"] += self._merge_and_save_stream(combined, oi_paths[tf], "oi", fs_symbol, save_fn, load_fn)
-        if collected_lsr:
-            combined = pd.concat(collected_lsr, ignore_index=True)
-            added["lsr"] += self._merge_and_save_stream(
-                combined, lsr_path, "long_short_ratio", fs_symbol, save_fn, load_fn
-            )
-        if collected_taker:
-            combined = pd.concat(collected_taker, ignore_index=True)
-            added["taker"] += self._merge_and_save_stream(
-                combined, taker_path, "taker_volume", fs_symbol, save_fn, load_fn
-            )
-        return added
+        return save_collected()
 
     # ------------------------------------------------------------------
     # Book depth — daily snapshots of resting depth within ±X% of mid
@@ -426,7 +472,11 @@ class BinanceVisionClient:
         sampled_days = 0
         for offset in range(1, max(2, int(days) + 1)):
             day = now - timedelta(days=offset)
-            zip_bytes = self._fetch_zip_csv(self._daily_bookdepth_url(bv_symbol, day.year, day.month, day.day))
+            try:
+                zip_bytes = self._fetch_zip_csv(self._daily_bookdepth_url(bv_symbol, day.year, day.month, day.day))
+            except (httpx.HTTPError, OSError, ValueError):
+                # Depth samples are best effort and do not mark a history job complete.
+                continue
             if zip_bytes is None:
                 continue
             frame = self._parse_bookdepth_csv(zip_bytes)
@@ -482,53 +532,19 @@ class BinanceVisionClient:
         REST BasisCollector's schema.
         """
         bv_symbol = self.fs_to_bv(fs_symbol)
-        # premiumIndexKlines shares availability with klines; probe via a
-        # dedicated stream key so the cache doesn't collide.
-        cache_key = f"{bv_symbol}:premiumIndex:{timeframe}"
-        start = _bv_start_cache.get(cache_key, "MISS")
-        if start == "MISS":
-            start = None
-            now_probe = datetime.now(timezone.utc)
-            for year, month in self._month_range(_BV_START_YEAR, _BV_START_MONTH, now_probe.year, now_probe.month):
-                try:
-                    resp = httpx.get(self._monthly_premium_url(bv_symbol, timeframe, year, month), timeout=10, follow_redirects=True)
-                    if resp.status_code == 200:
-                        start = (year, month)
-                        break
-                except Exception:
-                    continue
-            _bv_start_cache[cache_key] = start
+        start = self.probe_start_date(bv_symbol, "premiumIndexKlines", timeframe)
         if start is None:
             log.debug("BV: no premiumIndexKlines for %s (%s)", bv_symbol, timeframe)
             return 0
 
-        now = datetime.now(timezone.utc)
         rows_added = 0
-        last_complete = (now.year, now.month - 1) if now.month > 1 else (now.year - 1, 12)
-        for year, month in self._month_range(*start, *last_complete):
-            if existing_oldest_ts is not None:
-                month_end = datetime(year, month, 28, tzinfo=timezone.utc)
-                if existing_oldest_ts <= month_end:
-                    continue
-            zip_bytes = self._fetch_zip_csv(self._monthly_premium_url(bv_symbol, timeframe, year, month))
-            if zip_bytes is None:
-                continue
-            df = self._parse_ohlcv_csv(zip_bytes)
-            if df is None or df.empty:
-                continue
+        for df in self._backfill_frames(
+            start, partial(self._monthly_premium_url, bv_symbol, timeframe),
+            partial(self._daily_premium_url, bv_symbol, timeframe), self._parse_ohlcv_csv,
+            existing_oldest=existing_oldest_ts,
+        ):
             basis = df[["timestamp", "close"]].rename(columns={"close": "basis"})
             rows_added += self._merge_and_save_stream(basis, path, "basis", fs_symbol, save_fn, load_fn)
-
-        for day in range(1, now.day):
-            zip_bytes = self._fetch_zip_csv(self._daily_premium_url(bv_symbol, timeframe, now.year, now.month, day))
-            if zip_bytes is None:
-                continue
-            df = self._parse_ohlcv_csv(zip_bytes)
-            if df is None or df.empty:
-                continue
-            basis = df[["timestamp", "close"]].rename(columns={"close": "basis"})
-            rows_added += self._merge_and_save_stream(basis, path, "basis", fs_symbol, save_fn, load_fn)
-
         return rows_added
 
     # ------------------------------------------------------------------
@@ -548,10 +564,10 @@ class BinanceVisionClient:
             return _bv_start_cache[cache_key]
         if not re.fullmatch(r"[A-Z0-9_]+", bv_symbol):
             return None
-        if stream == "klines":
+        if stream in ("klines", "premiumIndexKlines"):
             if not re.fullmatch(r"[1-9]\d*[mhdwM]", timeframe):
                 return None
-            prefix = f"data/futures/um/monthly/klines/{bv_symbol}/{timeframe}/"
+            prefix = f"data/futures/um/monthly/{stream}/{bv_symbol}/{timeframe}/"
             filename = f"{bv_symbol}-{timeframe}"
         elif stream == "fundingRate":
             prefix = f"data/futures/um/monthly/fundingRate/{bv_symbol}/"
@@ -605,6 +621,102 @@ class BinanceVisionClient:
     # Public backfill methods
     # ------------------------------------------------------------------
 
+    def _backfill_frames(
+        self,
+        start: tuple[int, int],
+        monthly: Callable[[int, int], str],
+        daily: Callable[[int, int, int], str],
+        parse: Callable[[bytes], pd.DataFrame | None],
+        *,
+        existing_oldest: pd.Timestamp | None = None,
+        covered_months: set[tuple[int, int]] | None = None,
+    ) -> Iterator[pd.DataFrame]:
+        """Extend backwards so a failed read stays ahead of the oldest saved row."""
+        now = datetime.now(timezone.utc)
+        last_month = (now.year, now.month - 1) if now.month > 1 else (now.year - 1, 12)
+
+        def urls() -> Iterator[str]:
+            for day in range(now.day - 1, 0, -1):
+                yield daily(now.year, now.month, day)
+            for year, month in reversed(list(self._month_range(*start, *last_month))):
+                if covered_months and (year, month) in covered_months:
+                    continue
+                if existing_oldest is not None and existing_oldest <= datetime(year, month, 1, tzinfo=timezone.utc):
+                    continue
+                yield monthly(year, month)
+
+        for url in urls():
+            payload = self._fetch_zip_csv(url)
+            if payload is None:
+                continue
+            frame = parse(payload)
+            if frame is None or frame.empty:
+                raise ValueError(f"Invalid Binance Vision archive: {url.rsplit('/', 1)[-1]}")
+            yield frame
+
+    def history_interval(
+        self,
+        fs_symbol: str,
+        stream: str,
+        timeframe: str,
+        start: pd.Timestamp,
+        end: pd.Timestamp,
+        before_request: Callable[[], None],
+    ) -> pd.DataFrame:
+        """Read only closed archives overlapping the assigned recovery window."""
+        symbol = self.fs_to_bv(fs_symbol)
+        if not re.fullmatch(r"[A-Z0-9]+", symbol):
+            raise ValueError("Invalid Binance history symbol.")
+        if stream == "funding":
+            monthly = partial(self._monthly_funding_url, symbol)
+            daily = partial(self._daily_funding_url, symbol)
+        elif stream in {"ohlcv", "basis"} and re.fullmatch(r"[1-9]\d*[mhdwM]", timeframe):
+            monthly_url = self._monthly_klines_url if stream == "ohlcv" else self._monthly_premium_url
+            daily_url = self._daily_klines_url if stream == "ohlcv" else self._daily_premium_url
+            monthly = partial(monthly_url, symbol, timeframe)
+            daily = partial(daily_url, symbol, timeframe)
+        else:
+            raise ValueError("Unsupported Binance history stream or timeframe.")
+
+        today = pd.Timestamp(datetime.now(timezone.utc)).floor("D")
+        month_start = today.replace(day=1)
+        start = max(start, pd.Timestamp(year=_BV_START_YEAR, month=_BV_START_MONTH, day=1, tz="UTC"))
+        end = min(end, today)
+        if start >= end:
+            return pd.DataFrame()
+
+        def urls() -> Iterator[str]:
+            last_month = min(end, month_start) - pd.Timedelta(nanoseconds=1)
+            for year, month in self._month_range(start.year, start.month, last_month.year, last_month.month):
+                yield monthly(year, month)
+            day = max(start.floor("D"), month_start)
+            while day < end:
+                yield daily(day.year, day.month, day.day)
+                day += pd.Timedelta(days=1)
+
+        frames = []
+        for url in urls():
+            if stream == "funding":
+                frame = self._verified_funding_archive(url, before_request=before_request)
+            else:
+                before_request()
+                payload = self._fetch_zip_csv(url)
+                if payload is None:
+                    continue
+                parse = self._parse_candles_csv if stream == "ohlcv" else self._parse_ohlcv_csv
+                frame = parse(payload)
+                if frame is None or frame.empty:
+                    raise ValueError(f"Invalid Binance Vision archive: {url.rsplit('/', 1)[-1]}")
+            if frame is None or frame.empty:
+                continue
+            frame = frame.loc[(frame["timestamp"] >= start) & (frame["timestamp"] < end)]
+            if not frame.empty:
+                frames.append(frame)
+        if not frames:
+            return pd.DataFrame()
+        selected = pd.concat(frames, ignore_index=True)
+        return selected[["timestamp", "close"]].rename(columns={"close": "basis"}) if stream == "basis" else selected
+
     def backfill_ohlcv(
         self,
         fs_symbol: str,
@@ -633,38 +745,13 @@ class BinanceVisionClient:
             log.debug("BV: no klines data for %s (%s)", bv_symbol, timeframe)
             return 0
 
-        now = datetime.now(timezone.utc)
         rows_added = 0
-
-        # Monthly archives — all complete months up to last complete month
-        last_complete = (now.year, now.month - 1) if now.month > 1 else (now.year - 1, 12)
-        for year, month in self._month_range(*start, *last_complete):
-            # Skip if this month is already covered by existing data
-            if existing_oldest_ts is not None:
-                month_end = datetime(year, month, 28, tzinfo=timezone.utc)
-                if existing_oldest_ts <= month_end:
-                    continue  # already have data from this month or earlier
-
-            url = self._monthly_klines_url(bv_symbol, timeframe, year, month)
-            zip_bytes = self._fetch_zip_csv(url)
-            if zip_bytes is None:
-                continue
-            df = self._parse_ohlcv_csv(zip_bytes)
-            if df is None or df.empty:
-                continue
+        for df in self._backfill_frames(
+            start, partial(self._monthly_klines_url, bv_symbol, timeframe),
+            partial(self._daily_klines_url, bv_symbol, timeframe), self._parse_candles_csv,
+            existing_oldest=existing_oldest_ts,
+        ):
             rows_added += self._merge_and_save_ohlcv(df, fs_symbol, timeframe, save_fn, load_fn, lock_fn)
-
-        # Daily files for current partial month
-        for day in range(1, now.day):
-            url = self._daily_klines_url(bv_symbol, timeframe, now.year, now.month, day)
-            zip_bytes = self._fetch_zip_csv(url)
-            if zip_bytes is None:
-                continue
-            df = self._parse_ohlcv_csv(zip_bytes)
-            if df is None or df.empty:
-                continue
-            rows_added += self._merge_and_save_ohlcv(df, fs_symbol, timeframe, save_fn, load_fn, lock_fn)
-
         return rows_added
 
     def verified_funding_month(self, bv_symbol: str, year: int, month: int) -> pd.DataFrame:
@@ -672,10 +759,22 @@ class BinanceVisionClient:
         if not re.fullmatch(r"[A-Z0-9]+", bv_symbol):
             raise ValueError("Invalid Binance funding symbol.")
         url = self._monthly_funding_url(bv_symbol, year, month)
+        frame = self._verified_funding_archive(url)
+        if frame is None:
+            raise ValueError(f"Missing funding archive {url.rsplit('/', 1)[1]}.")
+        return frame
+
+    def _verified_funding_archive(
+        self, url: str, *, before_request: Callable[[], None] | None = None,
+    ) -> pd.DataFrame | None:
         filename = url.rsplit("/", 1)[1]
+        if before_request:
+            before_request()
         payload = self._fetch_zip_csv(url)
         if not payload:
-            raise ValueError(f"Missing funding archive {filename}.")
+            return None
+        if before_request:
+            before_request()
         checksum = self._fetch_zip_csv(url + ".CHECKSUM")
         if not checksum or checksum.split() != [hashlib.sha256(payload).hexdigest().encode(), filename.encode()]:
             raise ValueError(f"Unverified funding archive {filename}.")
@@ -702,10 +801,6 @@ class BinanceVisionClient:
             log.debug("BV: no fundingRate data for %s", bv_symbol)
             return 0
 
-        now = datetime.now(timezone.utc)
-        rows_added = 0
-        last_complete = (now.year, now.month - 1) if now.month > 1 else (now.year - 1, 12)
-
         # Build covered-month set so resume works correctly even if a previous run was
         # interrupted partway through. Using oldest_ts alone would cause mid-run restarts
         # to skip months that were never actually downloaded.
@@ -715,30 +810,12 @@ class BinanceVisionClient:
             ts = pd.to_datetime(existing_df["timestamp"], utc=True)
             covered_months = {(t.year, t.month) for t in ts}
 
-        for year, month in self._month_range(*start, *last_complete):
-            if (year, month) in covered_months:
-                continue
-
-            url = self._monthly_funding_url(bv_symbol, year, month)
-            zip_bytes = self._fetch_zip_csv(url)
-            if zip_bytes is None:
-                continue
-            df = self._parse_funding_csv(zip_bytes)
-            if df is None or df.empty:
-                continue
+        rows_added = 0
+        for df in self._backfill_frames(
+            start, partial(self._monthly_funding_url, bv_symbol), partial(self._daily_funding_url, bv_symbol),
+            self._parse_funding_csv, covered_months=covered_months,
+        ):
             rows_added += self._merge_and_save_stream(df, path, "funding", fs_symbol, save_fn, load_fn)
-
-        # Daily for current month
-        for day in range(1, now.day):
-            url = self._daily_funding_url(bv_symbol, now.year, now.month, day)
-            zip_bytes = self._fetch_zip_csv(url)
-            if zip_bytes is None:
-                continue
-            df = self._parse_funding_csv(zip_bytes)
-            if df is None or df.empty:
-                continue
-            rows_added += self._merge_and_save_stream(df, path, "funding", fs_symbol, save_fn, load_fn)
-
         return rows_added
 
     def backfill_oi(
@@ -804,7 +881,8 @@ class BinanceVisionClient:
             existing = load_fn(fs_symbol, timeframe)
             if existing is not None and not existing.empty:
                 existing["timestamp"] = pd.to_datetime(existing["timestamp"], utc=True)
-                combined = pd.concat([new_df, existing], ignore_index=True)
+                # A collector may have saved newer observations during the download.
+                combined = pd.concat([existing, new_df], ignore_index=True)
             else:
                 combined = new_df
             combined = combined.drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)
@@ -818,17 +896,16 @@ class BinanceVisionClient:
 
     @staticmethod
     def _merge_and_save_stream(new_df, path, stream, fs_symbol, save_fn, load_fn) -> int:
-        from forven.data_manager import _get_stream_lock
-        # FundingCollector and historical backfills must serialize the entire
-        # read/merge/replace, including a fresh tail that arrived during fetch.
-        key = f"funding::{fs_symbol}" if stream == "funding" else f"{stream}::{fs_symbol}::{path.name}"
+        from forven.data_manager import _get_stream_lock, _history_lock_key
+
+        key = _history_lock_key(stream, fs_symbol, path.stem if stream == "oi" else "")
         lock = _get_stream_lock(key)
         with lock:
             existing = load_fn(path)
             if existing is not None and not existing.empty:
                 existing["timestamp"] = pd.to_datetime(existing["timestamp"], utc=True)
-                parts = [existing, new_df] if stream == "funding" else [new_df, existing]
-                combined = pd.concat(parts, ignore_index=True)
+                # Archive rows fill gaps without replacing concurrent local writes.
+                combined = pd.concat([existing, new_df], ignore_index=True)
             else:
                 combined = new_df
             combined = combined.drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)

@@ -132,6 +132,12 @@ def test_rebalance_is_idempotent_accrues_funding_and_caps_squeeze(forven_db, tmp
     # Day 2 with a +50% adverse squeeze on short leg COIN10-USDT -> capped at -20% * 0.10 = -2.0%
     day2 = day1 + timedelta(days=1)
     ohlcv_dir2, data_root2 = _write_synthetic_lake(tmp_path / "d2", as_of=day2, extra_last_day_spike=True)
+    # A candle opening at midnight is unavailable at 00:05. Put a continuous
+    # stop breach in the last completed candle, with no gap through the stop.
+    file = ohlcv_dir2 / "COIN10-USDT" / "4h.parquet"
+    bars = pd.read_parquet(file)
+    bars.loc[bars.index[-2], ["high", "close"]] = r1["state"]["legs"]["COIN10-USDT"]["mark_price"] * 1.5
+    bars.to_parquet(file)
     r2 = xs_mod.rebalance_xs_momentum_paper(as_of=day2, ohlcv_dir=ohlcv_dir2, base_data_root=data_root2)
     assert r2["ok"] is True and r2["skipped"] is False
     assert "hyperliquid" in r2["entry"]["funding_sources"]
@@ -139,6 +145,8 @@ def test_rebalance_is_idempotent_accrues_funding_and_caps_squeeze(forven_db, tmp
     assert abs(r2["entry"]["funding_pnl_pct"]) < 0.05
     marked_c10 = next(m for m in r2["entry"]["marked_legs"] if m["symbol"] == "COIN10-USDT")
     assert marked_c10["stop_capped"] is True
+    assert marked_c10["uncapped_price_pct"] == pytest.approx(-5.)
+    assert r2["entry"]["funding_estimated"] is True
     assert marked_c10["price_pnl_pct"] == pytest.approx(-2.0, abs=1e-3)
 
     status = xs_mod.get_xs_momentum_paper_status()
@@ -185,3 +193,12 @@ def test_panel_includes_tail_and_prefers_corrected_duplicate(tmp_path: Path) -> 
     panel, _, _ = xs_mod.load_closed_daily_panel(as_of, ohlcv_dir=root)
     assert len(panel["COIN01-USDT"].dropna()) == 35
     assert panel["COIN01-USDT"].iloc[19] == pytest.approx(df.iloc[119]["close"])
+
+def test_partial_hourly_snapshot_does_not_become_zero(tmp_path: Path) -> None:
+    start = datetime(2026, 6, 15, 0, 5, tzinfo=timezone.utc)
+    _, root = _write_synthetic_lake(tmp_path, as_of=start + timedelta(days=1))
+    file = root / "funding_hl/COIN01/2026.parquet"
+    data = pd.read_parquet(file)
+    data.drop(data.index[-5]).to_parquet(file)
+    assert xs_mod._real_funding_rate_sum("COIN01-USDT", start, start + timedelta(days=1),
+                                        base_data_root=root) == (None, "incomplete_hourly_series")

@@ -155,6 +155,32 @@ describe('forge status', () => {
 		expect(statusMeta('something_new').key).toBe('unknown');
 	});
 
+	it('distinguishes missing peer comparisons from validation work and approvals', () => {
+		const reason = 'Peer comparison blocked · 0/82 matched. Check peer reports and execution settings.';
+		const entry = explainEntry({
+			stage: 'gauntlet', status: 'waiting_evidence', gate_reason: reason,
+			blockers: [{ code: 'peer_coverage', kind: 'evidence', source: 'gauntlet_workflow', reason, action: null }],
+		});
+		expect(entryStatusMeta(entry)).toMatchObject({ label: 'Peer comparison blocked', tone: 'caution' });
+		expect(statusLine(entry).text).toContain('0/82');
+		expect(entryStatusMeta({ ...entry, status: 'awaiting_operator' }).label).toBe('Needs your review');
+	});
+
+	it('explains the confirmation boundary without suggesting an approval or automatic retry', () => {
+		const reason = 'Earlier research used bars through 2026-07-01T04:00:00+00:00. Wait for a confirmation window starting at or after that close, then retry to restart the full screen.';
+		const entry = explainEntry({
+			stage: 'quick_screen', status: 'awaiting_operator', gate_reason: reason,
+			blockers: [{ code: 'prior_research_overlap', kind: 'evidence', source: 'gauntlet_workflow', reason, action: null }],
+		});
+		expect(entryStatusMeta(entry)).toMatchObject({ key: 'waiting_evidence', label: 'Waiting for fresh data', tone: 'wait' });
+		expect(statusLine(entry)).toEqual({ text: 'Confirmation must start on or after 2026-07-01 04:00 UTC', full: reason });
+		expect(statusLine({ ...entry, gate_reason: 'Dates overlap.' }).text).toContain('Restart the full screen');
+		expect(entryStatusMeta({ ...entry, blockers: [] }).key).toBe('awaiting_operator');
+		entry.pending_approval = { id: 42, approval_type: 'strategy_review', requested_status: null, reason: null, at: null };
+		expect(entryStatusMeta(entry).key).toBe('awaiting_operator');
+		expect(statusLine(entry).text).toContain('Approval #42');
+	});
+
 	it('names the probation check that holds a paper strategy', () => {
 		const paper = (status: string, failing: string[], extra: Record<string, unknown> = {}) =>
 			entryStatusMeta(

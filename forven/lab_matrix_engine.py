@@ -53,6 +53,7 @@ from forven.lab_strategy_pool import (
 )
 from forven.strategies.backtest import backtest_strategy, expand_strategy_trade_modes, validate_backtest_risk_controls
 from forven.strategies.base import BaseStrategy
+from forven.strategies.concurrency import watch_pool_parent
 from forven.strategies.registry import discover, get_all
 
 MATRIX_JOB_TYPE = "backtests_matrix"
@@ -1469,7 +1470,7 @@ def run_matrix_job(
         with _WatchdogTimer(
             timeout_seconds=watchdog_timeout, job_id=job_id, abort_event=abort_event
         ) as watchdog:
-            with ProcessPoolExecutor(max_workers=matrix_workers) as pool:
+            with ProcessPoolExecutor(max_workers=matrix_workers, initializer=watch_pool_parent) as pool:
                 watchdog.set_pool(pool)
                 futures: dict = {pool.submit(_run_candidate_in_worker, item): item for item in work_items}
                 try:
@@ -1551,6 +1552,7 @@ def run_matrix_job(
                         heartbeat_lab_job(
                             job_id,
                             worker_id=worker_id,
+                            expected_claim=job,
                             lease_seconds=lease_seconds,
                             progress_json={
                                 "phase": "matrix",
@@ -1643,6 +1645,7 @@ def run_matrix_job(
                     heartbeat_lab_job(
                         job_id,
                         worker_id=worker_id,
+                        expected_claim=job,
                         lease_seconds=lease_seconds,
                         progress_json={
                             "phase": "matrix",

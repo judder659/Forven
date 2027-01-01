@@ -52,13 +52,22 @@
 
 	let researchSaving = false;
 	let saved = structuredClone(researchSettingsDraft);
+	let lastSavedRead = settings?.research_settings;
 	let invalidCoverage = false;
 	$: dirty = invalidCoverage || JSON.stringify(researchSettingsDraft) !== JSON.stringify(saved);
+	$: refreshCleanDraft(settings?.research_settings, dirty, researchSaving);
 	$: $researchGuard = { dirty, saving: researchSaving };
 	let dismiss: ReturnType<typeof setTimeout> | undefined;
 	let disposed = false;
 	onDestroy(() => { disposed = true; researchGuard.set({ dirty: false, saving: false }); clearTimeout(dismiss); });
 	let researchBanner: { tone: 'success' | 'error'; message: string } | null = null;
+
+	function refreshCleanDraft(next: unknown, hasEdits: boolean, writing: boolean): void {
+		if (next === lastSavedRead || hasEdits || writing) return;
+		lastSavedRead = next;
+		researchSettingsDraft = mergeResearchDraft(next);
+		saved = structuredClone(researchSettingsDraft);
+	}
 
 	async function handleResearchSave(event: CustomEvent<ResearchSettings>): Promise<void> {
 		if (researchSaving || $savingSettings || invalidCoverage) return;

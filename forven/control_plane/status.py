@@ -10,11 +10,12 @@ from fastapi import HTTPException
 
 from forven import __version__, api_core as core
 from forven.config import get_execution_mode, supervised_paper
-from forven.db import _now, get_db, kv_get, kv_read_scope
+from forven.db import PENDING_APPROVAL_SQL, QUEUE_REENTRY_PREFIX, UNEXPIRED_APPROVAL_SQL, _now, get_db, kv_get, kv_read_scope
 from forven.circuit_breaker import hl_account_breaker, hl_price_breaker, hl_trade_breaker
 from forven.exchange.risk import get_risk_status, is_trading_allowed
 from forven.price_snapshot import finite_number, fresh_prices
 from forven.runtime_health import STARTUP_CODE, compute_runtime_code_fingerprint, normalize_daemon_state
+from forven.scheduler_status import normalize_scheduler_status, scheduler_status_failed
 from forven.system_mode_policy import get_paused_manual_counts
 from forven.system_pause import get_system_pause_state
 
@@ -66,10 +67,9 @@ def _failed_execution_lock(conn: sqlite3.Connection, now: datetime) -> dict[str,
         SELECT running_since, last_run_at, last_status
         FROM scheduler_jobs
         WHERE id = 'forven-scanner-hourly' AND running_since IS NOT NULL
-          AND last_status IN ('error', 'timeout')
         """
     ).fetchone()
-    if row is None:
+    if row is None or not scheduler_status_failed(row["last_status"]):
         return None
     started = _parse_health_timestamp(row["running_since"])
     reported = _parse_health_timestamp(row["last_run_at"])
@@ -77,14 +77,34 @@ def _failed_execution_lock(conn: sqlite3.Connection, now: datetime) -> dict[str,
         return None
     # Public health probes must never include the raw exception or payload.
     return {
-        "status": row["last_status"],
+        "status": normalize_scheduler_status(row["last_status"]),
         "running_since": started.isoformat(),
         "reported_at": reported.isoformat(),
         "held_seconds": int((now - started).total_seconds()),
     }
 
 
-def _protection_health(state: dict, now: datetime) -> tuple[dict, list[str]]:
+def _manual_market_idle(state: dict, connection: sqlite3.Connection | None) -> bool:
+    """A new Manual profile has no price consumer until automation starts."""
+    if (state.get("market_loop_status") != "paused_manual"
+            or state.get("last_price_source") != "manual_pause" or connection is None):
+        return False
+    try:
+        if get_system_pause_state()["system_mode"] != "manual":
+            return False
+        # Keep the warning when an open trade or a position reservation
+        # still needs monitoring. Never interpret unavailable storage as flat.
+        return connection.execute(
+            """SELECT 1 FROM trades WHERE UPPER(TRIM(status)) IN ('OPEN', 'PENDING')
+               UNION ALL SELECT 1 FROM portfolio_positions LIMIT 1"""
+        ).fetchone() is None
+    except sqlite3.Error:
+        return False
+
+
+def _protection_health(
+    state: dict, now: datetime, connection: sqlite3.Connection | None = None,
+) -> tuple[dict, list[str]]:
     """Expose liveness counters only. Never publish balances, marks or trade details."""
     checked = _parse_health_timestamp(state.get("last_mark_check_at"))
     age = max(0.0, (now - checked).total_seconds()) if checked else None
@@ -93,7 +113,8 @@ def _protection_health(state: dict, now: datetime) -> tuple[dict, list[str]]:
     issues = []
     if state.get("running"):
         reference = checked or _parse_health_timestamp(state.get("started_at"))
-        if failures or (reference and (now - reference).total_seconds() > 60):
+        if failures or (reference and (now - reference).total_seconds() > 60
+                        and not _manual_market_idle(state, connection)):
             issues.append("Mark price checks delayed")
         if missed:
             issues.append("Risk snapshot write delayed")
@@ -136,32 +157,46 @@ def _runtime_health_summary(connection: sqlite3.Connection | None = None) -> dic
     details["scheduler_age_seconds"] = scheduler_age
     daemon = kv_get("daemon_state", {})
     if isinstance(daemon, dict):
-        details["protection"], protection_issues = _protection_health(daemon, now)
+        details["protection"], protection_issues = _protection_health(daemon, now, connection)
         issues.extend(protection_issues)
 
     try:
         with (nullcontext(connection) if connection is not None else get_db()) as conn:
+            # The original creation time survives approval, manual pauses and
+            # crash recovery. Age a resumed item from its actual queue entry,
+            # just as the pending-task expiry sweep does. Disabled workers
+            # still own their pending rows but cannot be expected to claim them.
             queue_row = conn.execute(
                 """
                 SELECT
                   SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS agent_pending,
                   SUM(CASE WHEN status='running' THEN 1 ELSE 0 END) AS agent_running,
-                  SUM(CASE WHEN status='pending' AND datetime(COALESCE(retry_at, created_at)) < datetime('now','-30 minutes') THEN 1 ELSE 0 END) AS agent_stale_pending,
+                  SUM(CASE WHEN status='pending' AND datetime(COALESCE(retry_at,
+                        (SELECT updated_at FROM kv WHERE key=? || agent_tasks.id), created_at))
+                        < datetime('now','-30 minutes')
+                        AND NOT EXISTS (SELECT 1 FROM agents WHERE id=agent_tasks.agent_id AND enabled=0)
+                      THEN 1 ELSE 0 END) AS agent_stale_pending,
                   SUM(CASE WHEN status='running' AND datetime(started_at) < datetime('now','-60 minutes') THEN 1 ELSE 0 END) AS agent_stale_running
                 FROM agent_tasks
                 WHERE status IN ('pending', 'running')
-                """
+                """,
+                (QUEUE_REENTRY_PREFIX,),
             ).fetchone()
             brain_row = conn.execute(
                 """
                 SELECT
                   SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS brain_pending,
                   SUM(CASE WHEN status='running' THEN 1 ELSE 0 END) AS brain_running,
-                  SUM(CASE WHEN status='pending' AND datetime(COALESCE(retry_at, created_at)) < datetime('now','-30 minutes') THEN 1 ELSE 0 END) AS brain_stale_pending,
+                  SUM(CASE WHEN status='pending' AND datetime(COALESCE(retry_at,
+                        (SELECT updated_at FROM kv WHERE key=? || tasks.id), created_at))
+                        < datetime('now','-30 minutes')
+                        AND NOT EXISTS (SELECT 1 FROM agents WHERE id='brain' AND enabled=0)
+                      THEN 1 ELSE 0 END) AS brain_stale_pending,
                   SUM(CASE WHEN status='running' AND datetime(claimed_at) < datetime('now','-30 minutes') THEN 1 ELSE 0 END) AS brain_stale_running
                 FROM tasks
                 WHERE type='brain_invoke' AND status IN ('pending', 'running')
-                """
+                """,
+                (QUEUE_REENTRY_PREFIX + "-",),
             ).fetchone()
             job_row = conn.execute(
                 """
@@ -457,9 +492,8 @@ def _pending_approval_badge(conn: sqlite3.Connection) -> dict[str, object]:
     # Total and ids must come from one snapshot, independent of pagination.
     # Use the same deadline semantics as the approval decision itself.
     rows = conn.execute(
-        """SELECT id, COUNT(*) OVER () AS total FROM approvals
-           WHERE status = 'pending_approval'
-           AND (expires_at IS NULL OR expires_at = '' OR julianday(expires_at) > julianday('now'))
+        f"""SELECT id, COUNT(*) OVER () AS total FROM approvals
+           WHERE {PENDING_APPROVAL_SQL} AND {UNEXPIRED_APPROVAL_SQL}
            ORDER BY created_at DESC, id DESC LIMIT ?""",
         (_NAV_ITEM_ID_LIMIT,),
     ).fetchall()
@@ -665,6 +699,9 @@ def _read_shell_heartbeat(conn: sqlite3.Connection) -> dict[str, object]:
             unavailable.append(section)
             return None
 
+    # Reconciliation can update the risk ledger. Read open trades before
+    # reading the dashboard and risk views of those positions.
+    trades = read("open_trades", lambda: trading_domain.read_open_trades(verify_exchange=None))
     for name, reader in (
         ("dashboard", get_dashboard),
         ("risk", get_risk),
@@ -673,7 +710,6 @@ def _read_shell_heartbeat(conn: sqlite3.Connection) -> dict[str, object]:
         ("scanner_state", get_scanner_state),
     ):
         result[name] = read(name, reader)
-    trades = read("open_trades", lambda: trading_domain.read_open_trades(verify_exchange=None))
     result["open_trades"] = trades
     if trades is not None:
         badges["/paper-trades"] = _build_paper_trades_nav_indicator(trades)
@@ -699,15 +735,15 @@ def get_system_heartbeat() -> dict[str, object]:
     from forven.control_plane.approvals import get_approvals_list
     from forven.notifications import get_actionable_notification_summary
 
+    open_trades = trading_domain.read_open_trades(verify_exchange=None)
     dashboard = get_dashboard()
     risk = get_risk()
     sentiment = get_sentiment()
     regime = get_regime()
     scanner_state = get_scanner_state()
-    open_trades = trading_domain.read_open_trades(verify_exchange=None)
     agent_tasks = [
         {key: task[key] for key in _HEARTBEAT_TASK_FIELDS if key in task}
-        for task in tasks_domain.get_agent_tasks() if isinstance(task, dict)
+        for task in tasks_domain.get_agent_tasks(include_details=False) if isinstance(task, dict)
     ]
     datasets = data_domain.get_cached_datasets_stub()
     research_metrics = analytics_domain.get_research_feed_metrics_stub()

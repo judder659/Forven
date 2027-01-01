@@ -2,10 +2,15 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import httpx
+import pytest
+
 from forven.agents.tools_research import (
+    _UNTRUSTED_PREFIX,
     _tool_discover_blog_articles,
     _tool_inspect_blog_article,
 )
+from forven.research_sources import blog
 
 from tests.research_ext_utils import parse_tool_result as json_loads
 
@@ -55,6 +60,39 @@ def test_discover_happy_path(monkeypatch):
     assert res["ok"] is True
     assert m.call_args.kwargs["feeds"] == ["https://x/feed"]
     assert m.call_args.kwargs["limit"] == 5
+
+
+def test_discover_keeps_matches_on_both_sides_of_failed_feed(monkeypatch: pytest.MonkeyPatch) -> None:
+    feeds = ["https://first.example/rss", "https://slow.example/rss", "https://last.example/rss"]
+    _with_registry(monkeypatch, {"feeds": feeds, "rate_limit_per_min": 2})
+    visited = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        visited.append(str(request.url))
+        if request.url.host == "slow.example":
+            raise httpx.ReadTimeout("feed timeout", request=request)
+        item = f"<item><title>Mean reversion</title><link>{request.url}/article</link></item>"
+        return httpx.Response(200, text=f'<rss version="2.0"><channel>{item}</channel></rss>')
+
+    with blog._client(rate_per_min=2) as client, patch.object(blog, "_client", return_value=client) as factory:
+        client._transport = httpx.MockTransport(respond)
+        raw = _tool_discover_blog_articles({"query": "mean"})
+    factory.assert_called_once_with(rate_per_min=2)
+    assert raw.startswith(_UNTRUSTED_PREFIX)
+    result = json_loads(raw)
+    assert visited == feeds
+    assert result["ok"] is True and result["count"] == 2
+    assert [hit["feed"] for hit in result["results"]] == [feeds[0], feeds[2]]
+
+
+def test_discover_all_network_failures_are_not_empty_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    feeds = ["https://first.example/rss", "https://last.example/rss"]
+    _with_registry(monkeypatch, {"feeds": feeds})
+    with patch.object(blog, "_client") as factory:
+        factory.return_value.get.side_effect = [httpx.ConnectError("offline"), httpx.ReadTimeout("timeout")]
+        result = json_loads(_tool_discover_blog_articles({"query": "mean"}))
+    assert factory.return_value.get.call_count == 2
+    assert result["ok"] is False and result["error_code"] and result["error"]
 
 
 def test_discover_feeds_override_registry(monkeypatch):

@@ -270,4 +270,22 @@ describe('ExecutionCheckPanel', () => {
 		expect(text).not.toMatch(/move it back/i);
 		expect(screen.getByRole('button', { name: 'Refresh check' })).toBeTruthy();
 	});
+
+	it('shows a paper retry waiting on Manual mode without presenting its saved retry time', async () => {
+		api.getExecutionCheck.mockResolvedValue(check({
+			stage: 'paper', kind: 'engine_changed', changes: [], candidates: [],
+			actions: { gauntlet: true, restore: false, accept_backtest: false },
+			paper_revalidation: {
+				strategy_id: 'S05665', status: 'retry', reason_code: 'runtime',
+				message: 'The engine changed after paper admission.',
+				action: 'Manual mode pauses automatic paper rechecks. Review System mode in Settings → Automation.',
+				attempts: 1, next_attempt_at: '2026-12-30T02:00:00Z', automatic_paused: true,
+				updated_at: '2026-12-29T00:00:00Z', result_id: null,
+			},
+		}));
+		render(ExecutionCheckPanel, { props: { strategyId: 'S05665', forgeHref: '/lab/strategy/S05665' } });
+		expect(await screen.findByText(/Manual mode pauses automatic paper rechecks/)).toBeVisible();
+		expect(screen.getByRole('link', { name: 'View the revalidation queue' })).toHaveAttribute('href', '/pipeline#paper-rechecks');
+		expect(screen.queryByText(/Next attempt|Open the Forge/)).toBeNull();
+	});
 });

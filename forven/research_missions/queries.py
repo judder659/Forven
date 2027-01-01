@@ -6,7 +6,7 @@ import json
 import sqlite3
 
 from forven.db import get_db
-from forven.research_missions import ledger, policy, repository as repo
+from forven.research_missions import ledger, policy, portfolio, repository as repo
 from forven.research_missions.models import Blocked, MissionError, OPERATOR, State, TERMINAL
 
 LIMIT_FIELDS = ("max_experiments", "max_tokens", "max_cost_microusd", "deadline")
@@ -26,6 +26,12 @@ def capability() -> dict:
         "minimum_trades": experiments.MINIMUM_TRADES, "description": experiments.RULE_DESCRIPTION,
         "provider": ledger.ROUTE, "fixture_tokens": ledger.FIXTURE_TOKENS,
     }
+    if policy.shadow_enabled():
+        from forven.research_missions import research_policy
+
+        if research_policy.enabled():
+            result["coordination_policy"] = True
+        result["coordination_shadow"] = True
     if policy.phase2_enabled():
         from forven.research_missions import settings_study
         from forven.research_missions.models import SettingsStudy
@@ -245,9 +251,15 @@ def project(conn: sqlite3.Connection, mission: sqlite3.Row) -> dict:
         "usage": ledger.totals(conn, mission_id), "attempts": attempts,
         "reservations": reservations, "experiments": experiments, "pending_stops": stops,
         "strategy_missing_reason": missing, "handoff": dict(handoff) if handoff else None,
-        "allowed_actions": actions,
-        "next_action": missing or next_action,
+        **({"initiator": mission["initiator"]} if mission["initiator"] != OPERATOR else {}),
+        "allowed_actions": actions if mission["initiator"] == OPERATOR else [
+            action for action in actions if action in {"cancel", "pause", "close", "reconcile"}
+        ],
+        "next_action": ("This delegated attempt stopped. Review its receipts before asking a new question."
+                        if mission["initiator"] != OPERATOR and mission["state"] in ("blocked", "paused")
+                        else missing or next_action),
         "deadline_elapsed": due,
+        **(portfolio.mission_fields(conn, mission, due) if portfolio.is_paper_mission(mission) else {}),
     }
 
 

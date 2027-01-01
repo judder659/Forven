@@ -23,6 +23,7 @@ from forven.market_data import fetch_market_candles
 from forven.paper_revalidation import PaperRevalidationStatus
 from forven.portfolio.scanner_reporting import results_table
 from forven.position_caps import UNAVAILABLE as CAPS_UNAVAILABLE
+from forven.price_snapshot import PRICE_MAX_AGE_SECONDS, fresh_prices
 from forven.settings_apply import _PAPER_SERVICE_TEST_BACKUP_KEY, _SETTINGS_MUTATION_LOCK
 from forven.strategies.base import normalize_trade_mode
 from forven.trade_accounting import report_totals
@@ -176,7 +177,7 @@ def _build_session_position_view(
     current_price: float,
     fallback_time: str,
     exchange_positions: dict | None = None,
-) -> tuple[dict | None, float]:
+) -> tuple[dict | None, float | None]:
     is_live_trade = str(active_trade.get("execution_type") or "").strip().lower() == "live"
     confirmed_price = trading_domain._coerce_optional_float(active_trade.get("fill_entry_price"))
     entry_price = (
@@ -192,16 +193,15 @@ def _build_session_position_view(
     direction = trading_domain._normalize_trade_direction(active_trade.get("direction"))
     active_trade_signal_data = parse_trade_signal_data(active_trade.get("signal_data"))
     signed = 1.0 if direction == "long" else -1.0
-    if entry_price > 0 and size > 0:
+    unrealized_pnl = None
+    unrealized_pnl_pct = None
+    if current_price > 0 and entry_price > 0 and size > 0:
         # PAPER-1: dollar PnL is price_move * size (the size already reflects the
         # leveraged notional); multiplying by leverage again double-counts it and
         # overstates the figure vs the realized close path (trade_state multiplier
         # 1.0). Leverage belongs only in the return-on-margin PERCENT below.
         unrealized_pnl = (current_price - entry_price) * size * signed
         unrealized_pnl_pct = ((current_price - entry_price) / entry_price) * signed * leverage * 100.0
-    else:
-        unrealized_pnl = trading_domain._coerce_optional_float(active_trade.get("pnl_usd")) or 0.0
-        unrealized_pnl_pct = _normalize_trade_percent_value(active_trade.get("pnl_pct")) or 0.0
 
     # Preserve the exchange reading only for a matching standalone position.
     # Even a sole remaining netted leg can have a different cost basis.
@@ -240,10 +240,14 @@ def _build_session_position_view(
         warning = f"Position {trade_id} needs reconciliation. Check the venue before retrying."
     if pending_close:
         warning = " ".join(part for part in (warning, close_reconciliation_warning(trade_id)) if part)
+    if is_live_trade and active_trade_signal_data.get("protective_cancel_pending_order_ids"):
+        message = f"Protective order cancellation for {trade_id} is unconfirmed. Verify open orders at the venue."
+        warning = " ".join(part for part in (warning, message) if part)
 
     return (
         {
             "id": trade_id,
+            "execution_type": str(active_trade.get("execution_type") or "").strip().lower() or None,
             "position_review": position_review(active_trade),
             "pending_open_reconcile": pending,
             "pending_close_reconcile": pending_close,
@@ -278,7 +282,7 @@ def _build_session_position_view(
             # Direction book (Approach C sub-account) a live position routes to.
             "book": str(active_trade.get("book") or "").strip() or None,
         },
-        0.0 if unconfirmed else unrealized_pnl,
+        None if unconfirmed else unrealized_pnl,
     )
 
 
@@ -294,8 +298,14 @@ def _build_net_position_view(positions: list[dict], *, current_price: float) -> 
         "gross_short_size": gross_short_size,
         "net_size": net_size,
         "current_price": current_price,
-        "unrealized_pnl": sum(float(pos.get("unrealized_pnl") or 0.0) for pos in positions),
-        "unrealized_pnl_pct": sum(float(pos.get("unrealized_pnl_pct") or 0.0) for pos in positions),
+        "unrealized_pnl": (
+            sum(pos["unrealized_pnl"] for pos in positions)
+            if all(pos.get("unrealized_pnl") is not None for pos in positions) else None
+        ),
+        "unrealized_pnl_pct": (
+            sum(pos["unrealized_pnl_pct"] for pos in positions)
+            if all(pos.get("unrealized_pnl_pct") is not None for pos in positions) else None
+        ),
         "position_count": len(positions),
     }
 
@@ -820,10 +830,16 @@ def _collect_compat_paper_sessions(
         return []
 
     daemon_state = kv_get("daemon_state", {}) or {}
-    raw_prices = daemon_state.get("last_prices", {})
-    price_map = raw_prices if isinstance(raw_prices, dict) else {}
+    price_map = fresh_prices(daemon_state)
+    real_account = _resolve_real_account_snapshot(daemon_state)
     raw_exch_positions = daemon_state.get("exchange_positions", {})
-    exchange_positions = raw_exch_positions if isinstance(raw_exch_positions, dict) else {}
+    positions_at = trading_domain._parse_timestamp(daemon_state.get("exchange_positions_synced_at"))
+    exchange_positions = (
+        raw_exch_positions
+        if real_account["available"] and isinstance(raw_exch_positions, dict)
+        and positions_at and 0 <= (datetime.now(timezone.utc) - positions_at).total_seconds() <= PRICE_MAX_AGE_SECONDS
+        else {}
+    )
     scanner_state = kv_get("scanner_state", {}) or {}
     scanner_signals = scanner_state.get("signals", {}) if isinstance(scanner_state, dict) else {}
     scanner_diagnostics = scanner_state.get("diagnostics", {}) if isinstance(scanner_state, dict) else {}
@@ -837,9 +853,6 @@ def _collect_compat_paper_sessions(
     signal_lookup = _scanner_payload_lookup(scanner_signals)
     diagnostic_lookup = _scanner_payload_lookup(scanner_diagnostics)
 
-    # Real Hyperliquid balance for DEPLOYED/live sessions, read once from the cached
-    # daemon snapshot (no per-session exchange round-trip — WS-starvation safe).
-    real_account = _resolve_real_account_snapshot(daemon_state)
     try:
         pipeline_config = kv_get("forven:pipeline_thresholds", {}) or {}
     except Exception:
@@ -865,6 +878,9 @@ def _collect_compat_paper_sessions(
     with kv_read_scope() as shared_conn:
         checks = state_by_strategy(shared_conn, only_strategy_id)
         for row in rows:
+            # Legacy status can still say paper after the canonical stage moved to live.
+            if not include_deployed and core._to_core_status(row["stage"] or row["status"]) == "live_graduated":
+                continue
             session = _build_compat_paper_session(
                 dict(row),
                 recent_trades=recent_trades,
@@ -995,11 +1011,7 @@ def _build_compat_paper_session(
     )
     winning_trades = performance["winning_trades"]
 
-    current_price = _resolve_session_current_price(price_map, symbol)
-    if current_price is None and active_trade is not None:
-        current_price = trading_domain._coerce_optional_float(active_trade.get("entry_price"))
-    if current_price is None:
-        current_price = 0.0
+    current_price = _resolve_session_current_price(price_map, symbol) or 0.0
 
     positions: list[dict] = []
     unrealized_pnl = 0.0
@@ -1009,11 +1021,7 @@ def _build_compat_paper_session(
         trade_price = float(current_price)
         if trade_symbol != symbol:
             # Another coin of a container: value it at its own price, never the home coin's.
-            trade_price = (
-                _resolve_session_current_price(price_map, trade_symbol)
-                or trading_domain._coerce_optional_float(open_trade.get("entry_price"))
-                or 0.0
-            )
+            trade_price = _resolve_session_current_price(price_map, trade_symbol) or 0.0
         position_view, trade_unrealized = _build_session_position_view(
             open_trade,
             current_price=float(trade_price),
@@ -1025,11 +1033,20 @@ def _build_compat_paper_session(
         position_view["symbol"] = trade_symbol
         position_view["coin"] = multi_coin.coin_key(trade_symbol)
         positions.append(position_view)
+        # A live remainder must remain identifiable to the position controls,
+        # but cannot contribute funds or exposure to the paper book.
+        if not is_deployed and position_view["execution_type"] == "live":
+            message = f"Live position {position_view['id']} remains open. Verify it at the venue."
+            position_view["warning"] = " ".join(part for part in (message, position_view["warning"]) if part)
+            continue
         unrealized_pnl += float(trade_unrealized or 0.0)
 
     position = positions[0] if len(positions) == 1 else None
     warnings = [pos["warning"] for pos in positions if pos.get("warning")]
-    confirmed_positions = [pos for pos in positions if not pos.get("entry_fill_unconfirmed")]
+    confirmed_positions = [
+        pos for pos in positions
+        if not pos.get("entry_fill_unconfirmed") and (is_deployed or pos["execution_type"] != "live")
+    ]
     # Sizes of different coins don't net against each other.
     net_position = _build_net_position_view(
         [pos for pos in confirmed_positions if pos.get("symbol") == symbol], current_price=float(current_price)
@@ -1710,7 +1727,8 @@ def get_paper_sessions(
     include_live = bool(include_deployed or only_deployed)
     sessions = _collect_compat_paper_sessions(
         include_deployed=include_live,
-        session_limit=session_limit,
+        # Apply this limit after removing paper sessions from a live-only page.
+        session_limit=None if only_deployed else session_limit,
         trades_limit=min(trades_limit, _SESSION_HISTORY_LIMIT) if isinstance(trades_limit, int) else 500,
     )
     if not only_deployed:
@@ -1776,7 +1794,11 @@ def _summarize_paper_sessions(sessions: list[dict]) -> dict:
         raw_trades = session.get("trades")
         trades = [trade for trade in raw_trades if isinstance(trade, dict)] if isinstance(raw_trades, list) else []
         raw_positions = session.get("positions")
-        open_count = len(raw_positions) if isinstance(raw_positions, list) else 0
+        open_count = sum(
+            1 for position in raw_positions
+            if isinstance(position, dict)
+            and (session.get("compat_kind") == "deployed" or position.get("execution_type") != "live")
+        ) if isinstance(raw_positions, list) else 0
 
         close_reasons: dict[str, int] = {}
         amounts: list[float] = []
@@ -2768,7 +2790,7 @@ def _apply_paper_test_settings(conn: sqlite3.Connection, enabled: bool) -> dict:
 
     core._normalize_paper_flags(settings)
     settings["updated_at"] = _now()
-    core._save_settings_payload(settings)
+    core._save_settings_payload(settings, preserve_network=True)
     return settings
 
 

@@ -13,6 +13,7 @@
 	import { buttons, commandReview } from './review';
 	import MissionForm from './MissionForm.svelte';
 	import MissionRecord from './MissionRecord.svelte';
+	import PriorEvidence from './PriorEvidence.svelte';
 
 	export let missionId: string | null;
 	export let capability: MissionCapability;
@@ -52,9 +53,11 @@
 
 	$: phase2 = enabled && capability.phase2_enabled === true;
 	$: setting = mission?.subject === 'setting';
+	$: latest = mission?.experiments.at(-1);
 	$: inactiveStudy = !phase2 && (setting || mission?.schema_version === 2);
 	$: rule = setting ? capability.settings_study : capability;
-	$: ruleChanged = mission && mission.rule_digest !== rule?.rule_digest;
+	$: portfolio = mission?.subject === 'portfolio';
+	$: ruleChanged = mission && !portfolio && mission.rule_digest !== rule?.rule_digest;
 	$: missingStrategy = mission?.strategy_missing_reason ?? mission?.experiments.flatMap(experiment => experiment.evidence)
 		.find(item => item.kind === 'strategy' && item.reference === mission?.strategy_id && item.missing_reason)?.missing_reason;
 	$: permitted = (mission?.allowed_actions ?? []).filter(action =>
@@ -137,7 +140,9 @@
 		try {
 			const due = mission && !mission.deadline_elapsed && mission.allowed_actions.some(startsWork)
 				&& Date.parse(mission.limits.deadline) <= Date.now();
-			if (force || !mission || readIssue || checkingVersion || due) await readMission(missionId, request);
+			// A passive observation matures or expires without a worker event.
+			const passive = portfolio && (mission?.state === 'draft' || mission?.state === 'active');
+			if (force || !mission || readIssue || checkingVersion || due || passive) await readMission(missionId, request);
 			if (request !== revision || !mission || readIssue) return;
 			const next = await getMissionEvents(missionId, cursor);
 			if (request !== revision) return;
@@ -277,14 +282,20 @@
 	<section class="terminal-card grid min-w-0 gap-3 p-4" aria-label="Mission details">
 		<div class="flex flex-wrap items-center justify-between gap-2">
 			<span class="rounded-full border px-2 py-px text-xs {stateStyle(mission.state)}">{label(mission.state)}</span>
-			<span class="text-xs text-sc-ink3">{subjectLabel(mission)}{#if !setting} · {mission.market} · {mission.timeframe}{/if} · Version {mission.version}</span>
+			<span class="text-xs text-sc-ink3">{subjectLabel(mission)}{#if !setting && !portfolio} · {mission.market} · {mission.timeframe}{/if} · Version {mission.version}</span>
 		</div>
 		<h3 class="text-[17px] font-semibold text-sc-ink" tabindex="-1" bind:this={heading}>{mission.objective}</h3>
 		<p class="font-plex-mono text-[11px] text-sc-ink3">{mission.id}</p>
+		{#if mission.initiator}
+			<p>{label(mission.initiator)} research · The original grant limits this mission.</p>
+		{/if}
 		{#if setting}
 			<p>Ideas in progress at once{#if mission.study} · {mission.study.baseline} (control) → {mission.study.variant} (trial){/if}. This simulated replay leaves your profile unchanged.</p>
 		{/if}
-		{#if !mission.experiments.length && !ruleChanged && rule}
+		{#if portfolio && mission.proposal_id && mission.proposal_version}
+			<p>The prediction uses the first seven complete UTC days after start. This mission reads paper records only.</p>
+			<a class="justify-self-start text-sc-accent underline" href={'/agents?tab=discoveries&paper=1&proposal=' + encodeURIComponent(mission.proposal_id) + '&version=' + mission.proposal_version}>View paper proposal</a>
+		{:else if !mission.experiments.length && !ruleChanged && rule}
 			<div class="grid gap-1 border-l-2 border-sc-accent pl-3">
 				<p>Claim · {rule.claim}</p>
 				<p>Control · {rule.control}</p>
@@ -312,6 +323,11 @@
 		{#if mission.summary}<p class="text-sc-ink">{mission.summary}</p>{/if}
 		{#if mission.experiments.some(e => e.schema_version === 2 && e.state === 'closed' && e.report)}
 			<a class="justify-self-start text-sc-accent underline" href={discoveriesHref(mission.id)}>View in Discoveries</a>
+			{#if phase2 && !stale && !readIssue && latest?.schema_version === 2 && latest.state === 'closed' && latest.report}
+				{#key [latest.id, mission.version, refreshToken, reviewVersions?.[latest.id]].join('/')}
+					<PriorEvidence missionId={mission.id} experimentId={latest.id} {onDenied} />
+				{/key}
+			{/if}
 		{/if}
 		{#if mission.deadline_elapsed}<p class="text-[#e7b24a]">Deadline reached. This mission cannot start another comparison.</p>{/if}
 		{#if mission.stop_reason}<p>Stopped · {mission.stop_reason}</p>{/if}

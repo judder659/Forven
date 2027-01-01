@@ -7,10 +7,14 @@ import math
 import os
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from forven.agent_claims import (
@@ -20,6 +24,7 @@ from forven.agent_claims import (
 from forven.config import FORVEN_HOME, supervised_paper
 from forven.db import agent_enabled
 from forven.service_lock import ServiceLock
+from forven.system_mode_policy import brain_feedback_allowed as _feedback_allowed
 
 if TYPE_CHECKING:
     from forven.bot import ForvenBot
@@ -33,6 +38,7 @@ _agent_claim_lock: asyncio.Lock | None = None
 _active_agent_tasks: set[asyncio.Task] = set()
 _mission_handlers: tuple[Callable[[], bool], Callable[[], bool]] | None = None
 _mission_turn = True
+_mainnet_brief: Callable[[], str] | None = None
 BOT_TASK_WORKER_HEARTBEAT_KEY = "bot:task_worker:last_seen"
 API_TASK_WORKER_HEARTBEAT_KEY = "api:task_worker:last_seen"
 _BOT_REQUIRED_TASK_LOOPS = ("agent", "brain")
@@ -662,6 +668,8 @@ def _task_worker_payload_status(payload: object, *, max_age: int) -> dict[str, o
 
 def get_api_task_worker_status(*, stale_seconds: int | None = None) -> dict[str, object]:
     """Return API-owned headless worker heartbeat freshness."""
+    from forven.runtime_health import pid_exists
+
     max_age = max(1, int(stale_seconds or API_TASK_WORKER_STALE_SECONDS))
     status: dict[str, object] = {
         "key": API_TASK_WORKER_HEARTBEAT_KEY,
@@ -684,10 +692,17 @@ def get_api_task_worker_status(*, stale_seconds: int | None = None) -> dict[str,
 
     summary = _task_worker_payload_status(summary_payload, max_age=max_age)
     loops: dict[str, dict[str, object]] = {}
-    fresh_required = True
+    # The two loops share a single runtime owner. A dead process can leave
+    # minutes of seemingly fresh heartbeats while another API worker takes over.
+    owner = summary.get("pid")
+    owner_alive = type(owner) is int and pid_exists(owner)
+    fresh_required = bool(summary["fresh"] and owner_alive)
     newest_age: float | None = None
     for loop_name in _API_REQUIRED_TASK_LOOPS:
         loop_status = _task_worker_payload_status(loop_payloads.get(loop_name), max_age=max_age)
+        if (not owner_alive or loop_status.get("pid") != owner
+                or loop_status.get("loop") != loop_name):
+            loop_status["fresh"] = False
         loops[loop_name] = loop_status
         if not loop_status.get("fresh"):
             fresh_required = False
@@ -859,6 +874,744 @@ async def _run_brain_task(task: dict) -> str | None:
     return None
 
 
+def _next_evidence(conn: sqlite3.Connection) -> tuple | None:
+    from forven.agents.tools_core import probe_mission_evidence
+    from forven.research_missions import brain_feedback, brain_missions
+
+    requests = brain_feedback.requests(conn) + brain_feedback.blocked_requests(conn)
+    if not requests:
+        return None
+    limits = brain_missions.active_summary(conn)
+    for row, state, request in requests:
+        if request.get("stopped"):
+            return row, state, request, request["stopped"]
+        wait = None
+        if limits["active"] >= limits["max_concurrent"]:
+            wait = "Waiting for an active mission slot."
+        elif not conn.execute("SELECT 1 FROM agents WHERE id=? AND enabled=1", (request["agent"],)).fetchone():
+            wait = "Waiting for the assigned specialist to be enabled."
+        elif conn.execute("""
+            SELECT 1 FROM brain_research_missions m LEFT JOIN brain_mission_memory b ON b.mission_id=m.id
+            WHERE m.target_symbol IS ? AND m.target_timeframe IS ?
+              AND (m.state='active' OR (m.state IN ('completed','inconclusive') AND b.skeptic_status IN ('pending','running','retrying')))
+            LIMIT 1
+        """, (row["target_symbol"], row["target_timeframe"])).fetchone():
+            wait = "Waiting for research in the same market and timeframe."
+        else:
+            try:
+                brain_missions.check_evidence(
+                    conn, probe_mission_evidence, request["answer"].get("evidence_source", ""), request["agent"],
+                    row["category"], row["title"], row["hypothesis"], row["target_symbol"],
+                    row["target_timeframe"], request,
+                )
+            except brain_missions.BrainMissionError as exc:
+                wait = str(exc)
+        # Older workers saved the waiting request before the decision ledger
+        # represented holds. Reconcile that state once, without assigning work.
+        if not wait or state.get("waiting") != wait or (not request.get("revisit") and conn.execute(
+            "SELECT 1 FROM brain_decisions WHERE id=? AND outcome_observed='no_action'",
+            (request["decision_id"],),
+        ).fetchone()):
+            return row, state, request, wait
+    return None
+
+
+def _gap_collection(source: str) -> str | None:
+    from forven import data
+    from forven.dataeng import collector
+    from forven.research_missions import gap_alignment, gap_resolution as gaps
+
+    if not collector.collector_settings()["enabled"]:
+        return None
+    if index := gap_alignment.IV_REFERENCE.fullmatch(source):
+        stream, symbol, timeframe, venue = "iv", index[1], "1h", collector.IV_VENUE
+    elif market := gaps.series(source):
+        stream, pair, timeframe = market
+        symbol, venue = data.symbol_to_fs(pair), "canonical"
+    elif aligned := gap_alignment.REFERENCE.fullmatch(source):
+        stream, pair, _ = aligned.groups()
+        if "," in pair:
+            return None
+        timeframe = gap_alignment.NATIVE[stream]
+        symbol, venue = data.symbol_to_fs(pair), "canonical"
+    else:
+        return None
+    for item in collector.build_queue(collector.get_snapshot()):
+        row = item.row
+        if (row.stream == stream and row.venue == venue and row.symbol == symbol
+                and row.timeframe == timeframe and not row.frozen and not row.delisted):
+            return row.id
+    return None
+
+
+def _gap_history_request(conn: sqlite3.Connection, row: sqlite3.Row, source: str, missing: str) -> dict | None:
+    from forven import data
+    from forven.agents.tools_core import _mission_cutoff
+    from forven.dataeng import collector
+    from forven.research_missions import gap_alignment, gap_coverage, gap_resolution, gap_windows
+
+    market = gap_resolution.series(missing)
+    if not market or not collector.collector_settings()["enabled"]:
+        return None
+    stream, pair, tf = market
+    aligned = gap_alignment.REFERENCE.fullmatch(source)
+    combined = gap_coverage.REFERENCE.fullmatch(source)
+    sid = collector.series_id(stream, "canonical", data.symbol_to_fs(pair), tf)
+    snapshot = collector.get_snapshot()
+    if not snapshot or sid not in snapshot.by_id():
+        return None
+    import pandas as pd
+
+    step = pd.Timedelta(milliseconds=data._timeframe_to_ms(aligned[3] if aligned else combined[2] if combined else tf))
+    cutoff = _mission_cutoff()
+    scoped = gap_windows.scoped_row(conn, row, source, cutoff)
+    start, end, _ = gap_windows.bounds(scoped, step, cutoff, diagnostic=False)
+    if start is None:
+        return None
+    if stream != "ohlcv" and (aligned or (combined and stream in gap_alignment.NATIVE)):
+        start -= pd.Timedelta(tf)
+    if not collector.history_eligible(sid, snapshot, start, end):
+        return None
+    return {"series": sid, "start": start.isoformat(), "end": end.isoformat(),
+            "gap": row["id"], "version": row["updated_at"]}
+
+
+def _gap_specialist(row: sqlite3.Row, sources: list[str]) -> str:
+    if row["category"] in {"portfolio_gap", "risk_investigation", "risk_telemetry", "live_telemetry"} or any(
+        source.startswith(("ledger:", "trades:", "registry:")) for source in sources
+    ):
+        return "risk-manager"
+    return "quant-researcher"
+
+
+def _gap_plan_hold(row: sqlite3.Row, state: dict) -> dict | None:
+    """Keep malformed saved plans out of specialist queues and market scope lookups."""
+    from forven.research_missions import gap_resolution as gaps
+
+    plan = state.get("plan", {})
+    leads = plan.get("sources", []) if isinstance(plan, dict) else None
+    index = state.get("plan_index", 0)
+    remaining = state.get("plan_remaining", [])
+    override = state.get("override")
+    if (
+        (override and not isinstance(override, str))
+        or not isinstance(leads, list)
+        or any(not isinstance(lead, str) or not lead.strip() for lead in leads)
+        or type(index) is not int or not 0 <= index < max(1, len(leads))
+        or not isinstance(remaining, list)
+        or len(remaining) > 2
+        or (remaining and (override or state.get("plan_version") != row["updated_at"]))
+        or any(lead not in leads for lead in remaining)
+    ):
+        return gaps.changed(state, "operator", "Check the saved recovery plan.", stopped=True)
+    return None
+
+
+def _probe_gap(conn: sqlite3.Connection, row: sqlite3.Row, state: dict) -> tuple[dict, dict | None, str | dict | None, str]:
+    """Read outside the writer. A final round can verify two remaining leads in one tool call."""
+    from forven.agents.tools_core import gap_sample
+    from forven.research_missions import gap_alignment, gap_coverage, gap_resolution as gaps, mission_evidence
+
+    if hold := _gap_plan_hold(row, state):
+        return hold, None, None, ""
+    sources = state.get("plan_remaining") or [state["source"]]
+    agent = _gap_specialist(row, sources)
+    proofs, failures = [], []
+    for source in sources:
+        try:
+            proof = gap_sample(conn, row, source, agent)
+            if source.startswith("coverage:"):
+                state = {**state, "field_checks": proof["evidence"]["checks"]}
+            if proof["fingerprint"] in state.get("seen", []):
+                failures.append(f"{source} already investigated.")
+            else:
+                proofs.append(proof)
+        except (FileNotFoundError, gap_coverage.IncompleteCoverage) as exc:
+            missing_refs = [exc.reference if isinstance(exc, gap_alignment.MissingSeries) else source]
+            if isinstance(exc, gap_coverage.IncompleteCoverage):
+                state = {**state, "field_checks": exc.checks}
+                missing_refs = exc.missing
+            for missing in missing_refs:
+                if (gaps.series(missing) or gap_alignment.IV_REFERENCE.fullmatch(missing)) and state.get("attempts", 0) < gaps.MAX_JOBS:
+                    try:
+                        history = _gap_history_request(conn, row, source, missing)
+                        if history or (history := _gap_collection(missing)):
+                            return state, None, history, agent
+                    except (ValueError, TypeError, KeyError, OSError, OverflowError) as error:
+                        failures.append(str(error))
+            failures.append(
+                str(exc)
+                + (
+                    " No eligible automatic refresh. Check collector settings, backoff and coverage."
+                    if missing_refs
+                    else ""
+                )
+            )
+        except (ValueError, TypeError, OSError, KeyError, OverflowError) as exc:
+            failures.append(str(exc))
+    if proofs:
+        primary = proofs[0]
+        state = {**state, "source": primary["source"]}
+        if state.get("plan_remaining"):
+            state["plan_unavailable"] = [s for s in sources if s not in {p["source"] for p in proofs}]
+        if len(proofs) == 1:
+            return state, primary, None, agent
+        try:
+            return (
+                state,
+                mission_evidence.gap_proof(primary["source"], primary["evidence"], proofs[1:]),
+                None,
+                agent,
+            )
+        except ValueError as exc:
+            failures.append(str(exc))
+    return gaps.unavailable(row, state, " ".join(failures)), None, None, agent
+
+
+_GapCandidate = tuple[sqlite3.Row, dict, dict]
+_GapResult = tuple[dict, dict | None, str | dict | None, str]
+
+
+def _gap_batch(candidates: list[_GapCandidate], slots: int, *, owners: dict | None = None) -> list[_GapCandidate]:
+    """Give each specialist a turn. Reserve every third read for the oldest ordinary work."""
+    from forven.research_missions import gap_resolution as gaps
+
+    queues: dict[str, list[_GapCandidate]] = {}
+    ranks = {}
+    for item in candidates:
+        row, _, state = item
+        agent = _gap_specialist(row, state.get("plan_remaining") or [state["source"]])
+        queues.setdefault(agent, []).append(item)
+        ranks[row["id"]] = 0 if owners and row["id"] in owners else gaps.read_priority(row, state)
+    batch = []
+    while queues and len(batch) < slots:
+        for agent, queue in list(queues.items()):
+            index = 0 if len(batch) % 3 == 2 else min(
+                range(len(queue)), key=lambda i: ranks[queue[i][0]["id"]]
+            )
+            batch.append(queue.pop(index))
+            if not queue:
+                del queues[agent]
+            if len(batch) >= slots:
+                break
+    return batch
+
+
+def _probe_batch(conn: sqlite3.Connection, batch: list[_GapCandidate]) -> list[_GapResult | None]:
+    """Parallelize independent reads only. Return results in dispatch order."""
+    from forven import db
+    from forven.research_missions import gap_resolution as gaps
+
+    def read(item: _GapCandidate) -> _GapResult | None:
+        row, _, state = item
+        try:
+            with db.get_db_best_effort() as reader, db.kv_read_scope(connection=reader):
+                return _probe_gap(reader, row, state)
+        except Exception:
+            log.warning("Deferred evidence read for %s", row["id"], exc_info=True)
+            return None
+
+    waves: list[list[int]] = []
+    last: dict[tuple, int] = {}
+    for i, (_, _, state) in enumerate(batch):
+        sources = state.get("plan_remaining") or [state["source"]]
+        scopes = gaps._market_scopes(conn, sources) | {(s,) for s in sources}
+        wave = 1 + max((last.get(key, -1) for key in scopes), default=-1)
+        if wave == len(waves):
+            waves.append([])
+        waves[wave].append(i)
+        last.update(dict.fromkeys(scopes, wave))
+    results: list[_GapResult | None] = [None] * len(batch)
+    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="gap-read") as pool:
+        for indices in waves:
+            reads = {i: pool.submit(copy_context().run, read, batch[i]) for i in indices}
+            for i, future in reads.items():
+                results[i] = future.result()
+    return results
+
+
+_gap_scan_lock = threading.Lock()
+_GAP_REFILL_SECONDS = 15.0
+
+
+def _process_data_gaps(stopping: Callable[[], bool] | None = None) -> None:
+    if not _gap_scan_lock.acquire(blocking=False):
+        return
+    try:
+        _scan_data_gaps(stopping)
+    finally:
+        _gap_scan_lock.release()
+
+
+def _scan_data_gaps(stopping: Callable[[], bool] | None = None) -> None:
+    """Classify a bounded batch, then revalidate each assignment under the shared writer."""
+    from forven import brain, db
+    from forven.dataeng import collector
+    from forven.research_missions import brain_missions, gap_investigation, gap_resolution as gaps, gap_revisit
+    from forven.agents.tools_core import _mission_cutoff
+
+    if supervised_paper():
+        return
+    changes = []
+    candidates, assignments = [], []
+    watched = 0
+    collection = None
+    with db.get_db_best_effort() as conn:
+        if not _feedback_allowed(conn):
+            return
+        owners = gaps.links(conn)
+        watch = gap_revisit.due(conn) if gaps._tables(conn) else None
+        if watch:
+            saved = gaps._state(watch["saved"])
+            retry = None
+            if not saved.get("alternatives_checked") and saved.get("stopped") and saved.get("plan"):
+                retry = gaps.alternative(conn, watch, saved)
+            prior = (
+                gap_revisit.previous(conn, watch, saved) if not retry and watch["id"] not in owners else None
+            )
+            later = {
+                **saved,
+                "watch_after": int(time.time()) + gaps.RECHECK,
+                "watch_ready": False,
+                "alternatives_checked": True,
+            }
+            if retry:
+                changes.append((watch, saved, retry))
+            elif prior:
+                candidate = {**saved, "source": prior["source"], "plan_remaining": []}
+                _, fresh, job_request, agent = _probe_gap(conn, watch, candidate)
+                if fresh and gap_revisit.improved(prior, fresh):
+                    assignments.append((watch, saved, {**later, "source": prior["source"]}, fresh, agent))
+                elif job_request:
+                    collection = watch, saved, {**later, "watch_job": True}, job_request
+                else:
+                    changes.append((watch, saved, later))
+            else:
+                changes.append((watch, saved, later))
+        for row in gaps.due(conn, owners):
+            if watch and row["id"] == watch["id"]:
+                continue
+            old = gaps._state(row["saved"])
+            if old.get("invalid"):
+                continue
+            if old.get("version") != row["updated_at"] and old.get("status") not in {"reviewing", "collecting"}:
+                state = {
+                    k: v
+                    for k, v in old.items()
+                    if not k.startswith("plan") and k not in {"probe_reason", "field_checks"}
+                }
+            else:
+                state = old
+            state = {**state, "version": row["updated_at"]}
+            if old.get("stopped") and not old.get("watch_job"):
+                changes.append((row, old, gaps.changed(state, "operator", old["reason"], 86400)))
+                continue
+            if state.get("status") not in {"reviewing", "collecting"} and (hold := _gap_plan_hold(row, state)):
+                changes.append((row, old, hold))
+                continue
+            if state.get("after_contradiction") and state.get("status") in {"waiting", "pending"}:
+                pending = gaps.alternative(conn, row, state)
+                if not pending or pending["plan_remaining"] != state.get("plan_remaining"):
+                    changes.append(
+                        (
+                            row,
+                            old,
+                            gaps.changed(state, "operator", "Previous assignment changed.", stopped=True),
+                        )
+                    )
+                    continue
+            progress = gaps.progress(conn, state)
+            if state.get("watch_job") and (progress is None or progress["status"] != "collecting"):
+                if progress:
+                    progress = {
+                        **progress,
+                        "status": "operator",
+                        "watch_job": False,
+                        "watch_after": progress["next"],
+                    }
+                else:
+                    progress = gaps.changed(
+                        state,
+                        "operator",
+                        "Rechecking historical coverage after collection.",
+                        gaps.RECHECK,
+                        watch_job=False,
+                        watch_after=0,
+                    )
+            if progress:
+                changes.append((row, old, progress))
+                continue
+            if (
+                state.get("status") == "operator"
+                and state.get("plan_version") == row["updated_at"]
+                and state.get("plan", {}).get("sources") == []
+                and not state.get("override")
+                and not state.get("child_id")
+                and not state.get("job_id")
+                and not state.get("source")
+                and not state.get("decision_id")
+            ):
+                if watched < 2:
+                    watched += 1
+                    changes.append(
+                        (row, old, gap_investigation.watch_records(conn, row, state, _mission_cutoff()))
+                    )
+                continue
+            try:
+                source = gaps.source_for(row, state)
+            except (TypeError, ValueError, AttributeError):
+                source = ""
+            if not source:
+                changes.append((row, old, gaps.unavailable(row, state, gaps._UNAVAILABLE)))
+            else:
+                candidates.append((row, old, {**state, "source": source}))
+        batch = _gap_batch(candidates, 3 * brain_missions.MAX_CONCURRENT_ACTIVE - len(assignments), owners=owners)
+        for (row, old, _), result in zip(batch, _probe_batch(conn, batch)):
+            if result is None:
+                continue
+            state, proof, series_id, agent = result
+            if proof:
+                assignments.append((row, old, state, proof, agent))
+            elif series_id and not collection:
+                collection = row, old, state, series_id
+            elif series_id:
+                changes.append((row, old, gaps.changed(state, "waiting", "Waiting for the collector.", 90)))
+            else:
+                changes.append((row, old, state))
+    if not changes and not assignments and not collection:
+        return
+    reservation = None
+    with db.kv_write_scope(timeout_seconds=0.5) as conn:
+        # An in-flight read can outlive the poll that requested it. Do not
+        # admit new work if cancellation or a gateway handoff won the race.
+        if (stopping and stopping()) or not _feedback_allowed(conn):
+            return
+        for item, previous, new in changes:
+            if gaps.unchanged(conn, item, previous):
+                gaps.save(conn, item["id"], new)
+        # Reconcile terminal tasks before counting occupied slots, even when
+        # the Brain has not yet made its next Skeptic claim.
+        if assignments:
+            brain_missions.sync_missions(conn)
+        active = gaps.active_reviews(conn) if assignments else []
+        launched = 0
+        for row, old, state, proof, agent in assignments:
+            if stopping and stopping():
+                return
+            if gaps.unchanged(conn, row, old):
+                revisit = watch is not None and row["id"] == watch["id"]
+                if revisit:
+                    prior = gap_revisit.previous(conn, row, old)
+                    if (not prior or row["id"] in gaps.links(conn) or not gap_revisit.improved(prior, proof)):
+                        continue
+                result = gaps.dispatch(conn, row, state, proof, agent, brain_missions, brain.assign_task, db.kv_set,
+                                       recheck=prior["mid"] if revisit else None, active=active)
+                if result["status"] == "reviewing":
+                    active.append((result, None))
+                    launched += 1
+                if revisit and result["status"] != "reviewing":
+                    # Give proven improvements the next available slot ahead of unexamined holds.
+                    result = {**old, "watch_after": int(time.time()) + 60,
+                              "watch_ready": result["status"] == "waiting", "watch_reason": result["reason"]}
+                gaps.save(conn, row["id"], result)
+        if collection and not (stopping and stopping()):
+            row, old, state, series_id = collection
+            if not gaps.unchanged(conn, row, old):
+                return
+            if gaps.busy(conn, "collecting"):
+                if state.get("watch_job"):
+                    gaps.save(conn, row["id"], {**old, "watch_after": int(time.time()) + 90})
+                else:
+                    gaps.save(conn, row["id"], gaps.changed(state, "waiting", "Waiting for the collector.", 90))
+            else:
+                reservation = gaps.changed(state, "collecting", "Submitting to collector.", 300,
+                                           attempts=state.get("attempts", 0)+1, job_id=None)
+                gaps.save(conn, row["id"], reservation)
+    if batch or launched:
+        log.info("Gap recovery checked %d candidates, assigned %d reviews, reserved %d collections",
+                 len(batch), launched, int(bool(reservation)))
+    if reservation:
+        # submit_refresh owns its own transaction. A lost receipt never authorizes a second submission.
+        with db.get_db_best_effort() as conn:
+            if not _feedback_allowed(conn) or not gaps.unchanged(conn, row, reservation):
+                return
+        if isinstance(series_id, dict):
+            from forven.api_domains.data_ops import submit_gap_history
+
+            job = submit_gap_history(series_id)
+        else:
+            job = collector.submit_refresh(series=[series_id], mode="queue", origin="brain",
+                                           title=f"Recover data for {row['id']}")
+        with db.kv_write_scope(timeout_seconds=0.5) as conn:
+            if gaps.get(conn, row["id"]) == reservation:
+                gaps.save(conn, row["id"], gaps.changed(reservation, "collecting", "Waiting for collector.",
+                                                       30, job_id=job["id"]))
+
+
+def _enqueue_gap_investigation() -> None:
+    """One durable low-priority batch at a time. Never hold a writer during catalog scans or inference."""
+    from forven import db
+    from forven.research_missions import gap_investigation as planner
+
+    if supervised_paper():
+        return
+    with db.get_db_best_effort() as conn:
+        if not _feedback_allowed(conn):
+            return
+        queue = planner.queue_state(conn)
+        if time.time() < queue.get("next", 0):
+            return
+        rows = planner.select_batch(conn)
+        if not rows and not queue.get("task_id"):
+            return
+    with db.kv_write_scope(timeout_seconds=0.5) as conn:
+        if _feedback_allowed(conn):
+            planner.reserve(conn, rows, db.create_pending_task, db.kv_set)
+
+
+def _gap_packets(task_id: int) -> list[dict]:
+    from forven import db
+    from forven.agents.tools_core import _mission_cutoff
+    from forven.dataeng import lake
+    from forven.research_missions import gap_investigation as planner, gap_resolution as gaps
+
+    with db.get_db() as conn:
+        if not _feedback_allowed(conn):
+            raise AgentPaused("Gap investigation is waiting for Full Auto and budget.")
+        items = planner.owned(conn, task_id)
+        if not items:
+            raise CallbackExpired("No current gap investigation assignments.")
+        cutoff = _mission_cutoff()
+        catalog = {(f.stream, f.symbol.replace("-", "/"), f.timeframe)
+                   for f in lake.enumerate_series(streams=tuple(gaps.STREAM_FIELDS)) if f.venue == "canonical"}
+        return [planner.packet(conn, row, state, catalog, cutoff) for row, state in items]
+
+
+async def _investigate_gaps(task: dict, payload: dict) -> str | None:
+    from forven import db
+    from forven.agents.runner import _call_with_tools, reset_tool_context, set_tool_context
+    from forven.brain import resolve_brain_provider_model
+    from forven.redact import redact_dict
+    from forven.research_missions import gap_investigation as planner
+
+    if not task.get("claimed_at") or task.get("source") != "system" or payload.get("channel"):
+        raise CallbackExpired("Gap investigation requires a private system task.")
+    task_id = int(task["id"])
+    packets = await asyncio.to_thread(_gap_packets, task_id)
+    safe, _ = redact_dict({"gaps": packets})
+    provider, model = resolve_brain_provider_model()
+    tokens = set_tool_context("brain", f"B{task_id:04d}", tools_context="scheduled")
+    try:
+        response = await _call_with_tools(
+            provider, model, [{"role": "user", "content": json.dumps(safe, ensure_ascii=False)}],
+            planner.INSTRUCTIONS, tools=[], agent_id="brain", trace=[],
+        )
+    finally:
+        reset_tool_context(tokens)
+    _record_brain_spend(provider, model, response)
+    try:
+        plans = planner.validate(_brain_response_text(response), packets)
+        # Never rewrite a validated reference. Redact only the model's own free text.
+        for plan in plans.values():
+            plan["reason"], _ = redact_dict(plan["reason"])
+    except (TypeError, ValueError):
+        if db.requeue_brain_task(task_id, "Invalid gap investigation choices", claimed_at=task["claimed_at"],
+                                 backoff_seconds=(30,), max_retries=1,
+                                 exhausted_label="Invalid gap investigation response"):
+            return None
+        log.warning("Gap investigation failed validation for task %s", task_id)
+        return None
+    with db.kv_write_scope() as conn:
+        require_claim(conn, -task_id)
+        count = planner.apply(conn, task_id, plans, str(model or provider), packets=packets)
+        if not count:
+            raise CallbackExpired("Data gaps changed during investigation.")
+        summary = f"Investigated {count} recorded gaps. Evidence requires independent verification."
+        if not finish_brain_task(conn, task, result={"response": summary, "plans": plans, "model": model}):
+            raise ClaimLost("Gap investigation ownership changed.")
+    log.info("Brain gap investigation %s evaluated %s records", task_id, count)
+    return summary
+
+
+def _dispatch_evidence() -> None:
+    """Reserve a single child under the same writer as the task and mission."""
+    from forven import brain, db
+    from forven.agents.tools_core import probe_mission_evidence
+    from forven.research_missions import brain_feedback, brain_missions
+
+    if supervised_paper():
+        return
+    with db.get_db_best_effort() as conn:
+        if not _feedback_allowed(conn) or not _next_evidence(conn):
+            return
+    with db.kv_write_scope(timeout_seconds=0.5) as conn:
+        pending = _next_evidence(conn)
+        if not pending or not _feedback_allowed(conn):
+            return
+        row, state, request, wait = pending
+        mid = row["mission_id"]
+        revisit = request.get("revisit")
+        if revisit and wait:
+            db.kv_set(brain_feedback.revisit_key(mid), {
+                "waiting": None if request["stopped"] else wait, "stopped": request["stopped"],
+                "source": request["answer"]["evidence_source"], "required_through": request["required_through"],
+            })
+            return
+        if wait:
+            db.kv_set(brain_feedback.key(mid), {**state, "waiting": wait})
+            conn.execute(
+                """UPDATE brain_decisions SET outcome_observed='held', outcome_at=datetime('now'),
+                   action_taken=json_set(action_taken, '$.evidence_wait', ?)
+                   WHERE id=? AND outcome_observed IN ('no_action','held')""", (wait, request["decision_id"]),
+            )
+            return
+        title = (f"Revisit {mid} · {row['title']}" if revisit
+                 else f"Evidence {request['round']} for {request['root_id']} · {row['title']}")
+        result = brain_missions.launch_mission(
+            conn, title=title,
+            objective=row["objective"] if revisit else (
+                       "Collect local evidence for the deferred claim. Report sources, sample, window, "
+                       "measured results and remaining gaps. No new experiments or held-out tests. "
+                       "Requested check — " + request["answer"]["next_step"]),
+            category=row["category"], hypothesis=row["hypothesis"], disproof=row["disproof"],
+            target_symbol=row["target_symbol"], target_timeframe=row["target_timeframe"],
+            assigned_agent=request["agent"], brain_decision_id=None if revisit else request["decision_id"],
+            evidence_source=request["answer"]["evidence_source"], evidence_probe=probe_mission_evidence,
+            evidence_request=request, assign_task_fn=brain.assign_task,
+        )
+        child = result["mission"]
+        db.kv_set(brain_feedback.parent_key(child["id"]), request)
+        if revisit:
+            db.kv_set(brain_feedback.revisit_key(mid), {
+                "child_id": child["id"], "task_id": child["task_id"], "source": request["answer"]["evidence_source"],
+            })
+        else:
+            db.kv_set(brain_feedback.key(mid), {**state, "child_id": child["id"], "waiting": None})
+    log.info("Evidence mission %s for %s assigned to %s (task %s)",
+             child["id"], mid, child["assigned_agent"], child["task_id"])
+
+
+_REVIEW_BATCH = 3
+
+
+def _enqueue_skeptic_feedback() -> None:
+    """One private Brain turn per review, independent of periodic keepalive eligibility."""
+    from forven import db
+    from forven.agents.tools_core import probe_mission_evidence
+    from forven.research_missions import brain_feedback as feedback
+
+    if supervised_paper():
+        return
+    for _ in range(_REVIEW_BATCH):
+        with db.get_db_best_effort() as conn:
+            if not feedback.candidate(conn, probe_mission_evidence):
+                return
+        with db.kv_write_scope(timeout_seconds=0.5) as conn:
+            candidate = feedback.candidate(conn, probe_mission_evidence)
+            if not candidate or not _feedback_allowed(conn):
+                return
+            mid, state = candidate
+            task_id = db.create_pending_task(
+                conn, "brain_invoke", {"source": feedback.SOURCE, "mission_id": mid,
+                                       "message": f"Evaluate Skeptic feedback for {mid}."},
+                priority=1, source="system",
+            )
+            db.kv_set(feedback.key(mid), {**state, "task_id": task_id})
+
+
+async def _decide_skeptic_feedback(task: dict, payload: dict) -> str | None:
+    """Use the Brain's metered model path without tools or external delivery."""
+    from forven import brain_decisions, db
+    from forven.agents.runner import _call_with_tools, reset_tool_context, set_tool_context
+    from forven.brain import resolve_brain_provider_model
+    from forven.redact import redact_dict
+    from forven.research_missions import brain_feedback as feedback
+
+    task_id = int(task["id"])
+    mid = str(payload.get("mission_id") or "")
+    if not task.get("claimed_at") or task.get("source") != "system" or payload.get("channel"):
+        raise CallbackExpired("Skeptic feedback requires a private system task.")
+    with db.get_db() as conn:
+        snapshot = feedback.packet(conn, mid, task_id)
+        if not snapshot:
+            raise CallbackExpired("The Skeptic review changed or has already been addressed.")
+        if not _feedback_allowed(conn):
+            raise AgentPaused("Skeptic feedback is waiting for Full Auto and available budget.")
+    data, state = snapshot
+    evidence, _ = redact_dict(data)
+    cycle = f"B{task_id:04d}"
+    provider, model = resolve_brain_provider_model()
+    request = evidence.get("evidence_request")
+    instructions = feedback.INSTRUCTIONS + (feedback.REASSESS if request else "")
+    trace: list[dict] = []
+    tokens = set_tool_context("brain", cycle, tools_context="scheduled")
+    try:
+        response = await _call_with_tools(
+            provider, model, [{"role": "user", "content": json.dumps(evidence, ensure_ascii=False)}],
+            instructions, tools=[], agent_id="brain", trace=trace,
+        )
+    finally:
+        reset_tool_context(tokens)
+    _record_brain_spend(provider, model, response)
+    try:
+        answer, _ = redact_dict(feedback.validate(evidence, _brain_response_text(response)))
+    except (ValueError, TypeError):
+        if db.requeue_brain_task(
+            task_id, "Brain did not substantiate its response to the Skeptic",
+            claimed_at=task["claimed_at"], backoff_seconds=(30,), max_retries=1,
+            exhausted_label="Invalid Skeptic feedback decision",
+        ):
+            return None
+        log.warning("Brain feedback decision failed validation for %s", mid)
+        return None
+
+    previous_id = request["decision_id"] if request else state.get("decision_id")
+    phase = "Evidence reassessment" if request else "Skeptic follow-up" if previous_id else "Skeptic feedback"
+    summary = (f"{mid} · {answer['disposition'].replace('_', ' ')}\n{answer['reason']}\n"
+               f"{answer['effect']}\nNext check — {answer['next_step']}")
+    with db.kv_write_scope() as conn:
+        require_claim(conn, -task_id)
+        current = feedback.packet(conn, mid, task_id)
+        if not current:
+            raise CallbackExpired("Skeptic feedback was superseded during the turn.")
+        if current != snapshot:
+            # Retain the prior decision, if any, and allow a fresh comparison.
+            previous = {k: v for k, v in state.items() if k != "task_id"} if state.get("decision_id") else {}
+            db.kv_set(feedback.key(mid), previous)
+            if not finish_brain_task(conn, task, status="cancelled", error="Evidence changed during review."):
+                raise ClaimLost("Skeptic feedback ownership changed.")
+            return None
+        if not finish_brain_task(conn, task, result={
+            "response": summary, "skeptic_feedback": answer, "ai_trace": trace,
+        }):
+            raise ClaimLost("Skeptic feedback ownership changed.")
+        decision_id = brain_decisions.record_decision(
+            connection=conn, cycle_id=cycle,
+            situation_summary=f"{phase} · {mid} · {evidence['title']}\n{evidence['skeptic_notes']}",
+            decision_json={"source": feedback.SOURCE, "action_type": answer["disposition"],
+                           "review_version": state["version"], "previous_id": previous_id,
+                           "evidence": {k: v for k, v in evidence.items() if k not in {"finding", "primary_evidence"}}, "answer": answer},
+            action_taken=json.dumps({"response": summary, "tool_calls": []}, ensure_ascii=False),
+        )
+        conn.execute(
+            "UPDATE brain_decisions SET outcome_observed=?, outcome_at=datetime('now') WHERE id=?",
+            (brain_decisions.OUTCOME_NO_ACTION, decision_id),
+        )
+        db.kv_set(feedback.key(mid), {
+            "version": state["version"], "decision_id": decision_id, "answer": answer,
+            "previous_id": previous_id, "followed_up": bool(previous_id),
+            "receipt_offer": state.get("receipt_offer"),
+            "open": answer["disposition"] == "defer",
+        })
+        if request and request.get("gap_id"):
+            from forven.research_missions import gap_resolution
+            gap_resolution.finish(conn, request, answer, decision_id)
+        if request:
+            conn.execute("UPDATE agent_tasks SET status='reviewed' WHERE id=? AND status='done'", (data["task_id"],))
+    log.info("%s for %s saved as Brain decision %s", phase, mid, decision_id)
+    return summary
+
+
 async def _run_claimed_brain_task(task: dict) -> str | None:
     from forven.agent_context import IncompleteTask, experiment_review_active
     from forven.roster import is_experiment_review
@@ -880,6 +1633,13 @@ async def _run_claimed_brain_task(task: dict) -> str | None:
     if (experiment_review_active(payload.get("agent_id"), payload.get("tools_context"))
             or is_experiment_review(None, payload.get("task_type"))):
         raise IncompleteTask("Experiment reviews can only run through Missions.")
+
+    from forven.research_missions import brain_feedback, gap_investigation
+
+    if payload.get("source") == gap_investigation.SOURCE:
+        return await _investigate_gaps(task, payload)
+    if payload.get("source") == brain_feedback.SOURCE:
+        return await _decide_skeptic_feedback(task, payload)
 
     provider, model = resolve_brain_provider_model(
         payload.get("provider"),
@@ -971,6 +1731,21 @@ async def _run_claimed_brain_task(task: dict) -> str | None:
         )
 
     target = callback_target(payload)
+    if (task.get("claimed_at") and brain_tools_context == "scheduled"
+            and (source == "operator_ui" or (task.get("source") == "system"
+                 and source in {"scheduler", "keepalive", "agent_callback"}))):
+        from forven.redact import redact
+
+        with get_db() as conn:
+            feedback_context = brain_feedback.brief(
+                conn, task_id=target[0] if target else None, external=bool(payload.get("channel")),
+            )
+            if not payload.get("channel"):
+                from forven.research_missions import gap_catalog
+
+                feedback_context = (feedback_context or "") + gap_catalog.brief(conn, "brain", include_all=True)
+        if feedback_context:
+            context += redact(feedback_context)[0]
     completed_tasks = (
         _completed_agent_tasks_for_brain_callback(payload)
         if is_agent_callback or target is not None
@@ -1046,11 +1821,20 @@ async def _run_claimed_brain_task(task: dict) -> str | None:
     decision_token = set_active_decision_id(decision_id or None)
     brain_trace: list[dict] = []
     try:
+        # Keep diagnostic categories out of callbacks, external deliveries, user
+        # requests and the persisted request preview. Tool grants stay unchanged.
+        brief = ""
+        if (_mainnet_brief and source in {"scheduler", "keepalive"} and task.get("source") == "system"
+                and task.get("claimed_at") and brain_tools_context == "scheduled" and not payload.get("channel")):
+            try:
+                brief = await asyncio.to_thread(_mainnet_brief)
+            except Exception:
+                log.debug("Optional research diagnostics unavailable for this turn.")
         response = await _call_with_tools(
             provider,
             model,
             [{"role": "user", "content": message}],
-            context,
+            context + brief,
             tools=brain_tools,
             agent_id="brain",
             trace=brain_trace,
@@ -1155,6 +1939,23 @@ def release_runtime_worker_lock() -> None:
         lock.release()
 
 
+def runtime_lock_guard(home: Path) -> Callable[[], bool]:
+    """Bind a loop to this exact acquisition. Reacquiring cannot revive a stale owner."""
+    lock = _runtime_worker_lock_fd
+
+    def current() -> bool:
+        return (lock is not None and lock is _runtime_worker_lock_fd and lock.held
+                and lock.path == home / "api_runtime_worker.lock")
+
+    return current
+
+
+def on_mainnet_brief(reader: Callable[[], str] | None) -> None:
+    """Register the private planning projection on ordinary API and gateway workers."""
+    global _mainnet_brief
+    _mainnet_brief = reader
+
+
 def on_research_missions(has_work: Callable[[], bool], process_one: Callable[[], bool]) -> None:
     """Install the bounded comparison handler when the runtime owner starts."""
     global _mission_handlers
@@ -1185,6 +1986,137 @@ async def run_research_step(process_one: Callable[[], bool]) -> bool:
     except Exception:
         log.exception("Directed comparison stopped before its next checkpoint")
         return False
+
+
+async def run_claimed_agent_task(agent: dict, task: dict) -> dict | None:
+    """Apply the same timeout, retry and claim checks under either queue owner."""
+    from forven.async_utils import contain_process_exit
+    from forven.db import get_db, task_retry_count
+
+    def _persist_task_failure(
+        task_id: int, agent_id: str, error_text: str, exc_type: str, started_at: str | None,
+    ) -> None:
+        try:
+            with get_db() as conn:
+                changed = conn.execute(
+                    "UPDATE agent_tasks SET status='failed', error=?, completed_at=?, retry_at=NULL "
+                    "WHERE id=? AND agent_id=? AND status='running' AND started_at IS ? AND dismissed_at IS NULL",
+                    (error_text, datetime.now(timezone.utc).isoformat(), task_id, agent_id, started_at),
+                ).rowcount
+                if not changed:
+                    return
+                # H-O1: record the failure in the task audit_log
+                # so the per-task history shows the error cause.
+                try:
+                    from forven.db import append_task_audit_event
+                    append_task_audit_event(
+                        conn,
+                        int(task_id or 0),
+                        "failed",
+                        {
+                            "agent_id": agent_id,
+                            "error_type": exc_type,
+                            "error_summary": error_text[:200],
+                        },
+                    )
+                except Exception:
+                    log.debug("audit event append failed for task=%s", task_id, exc_info=True)
+        except Exception:
+            log.exception("Failed to persist failure status for task=%s", task_id)
+
+    def _requeue_agent_task_transient(
+        task_id: int, error_text: str, started_at: str | None, max_retries: int = 3,
+    ) -> str:
+        """Distinguish exhaustion from a lost claim or a failed retry write."""
+        try:
+            with get_db() as conn:
+                row = conn.execute(
+                    "SELECT retry_count FROM agent_tasks WHERE id=? AND agent_id=? AND status='running' "
+                    "AND started_at IS ? AND dismissed_at IS NULL", (task_id, agent.get("id"), started_at),
+                ).fetchone()
+                if row is None:
+                    return "stale"
+                retry_count = task_retry_count(row["retry_count"], max_retries)
+                if retry_count >= max_retries:
+                    return "exhausted"
+                retry_at = datetime.now(timezone.utc) + timedelta(
+                    seconds=60 * (retry_count + 1)
+                )
+                cur = conn.execute(
+                    "UPDATE agent_tasks SET status='pending', started_at=NULL, "
+                    "completed_at=NULL, retry_at=?, retry_count=?, error=? "
+                    "WHERE id=? AND agent_id=? AND status='running' AND started_at IS ? AND dismissed_at IS NULL",
+                    (
+                        retry_at.isoformat(),
+                        retry_count + 1,
+                        f"Transient retry {retry_count + 1}/{max_retries}: {error_text}"[:500],
+                        task_id, agent.get("id"), started_at,
+                    ),
+                )
+                if cur.rowcount == 0:
+                    return "stale"
+            return "requeued"
+        except Exception:
+            log.exception("Failed to requeue transient task=%s", task_id)
+            return "failed"
+
+    timeout_seconds = _resolve_agent_task_outer_timeout_seconds(task)
+    try:
+        return await asyncio.wait_for(
+            contain_process_exit(_run_agent_task(agent, task)),
+            timeout=timeout_seconds,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        if isinstance(exc, asyncio.TimeoutError):
+            error_text = f"Agent task timeout after {timeout_seconds:.0f}s"[:500]
+        else:
+            error_text = f"{type(exc).__name__}: {exc}"[:500] or "Unknown error"
+        # Transient SQLite lock contention: requeue with bounded
+        # retries rather than terminally failing, so a momentary
+        # write-lock storm doesn't permanently kill a backtest and
+        # starve its strategy of metrics (which would mislabel it).
+        if not isinstance(exc, asyncio.TimeoutError):
+            from forven.ai import is_transient_provider_exception
+            if is_transient_provider_exception(exc):
+                retry = await asyncio.to_thread(
+                    _requeue_agent_task_transient,
+                    int(task.get("id") or 0),
+                    error_text,
+                    task.get("_run_started_at", task.get("started_at")),
+                )
+                if retry == "stale":
+                    return {"error": error_text, "stale_claim": True}
+                if retry == "exhausted":
+                    error_text = f"Transient retries exhausted: {error_text}"[:500]
+                if retry == "requeued":
+                    log.warning(
+                        "Transient failure; requeued agent=%s task=%s: %s",
+                        agent.get("id"),
+                        task.get("id"),
+                        error_text,
+                    )
+                    return {"error": error_text, "requeued": True}
+        log.error(
+            "Agent runner failed for agent=%s task=%s: %s",
+            agent.get("id"),
+            task.get("id"),
+            error_text,
+            exc_info=not isinstance(exc, asyncio.TimeoutError),
+        )
+        # C18: persist failure on the task row so it's queryable.
+        # Otherwise the task can sit "running" forever after the
+        # runner raised before it could mark itself failed.
+        await asyncio.to_thread(
+            _persist_task_failure,
+            int(task.get("id") or 0),
+            str(agent.get("id") or ""),
+            error_text,
+            type(exc).__name__,
+            task.get("_run_started_at", task.get("started_at")),
+        )
+        return {"error": error_text}
 
 
 async def process_agent_tasks_once(concurrency: int = 5) -> int:
@@ -1254,7 +2186,9 @@ async def process_agent_tasks_once(concurrency: int = 5) -> int:
             cancelled_active: list[asyncio.Task] = []
             for task in list(_active_agent_tasks):
                 task_id = int(getattr(task, "_forven_agent_task_id", 0) or 0)
-                if task_id in terminal_task_ids and not task.done():
+                # A second cancel can interrupt the first cancellation's
+                # cleanup. Keep its agent and slot reserved until it exits.
+                if task_id in terminal_task_ids and not task.done() and not task.cancelling():
                     task.cancel()
                     cancelled_active.append(task)
             if cancelled_active:
@@ -1265,8 +2199,6 @@ async def process_agent_tasks_once(concurrency: int = 5) -> int:
                 for task in cancelled_active:
                     if task.done():
                         _forget_agent_task(task)
-                    else:
-                        _active_agent_tasks.discard(task)
             else:
                 await asyncio.sleep(0)
             for task in list(_active_agent_tasks):
@@ -1315,6 +2247,7 @@ async def process_agent_tasks_once(concurrency: int = 5) -> int:
         claim_budget = available_slots
         claimed_agent_ids: set[str] = set()
         exhausted_agent_ids: set[str] = set()
+        claim_error: Exception | None = None
         while len(claimed) < claim_budget:
             made_progress = False
             for agent in ordered_agents:
@@ -1323,7 +2256,15 @@ async def process_agent_tasks_once(concurrency: int = 5) -> int:
                 agent_id = str(agent.get("id") or "")
                 if not agent_id or agent_id in claimed_agent_ids or agent_id in exhausted_agent_ids:
                     continue
-                agent_claims = await asyncio.to_thread(_claim_for_agent, agent_id, 1)
+                try:
+                    agent_claims = await asyncio.to_thread(_claim_for_agent, agent_id, 1)
+                except Exception as exc:
+                    # Each agent claims in a separate transaction. A failed
+                    # claim must not strand earlier commits without a runner.
+                    log.exception("Could not claim tasks for agent %s", agent_id)
+                    claim_error = exc
+                    exhausted_agent_ids.add(agent_id)
+                    continue
                 if not agent_claims:
                     exhausted_agent_ids.add(agent_id)
                     continue
@@ -1343,136 +2284,15 @@ async def process_agent_tasks_once(concurrency: int = 5) -> int:
                 research = None
                 _mission_turn = True
         if not claimed and research is None:
+            if claim_error is not None:
+                raise claim_error
             return 0
 
         sem = asyncio.Semaphore(max(1, int(concurrency)))
 
-        def _persist_task_failure(
-            task_id: int, agent_id: str, error_text: str, exc_type: str, started_at: str | None,
-        ) -> None:
-            try:
-                with get_db() as conn:
-                    changed = conn.execute(
-                        "UPDATE agent_tasks SET status='failed', error=?, completed_at=? "
-                        "WHERE id=? AND agent_id=? AND status='running' AND started_at IS ?",
-                        (error_text, datetime.now(timezone.utc).isoformat(), task_id, agent_id, started_at),
-                    ).rowcount
-                    if not changed:
-                        return
-                    # H-O1: record the failure in the task audit_log
-                    # so the per-task history shows the error cause.
-                    try:
-                        from forven.db import append_task_audit_event
-                        append_task_audit_event(
-                            conn,
-                            int(task_id or 0),
-                            "failed",
-                            {
-                                "agent_id": agent_id,
-                                "error_type": exc_type,
-                                "error_summary": error_text[:200],
-                            },
-                        )
-                    except Exception:
-                        log.debug("audit event append failed for task=%s", task_id, exc_info=True)
-            except Exception:
-                log.exception("Failed to persist failure status for task=%s", task_id)
-
-        def _requeue_agent_task_transient(
-            task_id: int, error_text: str, started_at: str | None, max_retries: int = 3,
-        ) -> bool:
-            """Requeue a transiently-failed agent task with bounded retries.
-
-            Returns True when requeued, False when retries are exhausted (the
-            caller then persists a terminal failure). Used for SQLite lock
-            storms so a momentary contention spike doesn't permanently kill a
-            backtest and leave its strategy metric-less.
-            """
-            try:
-                with get_db() as conn:
-                    row = conn.execute(
-                        "SELECT retry_count FROM agent_tasks WHERE id=?", (task_id,)
-                    ).fetchone()
-                    retry_count = int(row["retry_count"] or 0) if row else 0
-                    if retry_count >= max_retries:
-                        return False
-                    retry_at = datetime.now(timezone.utc) + timedelta(
-                        seconds=60 * (retry_count + 1)
-                    )
-                    cur = conn.execute(
-                        "UPDATE agent_tasks SET status='pending', started_at=NULL, "
-                        "completed_at=NULL, retry_at=?, retry_count=?, error=? "
-                        "WHERE id=? AND status='running' AND started_at IS ?",
-                        (
-                            retry_at.isoformat(),
-                            retry_count + 1,
-                            f"Transient retry {retry_count + 1}/{max_retries}: {error_text}"[:500],
-                            task_id, started_at,
-                        ),
-                    )
-                    if cur.rowcount == 0:
-                        return False
-                return True
-            except Exception:
-                log.exception("Failed to requeue transient task=%s", task_id)
-                return False
-
         async def _run_one(agent: dict, task: dict) -> None:
-            from forven.async_utils import contain_process_exit
-
             async with sem:
-                timeout_seconds = _resolve_agent_task_outer_timeout_seconds(task)
-                try:
-                    await asyncio.wait_for(
-                        contain_process_exit(_run_agent_task(agent, task)),
-                        timeout=timeout_seconds,
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    if isinstance(exc, asyncio.TimeoutError):
-                        error_text = f"Agent task timeout after {timeout_seconds:.0f}s"[:500]
-                    else:
-                        error_text = f"{type(exc).__name__}: {exc}"[:500] or "Unknown error"
-                    # Transient SQLite lock contention: requeue with bounded
-                    # retries rather than terminally failing, so a momentary
-                    # write-lock storm doesn't permanently kill a backtest and
-                    # starve its strategy of metrics (which would mislabel it).
-                    if not isinstance(exc, asyncio.TimeoutError):
-                        from forven.ai import is_transient_provider_exception
-                        if is_transient_provider_exception(exc):
-                            requeued = await asyncio.to_thread(
-                                _requeue_agent_task_transient,
-                                int(task.get("id") or 0),
-                                error_text,
-                                task.get("_run_started_at", task.get("started_at")),
-                            )
-                            if requeued:
-                                log.warning(
-                                    "Transient failure; requeued agent=%s task=%s: %s",
-                                    agent.get("id"),
-                                    task.get("id"),
-                                    error_text,
-                                )
-                                return
-                    log.error(
-                        "Headless agent runner failed for agent=%s task=%s: %s",
-                        agent.get("id"),
-                        task.get("id"),
-                        error_text,
-                        exc_info=not isinstance(exc, asyncio.TimeoutError),
-                    )
-                    # C18: persist failure on the task row so it's queryable.
-                    # Otherwise the task can sit "running" forever after the
-                    # runner raised before it could mark itself failed.
-                    await asyncio.to_thread(
-                        _persist_task_failure,
-                        int(task.get("id") or 0),
-                        str(agent.get("id") or ""),
-                        error_text,
-                        type(exc).__name__,
-                        task.get("_run_started_at", task.get("started_at")),
-                    )
+                await run_claimed_agent_task(agent, task)
 
         started_tasks: list[asyncio.Task] = []
         comparison: asyncio.Task[bool] | None = None
@@ -1582,25 +2402,82 @@ async def _run_with_progress_watchdog(coro):
     """Run one Brain cycle, cutting it off only when it stops making progress."""
     from forven.agents.progress import run_with_progress_watchdog
 
-    return await run_with_progress_watchdog(
-        coro,
-        stall_seconds=_BRAIN_TASK_TIMEOUT_SECONDS,
-        max_seconds=_BRAIN_TASK_MAX_SECONDS,
-        label="Brain task timeout",
-    )
+    try:
+        return await run_with_progress_watchdog(
+            coro,
+            stall_seconds=_BRAIN_TASK_TIMEOUT_SECONDS,
+            max_seconds=_BRAIN_TASK_MAX_SECONDS,
+            label="Brain task timeout",
+        )
+    except asyncio.CancelledError as exc:
+        current = asyncio.current_task()
+        if current is None or current.cancelling():
+            raise
+        # A cancelled provider Future must reach the usual claim and
+        # uncertain-effect checks without stopping the entire queue worker.
+        raise RuntimeError("A Brain task dependency was cancelled before completion.") from exc
 
 
 async def process_brain_tasks_once(limit: int | None = None, *, gateway: ForvenBot | None = None) -> int:
     """Claim and execute one round of pending brain tasks."""
-    from forven.ai import _is_rate_limit_exception, is_transient_provider_exception
-    from forven.db import (
-        claim_pending_tasks, get_db, get_db_immediate, requeue_brain_task, tool_outcome_unknown,
-        unresolved_agent_call,
-    )
-
     # Defer entirely if another runtime (the Discord bot) owns task processing.
     if gateway is None and _bot_runtime_active():
         return 0
+    from forven.agents.progress import worker_heartbeat
+
+    def heartbeat() -> None:
+        if gateway is None:
+            _write_api_task_worker_heartbeat("brain", limit=limit)
+        else:
+            gateway._record_task_worker_heartbeat("brain")
+
+    with worker_heartbeat(heartbeat):
+        # Model calls can take minutes. Keep the local queue moving under the
+        # same owner and stop the timer when this poll returns or is cancelled.
+        done = asyncio.Event()
+        cancelled = threading.Event()
+        refill = asyncio.create_task(_refill_gap_slots(done, gateway, cancelled))
+        try:
+            return await _process_brain_queue(limit, gateway)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        finally:
+            done.set()
+            # A cancellation while draining must also stop fresh admissions.
+            # Keep ownership until any already reserved submission finishes.
+            try:
+                await asyncio.shield(refill)
+            except asyncio.CancelledError:
+                cancelled.set()
+                await refill
+                raise
+
+
+async def _refill_gap_slots(done: asyncio.Event, gateway: ForvenBot | None, cancelled: threading.Event) -> None:
+    def stopping() -> bool:
+        return cancelled.is_set() or (gateway is None and _bot_runtime_active())
+
+    while not done.is_set():
+        try:
+            await asyncio.wait_for(done.wait(), timeout=_GAP_REFILL_SECONDS)
+        except TimeoutError:
+            try:
+                if done.is_set() or stopping():
+                    return
+                await asyncio.to_thread(_process_data_gaps, stopping)
+            except Exception:
+                log.warning("Automatic gap refill deferred", exc_info=True)
+
+
+async def _process_brain_queue(limit: int | None, gateway: ForvenBot | None) -> int:
+    from forven.agents.progress import note_progress
+    from forven.ai import _is_rate_limit_exception, is_transient_provider_exception
+    from forven.db import (
+        brain_task_claim_limit, claim_pending_tasks, get_db, get_db_immediate, requeue_brain_task, tool_outcome_unknown,
+        unresolved_agent_call,
+    )
+
     # Do NOT block on manual/paused autonomy here. claim_pending_tasks() already
     # restricts the claim to user-source tasks in manual mode, so operator-
     # initiated chat (source='user') still runs while autonomous brain work stays
@@ -1614,16 +2491,38 @@ async def process_brain_tasks_once(limit: int | None = None, *, gateway: ForvenB
     except Exception:
         log.debug("Could not reconcile manual-mode backlog", exc_info=True)
 
-    claimed = [dict(row) for row in claim_pending_tasks("brain_invoke", limit=limit, priority=True)]
-    if not claimed:
-        # Idle tick: re-seed a brain cycle if the loop has stalled (e.g. a
-        # timed-out callback suppressed its retry and left nothing pending).
-        ensure_brain_keepalive()
-        return 0
+    try:
+        _enqueue_skeptic_feedback()
+    except Exception as exc:
+        log.warning("Could not queue Skeptic feedback (%s)", type(exc).__name__)
 
-    for task in claimed:
-        import time as _time
-        start_ts = _time.monotonic()
+    try:
+        await asyncio.to_thread(_dispatch_evidence)
+    except Exception as exc:
+        log.warning("Could not assign Skeptic evidence (%s)", type(exc).__name__)
+
+    try:
+        await asyncio.to_thread(_process_data_gaps)
+    except Exception as exc:
+        log.warning("Could not check recorded data gaps (%s)", type(exc).__name__, exc_info=True)
+
+    try:
+        await asyncio.to_thread(_enqueue_gap_investigation)
+    except Exception as exc:
+        log.warning("Could not queue gap investigation (%s)", type(exc).__name__, exc_info=True)
+
+    # These cycles execute serially. Claiming the whole batch up front makes
+    # later items look abandoned during a slow first turn. Also defer any item
+    # released by a pause until the next poll, so it cannot monopolize the batch.
+    claimed: list[int] = []
+    for _ in range(brain_task_claim_limit(limit)):
+        rows = claim_pending_tasks("brain_invoke", limit=1, exclude_ids=tuple(claimed))
+        if not rows:
+            break
+        task = dict(rows[0])
+        claimed.append(int(task["id"]))
+        note_progress()
+        start_ts = time.monotonic()
         payload = _task_payload_dict(task)
         cycle_source = str(payload.get("source") or "").strip()
         is_agent_callback = cycle_source == "agent_callback"
@@ -1638,7 +2537,7 @@ async def process_brain_tasks_once(limit: int | None = None, *, gateway: ForvenB
             if response and payload.get("channel"):
                 await _deliver_brain_reply(task, payload, response, gateway)
         except Exception as exc:
-            elapsed = _time.monotonic() - start_ts
+            elapsed = time.monotonic() - start_ts
             from forven.agents.progress import ProgressStalled
 
             if isinstance(exc, ProgressStalled):
@@ -1758,6 +2657,24 @@ async def process_brain_tasks_once(limit: int | None = None, *, gateway: ForvenB
         finally:
             if gateway is not None:
                 gateway._active_brain_task_ids.discard(int(task["id"]))
+
+    if not claimed:
+        # Re-seed only an idle queue, never the cycle we just finished.
+        ensure_brain_keepalive()
+
+    # Both the gateway and headless owner poll here, including idle rounds.
+    # Keep callbacks ahead of reviews and isolate review failures from the queue.
+    try:
+        from forven.agents.tools_brain import process_pending_skeptic_review
+
+        # Each claim independently checks mode, budget, lease and eligibility.
+        for _ in range(_REVIEW_BATCH):
+            if gateway is None and _bot_runtime_active():
+                break
+            if not await process_pending_skeptic_review():
+                break
+    except Exception as exc:
+        log.warning("Automatic Brain Skeptic check deferred (%s)", type(exc).__name__)
     return len(claimed)
 
 
@@ -1787,7 +2704,8 @@ async def run_headless_agent_loop(
     finally:
         active = list(_active_agent_tasks)
         for task in active:
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
         if active:
             await asyncio.gather(*active, return_exceptions=True)
         _active_agent_tasks.clear()

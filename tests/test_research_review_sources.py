@@ -23,7 +23,9 @@ from tests.test_research_reviews import _command
 
 
 @pytest.fixture
-def recorded(forven_db: Path) -> str:
+def recorded(forven_db: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    # Source capture predates the fixed comparison clock, even on a later host.
+    monkeypatch.setattr(hypotheses, "_now", lambda: "2025-01-01T00:00:00+00:00")
     with db.get_db_immediate() as conn:
         sid = seed_candidate(conn, cutoff="2026-01-01T00:00:00+00:00")
         conn.execute("UPDATE hypotheses SET lane='benchmarking',source_type='paper' WHERE id='H00012'")
@@ -161,3 +163,20 @@ def test_stale_local_inputs_cannot_publish_even_when_return_was_captured(
     assert scalar("SELECT COUNT(*) FROM research_review_reports") == 0
     assert scalar("SELECT COUNT(*) FROM agent_model_calls") == 2
     assert not worker.has_work()
+
+
+def test_source_permissions_apply_to_the_origin_and_every_artifact(recorded: str) -> None:
+    with db.get_db() as conn:
+        # A source allowed today still cannot explain an older observation.
+        with pytest.raises(Blocked, match="permissions"):
+            references.for_candidate(conn, recorded, as_of="2024-12-31T23:59:59Z")
+        assert len(references.for_candidate(conn, recorded, as_of="2024-12-31T20:00:00-04:00")) == 2
+
+    db.kv_set("forven:settings", {"research_settings": {"allowed_external_source_types": ["paper"]}})
+    with db.get_db_immediate() as conn:
+        conn.execute("UPDATE hypotheses SET source_type='book' WHERE id='H00012'")
+        with pytest.raises(Blocked, match="permissions"):
+            references.for_candidate(conn, recorded)
+        conn.execute("UPDATE hypotheses SET lane='exploration',source_type='agent_original' WHERE id='H00012'")
+        with pytest.raises(Blocked, match="permissions"):
+            references.for_candidate(conn, recorded)

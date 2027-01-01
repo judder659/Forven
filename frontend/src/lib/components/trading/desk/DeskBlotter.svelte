@@ -99,14 +99,15 @@
 			{/if}
 		</div>
 	</div>
-	<div class="flex flex-wrap justify-end gap-2">
-		{#if tab !== 'strategies' && (selectedSessionId || scope === 'strategy')}
-		<div class="my-2 inline-flex overflow-hidden rounded-full border border-sc-line2" role="group" aria-label="Scope">
+	{#if tab !== 'strategies' && (selectedSessionId || scope === 'strategy')}
+	<div class="scope">
+		<span>{scope === 'strategy' ? selectedSid || 'No strategy selected' : mode === 'paper' ? 'All paper strategies' : 'All live strategies'}</span>
+		<div class="inline-flex rounded-lg border border-sc-line2 bg-sc-bg p-[3px]" role="group" aria-label="Scope">
 			<button type="button" class={`px-2.5 py-0.5 text-[12px] ${scope === 'strategy' ? 'bg-sc-raise text-sc-ink' : 'text-sc-ink3'}`} aria-pressed={scope === 'strategy'} on:click={() => dispatch('scope', 'strategy')}>This strategy</button>
 			<button type="button" class={`px-2.5 py-0.5 text-[12px] ${scope === 'all' ? 'bg-sc-raise text-sc-ink' : 'text-sc-ink3'}`} aria-pressed={scope === 'all'} on:click={() => dispatch('scope', 'all')}>All {mode}</button>
 		</div>
-		{/if}
 	</div>
+	{/if}
 
 	{#if readOnly && tab !== 'strategies'}
 		<p class="border-b border-sc-line px-3 py-1.5 text-[12px] text-sc-ink3">Strategy records · Open Desk controls and expand Exchange details for current wallet positions, orders and fills.</p>
@@ -221,6 +222,10 @@
 
 <style>
 	section {padding:0 var(--pad);container:book / inline-size}
+	.scope {display:flex;justify-content:space-between;align-items:center;padding:10px 0;gap:7px;flex-wrap:wrap;border-bottom:1px solid var(--line)}
+	.scope span {font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+	.scope button {border-radius:5px;padding:4px 10px}
+	.scope button[aria-pressed=true] {background:#20314a;color:#e4edfc}
 	.populated {min-height:180px}
 	.table-wrap{container-type:inline-size}
 	table{font-size:13px;white-space:nowrap;text-align:right}

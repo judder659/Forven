@@ -759,12 +759,26 @@ def test_paper_edge_ignores_other_coins_and_non_replay_trades(env):
     assert edge["ok"] is False
 
 
-def test_overview_marks_what_each_probation_row_asks_of_the_operator(monkeypatch):
+def test_overview_marks_what_each_probation_row_asks_of_the_operator(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from forven import probation, probation_rules as rules
 
+    _strategy("S1", stage="live_graduated")
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO strategy_probation(strategy_id,state,size_pct,entered_at) VALUES ('S1',?,25,?)",
+            (rules.STATE_ACTIVE, NOW.isoformat()),
+        )
+        conn.executemany(
+            "INSERT INTO strategy_events(strategy_id,from_state,to_state,created_at) VALUES ('S1',?,?,?)",
+            [("gauntlet", "paper", (NOW - timedelta(days=10)).isoformat()),
+             ("paper", "live_graduated", NOW.isoformat())],
+        )
     k = rules.settings(probation.config())
     monkeypatch.setattr(probation, "get_automation", lambda: {"auto_entry": False, "auto_graduate": False, "auto_demote": True})
-    rec = {"strategy_id": "S1", "state": rules.STATE_ACTIVE, "size_pct": 25.0, "size_locked": False}
+    rec = probation.get_record("S1")
+    assert rec is not None
 
     trigger = {"key": "drawdown", "label": "Drawdown past the backtest's worst", "detail": ""}
     failed = probation._verdict(rec, {"live_trades": 3, "triggers": [trigger]}, {}, k)
@@ -780,9 +794,20 @@ def test_overview_marks_what_each_probation_row_asks_of_the_operator(monkeypatch
     assert done_at_a_loss["verdict"] == "failed" and "-3%" in done_at_a_loss["verdict_detail"]
 
     monkeypatch.setattr(probation, "_allocation_block", lambda *a: None)
-    step = probation._verdict(rec, {"live_trades": int(k["step_trades"]), "triggers": [],
-                                    "live_return_pct": 0.5, "live_net_usd": 1}, {}, k)
-    assert step["verdict"] == "step"
+    monkeypatch.setattr("forven.shared_pool.pool_active", lambda *a: False)
+    monkeypatch.setattr(probation, "ready_cache", lambda: {})
+    record = {"live_trades": int(k["step_trades"]), "triggers": [], "live_return_pct": 0.5, "live_net_usd": 1}
+    monkeypatch.setattr(probation, "live_record", lambda *a: record)
+    # A profitable ETH close cannot establish the BTC home-market result.
+    _trade("S1", tid="away")
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET asset='ETH' WHERE id='away'")
+    held, = probation.overview()["strategies"]
+    assert held["verdict"] is None
+    assert held["verdict_detail"].startswith("missing_home_evidence · BTC")
+    _trade("S1", tid="home")
+    step, = probation.overview()["strategies"]
+    assert step["verdict"] == "step" and "Earned" in step["verdict_detail"]
 
     assert probation._verdict(rec, {"live_trades": 0, "triggers": []}, {}, k)["verdict"] is None
 
@@ -2137,3 +2162,41 @@ def test_graduation_rechecks_the_accepted_reference_under_lock(ready_to_graduate
     with pytest.raises(probation.ProbationError, match="evidence changed"):
         probation.graduate("S1", actor="api", confirm="GO LIVE")
     assert probation.get_record("S1")["size_pct"] == 25
+
+
+@pytest.mark.parametrize("home", ["missing", "losing", "disputed"])
+def test_legacy_pool_cannot_raise_size_or_graduate_on_other_markets(
+    ready_to_graduate: object, monkeypatch: pytest.MonkeyPatch, home: str,
+) -> None:
+    from forven.paper_integrity import increase_hold
+    from forven.portfolio import pool_access
+
+    rec = probation.get_record("S1")
+    with get_db() as conn:
+        conn.executemany(
+            "INSERT INTO strategy_events(strategy_id,from_state,to_state,created_at) VALUES ('S1',?,?,?)",
+            [("gauntlet", "paper", (NOW - timedelta(days=10)).isoformat()),
+             ("paper", "live_graduated", rec["entered_at"])],
+        )
+        conn.execute("UPDATE trades SET asset='ETH' WHERE execution_type='paper'")
+        if home == "losing":
+            conn.execute("UPDATE trades SET asset='BTC',pnl_pct=-0.01 WHERE id='T0'")
+        if home == "disputed":
+            conn.execute("""UPDATE trades SET asset='BTC',closed_at=opened_at,
+                signal_data=json_set(signal_data,'$.late_entry',1,'$.close_reason','take_profit') WHERE id='T0'""")
+        code = {"missing": "missing", "losing": "nonpositive", "disputed": "unresolved"}[home]
+        assert increase_hold(conn, "S1").startswith(code + "_home")
+        monkeypatch.setattr(pool_access, "_checked_contract",
+                            lambda *a: ({"kind": "retained", "size_pct": 100}, {}))
+        with pytest.raises(ValueError, match="fresh"):
+            pool_access.permission(conn, "S1")
+    _assert_increases_blocked()
+    assert probation.entry_permission("S1")[1] == 0.25
+    probation.set_size("S1", 20, actor="api")
+    assert probation.get_record("S1")["size_pct"] == 20
+    with get_db() as conn:
+        # Later closes and approvals cannot retrospectively qualify a pooled start.
+        conn.execute("UPDATE trades SET asset='BTC',closed_at=? WHERE id='T1'", (rec["entered_at"],))
+        assert increase_hold(conn, "S1")
+        conn.execute("UPDATE trades SET asset='BTC',pnl_pct=0.02 WHERE id='T2'")
+        assert bool(increase_hold(conn, "S1")) == (home == "disputed")

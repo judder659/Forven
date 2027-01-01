@@ -430,6 +430,7 @@ def _normalize_best_backtest_metrics(raw_metrics: object) -> dict:
         "composite_robustness_score",
         "in_sample_sharpe",
         "out_of_sample_sharpe",
+        "scored_window",
         "backtest_months",
         "start_date",
         "end_date",
@@ -478,6 +479,20 @@ def _apply_full_window_overlay(normalized: dict, raw: dict) -> None:
     combined = combine_is_oos_metrics(in_sample, out_of_sample, risk=raw.get("window_risk", LEGACY_WINDOW_RISK))
     if not combined:
         return
+
+    # Whole-window confirmations score only the OOS bars. Older reports put
+    # warmup dates in the zero-trade IS placeholder, newer ones leave it undated.
+    # Keep both original slices for risk verification and ranking above.
+    if (
+        raw.get("scored_window") == "whole" and in_sample and out_of_sample
+        and in_sample.get("total_trades") == 0 and in_sample.get("total_return_pct") == 0
+    ):
+        scored = combine_is_oos_metrics(None, out_of_sample)
+        for key in (
+            "start_date", "end_date", "backtest_months", "duration_known",
+            "monthly_return_pct", "annualized_return_pct", "annualized_return_reliable",
+        ):
+            combined[key] = scored[key]
 
     normalized["combined"] = combined
     for key in (
@@ -911,6 +926,13 @@ def _enrich_strategy_rows_with_best_backtest(rows: list[dict]) -> list[dict]:
             if display_source:
                 merged_metrics = dict(display_source["metrics"])
         elif best:
+            # A selected run owns its window. Do not retain a different run's
+            # slice, dates or scoring mode when the selected report omits them.
+            for key in (
+                "scored_window", "in_sample", "out_of_sample", "combined", "start_date", "end_date",
+                "backtest_months", "monthly_return_pct", "annualized_return_pct", "annualized_return_reliable",
+            ):
+                merged_metrics.pop(key, None)
             merged_metrics.update(best["metrics"])
         elif not merged_metrics:
             display_source = latest

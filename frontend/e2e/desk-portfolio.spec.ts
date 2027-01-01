@@ -37,6 +37,9 @@ test('paper desk keeps strategy selection, lifetime performance and portfolio ri
 		!['/api/health/access', '/api/portfolio/pool/status'].includes(url.pathname), route => {
 		const path = new URL(route.request().url()).pathname;
 		if (route.request().method() !== 'GET') errors.push(path);
+		if (path === '/api/dashboard') {
+			return route.fulfill({ json: { prices: { BTC: 100, ETH: 100 }, prices_as_of: Date.now() / 1000 } });
+		}
 		if (path.endsWith('/chart')) return route.fulfill({ json: { bars } });
 		if (path === '/api/trading/journal') {
 			const strategy_id = new URL(route.request().url()).searchParams.get('strategy_id');

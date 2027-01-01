@@ -179,6 +179,12 @@ def record_book(
 ) -> None:
     """Called on an existing public mainnet L2 read. Keep no account information."""
     target = _book.get()
+    if target is not None and target.get("_asset", asset) != asset:
+        target = None  # An unrelated market read can only update the display cache.
+    if target is not None:
+        # A spread recheck supersedes the first read even if it cannot be parsed.
+        for key in ("_verified", "_received_ns", "arrival_quote"):
+            target.pop(key, None)
     try:
         now, received_ns = time.time_ns() // 1_000_000, time.monotonic_ns()
         quote = Quote(

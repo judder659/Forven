@@ -22,8 +22,8 @@ from __future__ import annotations
 
 import logging
 
-from forven.db import is_auto_resumable
-from forven.task_progress import list_resumable_tasks, mark_interrupted, resume_task
+from forven.db import is_auto_resumable, resume_interrupted_tasks_on_startup
+from forven.task_progress import mark_interrupted
 
 log = logging.getLogger("forven.lifecycle")
 
@@ -49,55 +49,6 @@ def mark_in_flight_tasks_interrupted() -> int:
     except Exception as exc:
         log.warning("mark_in_flight_tasks_interrupted failed: %s", exc)
         return 0
-
-
-def resume_interrupted_tasks_on_startup() -> int:
-    """Re-queue interrupted tasks on app open so in-flight work isn't dropped.
-
-    The Tauri sidecar lifecycle is close -> reopen. The shutdown hook flips
-    in-flight tasks to ``interrupted`` (recoverable), but until now nothing
-    re-queued them on the next open — they sat untouched unless an operator hit
-    the diagnostics endpoint, so the autonomous pipeline silently lost in-flight
-    work across every restart.
-
-    To avoid re-running half-applied side effects, a task is only auto-resumed
-    when it EITHER has a saved checkpoint (so the agent resumes from progress)
-    OR is of an idempotent/read-mostly type. Order-placing or external-mutating
-    tasks are skipped here and left to their own reconciliation paths.
-
-    Returns the number of tasks re-queued. Errors are swallowed (logged) so a
-    failure here can never block startup.
-    """
-    try:
-        resumable = list_resumable_tasks()
-    except Exception as exc:
-        log.warning("resume_interrupted_tasks_on_startup: list failed: %s", exc)
-        return 0
-
-    requeued = 0
-    skipped = 0
-    for task in resumable:
-        task_id = task.get("id")
-        if not isinstance(task_id, int):
-            continue
-        task_type = task.get("type") or task.get("task_type")
-        if not is_auto_resumable(task_type, int(task.get("checkpoint_count") or 0)):
-            skipped += 1
-            continue
-        try:
-            if resume_task(task_id):
-                requeued += 1
-        except Exception as exc:
-            log.warning("Could not resume interrupted task %s: %s", task_id, exc)
-
-    if requeued or skipped:
-        log.info(
-            "Startup resume: re-queued %d interrupted task(s); skipped %d "
-            "(no checkpoint and non-idempotent type)",
-            requeued,
-            skipped,
-        )
-    return requeued
 
 
 __all__ = [

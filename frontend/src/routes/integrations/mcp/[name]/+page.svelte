@@ -2,6 +2,7 @@
 	import { page } from '$app/stores';
 	import { beforeNavigate, goto } from '$app/navigation';
 	import IntegrationTabs from '$lib/components/integrations/IntegrationTabs.svelte';
+	import { ApiError } from '$lib/api/core';
 	import McpCredentialFields from '$lib/components/integrations/McpCredentialFields.svelte';
 	import { credentials, privateUrl, savedFields, type CredentialField } from '$lib/utils/mcpServerDraft';
 	import {
@@ -11,6 +12,7 @@
 
 	$: name = $page.params.name || '';
 	let server: MCPServer | null = null;
+	let toolFilter = '';
 	let tools: MCPToolDef[] = [];
 	let toolsError = '';
 	let toolsBusy = false;
@@ -60,14 +62,19 @@
 		toolsBusy = true;
 		toolsError = '';
 		try {
-			const result = await listMCPServerTools(selected.name);
+			const result = await listMCPServerTools(selected.name, selected.updated_at);
 			if (selected !== server) return;
 			tools = result.tools || [];
 			toolsLoaded = true;
-		} catch {
+		} catch (e) {
 			if (selected !== server) return;
 			tools = [];
-			toolsError = 'Check the configuration, test the connection and retry.';
+			if (e instanceof ApiError && e.status === 409) {
+				await load(selected.name);
+				if (server?.name === selected.name) toolsError = 'Server settings changed. Review them before checking its tools.';
+			} else {
+				toolsError = 'Check the configuration, test the connection and retry.';
+			}
 		} finally {
 			toolsBusy = false;
 		}
@@ -79,6 +86,7 @@
 		loading = true;
 		error = '';
 		server = null;
+		toolFilter = '';
 		tools = [];
 		toolsLoaded = false;
 		toolsError = '';
@@ -125,17 +133,20 @@
 	}
 
 	function parseList(raw: string): string[] {
-		return raw.split(/\s+/).filter(Boolean);
+		return raw.split(/[\s,]+/).filter(Boolean);
 	}
 
 	async function handleEdit() {
 		if (!server || busy || server.name !== name) return;
 		const selected = server;
 		editError = '';
-		const include = parseList(editToolsInclude);
+		const savedInclude = selected.tools_include ?? [];
+		const savedExclude = selected.tools_exclude;
+		const include = editToolsInclude === savedInclude.join(' ') ? savedInclude : parseList(editToolsInclude);
+		const exclude = editToolsExclude === savedExclude.join(' ') ? savedExclude : parseList(editToolsExclude);
 		const payload: MCPServerUpdatePayload = {
 			expected_updated_at: selected.updated_at,
-			tools_include: include.length ? include : null, tools_exclude: parseList(editToolsExclude),
+			tools_include: include.length ? include : null, tools_exclude: exclude,
 		};
 		try {
 			if (editTransport !== selected.transport) payload.transport = editTransport;
@@ -204,12 +215,18 @@
 		testBusy = true;
 		testMsg = '';
 		try {
-			const response = await testMCPServer(selected.name);
+			const response = await testMCPServer(selected.name, selected.updated_at);
 			if (selected === server) testMsg = response.ok
 				? 'OK · Connection verified'
 				: 'Connection failed. Check the command or URL, credentials and server availability.';
-		} catch {
-			if (selected === server) testMsg = 'Connection test unavailable. Check that Forven is running and retry.';
+		} catch (e) {
+			if (selected !== server) return;
+			if (e instanceof ApiError && e.status === 409) {
+				await load(selected.name);
+				if (server?.name === selected.name) testMsg = 'Server settings changed. Review them before testing again.';
+			} else {
+				testMsg = 'Connection test unavailable. Check that Forven is running and retry.';
+			}
 		} finally {
 			testBusy = false;
 		}
@@ -226,7 +243,7 @@
 </svelte:head>
 
 <IntegrationTabs active="tool-servers">
-<div class="p-4 text-sc-ink2">
+<div data-testid="tool-server-detail">
 	<a href="/integrations/mcp" class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3 hover:text-sc-ink">← All MCP servers</a>
 
 	{#if loading}
@@ -236,9 +253,9 @@
 			<button type="button" class="underline" on:click={() => void load(name)}>Retry</button>
 		</div>
 	{:else}
-		<div class="mt-3 flex flex-wrap items-center justify-between gap-3">
+		<div class="mt-3 work-card connection-header work-heading">
 			<div>
-				<h1 class="break-all text-xl font-bold font-mono text-sc-ink">{server.name}</h1>
+				<h2 class="break-all font-semibold">{server.name}</h2>
 				<p class="text-xs text-sc-ink3 mt-0.5">
 					{server.transport} • {server.enabled ? 'enabled' : 'disabled'}
 				</p>
@@ -391,8 +408,8 @@
 			</div>
 		{/if}
 
-		<div class="mt-6 grid grid-cols-1 lg:grid-cols-2 gap-4">
-			<div class="rounded-md border border-sc-line bg-sc-panel p-3">
+		<div class="mt-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
+			<div class="work-card p-4">
 				<h2 class="text-sm font-semibold mb-2">Configuration</h2>
 				<dl class="text-xs space-y-1.5">
 					<div class="flex">
@@ -457,7 +474,7 @@
 				</dl>
 			</div>
 
-			<div class="rounded-md border border-sc-line bg-sc-panel p-3">
+			<div class="work-card p-4">
 				<div class="flex flex-wrap items-center justify-between gap-2 mb-2">
 					<h2 class="text-sm font-semibold">
 						Discovered tools {toolsLoaded ? `(${tools.length})` : ''}
@@ -479,8 +496,9 @@
 				{:else if tools.length === 0}
 					<p class="text-xs text-sc-ink3">Server exposes no tools.</p>
 				{:else}
-					<ul class="text-xs space-y-2">
-						{#each tools as t (t.name)}
+					<input type="search" class="work-select w-full mb-3" aria-label="Filter tools" placeholder="Filter tools" bind:value={toolFilter} />
+					<ul class="text-[13px] space-y-3">
+						{#each tools.filter(t => t.name.toLowerCase().includes(toolFilter.trim().toLowerCase())) as t (t.name)}
 							<li class="border-l border-sc-line2 pl-2">
 								<div class="flex items-center gap-2">
 									<span class="break-all font-mono text-sc-ink">{t.name}</span>
@@ -509,6 +527,8 @@
 										)}</pre>
 								{/if}
 							</li>
+						{:else}
+							<li class="text-sc-ink3">No matching tools.</li>
 						{/each}
 					</ul>
 				{/if}

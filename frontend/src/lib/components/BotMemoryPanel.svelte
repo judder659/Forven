@@ -8,6 +8,7 @@
 	let query = '';
 	let submitted = '';
 	let loading = true;
+	let ready = false;
 	let error = '';
 	let request: AbortController | null = null;
 
@@ -15,16 +16,19 @@
 		return ts ? new Date(ts).toLocaleString() : '';
 	}
 
-	async function search() {
+	async function load(term: string) {
 		request?.abort();
 		const ctrl = new AbortController();
 		request = ctrl;
-		submitted = query.trim();
+		submitted = term;
 		loading = true;
 		error = '';
 		try {
 			const results = await getBotMemory(botId, 50, submitted, ctrl.signal);
-			if (!ctrl.signal.aborted) memoryEntries = results;
+			if (!ctrl.signal.aborted) {
+				memoryEntries = results;
+				ready = true;
+			}
 		} catch (e) {
 			if (!ctrl.signal.aborted) error = e instanceof Error ? e.message : 'Could not load bot memory.';
 		} finally {
@@ -33,27 +37,27 @@
 	}
 
 	onMount(() => {
-		void search();
+		void load('');
 		return () => request?.abort();
 	});
 </script>
 
-<form on:submit|preventDefault={search} class="flex flex-wrap items-end gap-2 p-4">
+<form on:submit|preventDefault={() => { if (ready) void load(query.trim()); }} class="flex flex-wrap items-end gap-2 p-4">
 	<label class="min-w-0 flex-1 basis-48 text-xs text-sc-ink2">
 		Search this bot’s memory
-		<input class="terminal-input mt-1 w-full" type="search" maxlength="256" bind:value={query}
+		<input class="terminal-input mt-1 w-full" type="search" maxlength="256" bind:value={query} disabled={!ready}
 			placeholder="Match all words" />
 	</label>
-	<button class="terminal-button">Search</button>
+	<button class="terminal-button" disabled={!ready}>Search</button>
 	{#if submitted || query}
-		<button type="button" class="terminal-button" on:click={() => { query = ''; void search(); }}>Clear</button>
+		<button type="button" class="terminal-button" on:click={() => { query = ''; void load(''); }}>Clear</button>
 	{/if}
 </form>
 
 {#if loading}
 	<p role="status" class="p-4 text-sm text-sc-ink2">Loading memory…</p>
 {:else if error}
-	<p role="alert" class="p-4 text-sm text-red-400">{error} <button class="underline" on:click={search}>Retry</button></p>
+	<p role="alert" class="p-4 text-sm text-red-400">{error} <button class="underline" on:click={() => load(submitted)}>Retry</button></p>
 {:else if !memoryEntries.length}
 	<p role="status" class="p-6 text-sm text-sc-ink2 [overflow-wrap:anywhere]">
 		{#if submitted}No notes match “{submitted}”. Try fewer words or clear the search.

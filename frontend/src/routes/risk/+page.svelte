@@ -1,8 +1,9 @@
 <script lang="ts">
+	import '$lib/components/ui/workspace.css';
 	import { pilot } from '$lib/stores/pilot';
 	import PilotPanel from '$lib/components/portfolio/PilotPanel.svelte';
 	import { goto } from '$app/navigation';
-	import { accountPolicy, exchangeEquity, resettableHalt } from '$lib/utils/tradingDesk/gates';
+	import { accountPolicy, exchangeEquity, resettableHalt, WALLET_MAX_AGE_MS } from '$lib/utils/tradingDesk/gates';
 	import { liveNetwork, exchangeLabel } from '$lib/utils/liveDashboard';
 	import { onDestroy, onMount, tick } from 'svelte';
 	import {
@@ -14,6 +15,7 @@
 		type ForvenRiskStatus,
 	} from '$lib/api';
 	import { reviewReset } from '$lib/stores/operatorReview';
+	import { ApiError } from '$lib/api/core';
 	import PortfolioPanel from '$lib/components/portfolio/PortfolioPanel.svelte';
 	import LimitReview from '$lib/components/risk/LimitReview.svelte';
 	import ErrorBanner from '$lib/components/ErrorBanner.svelte';
@@ -33,8 +35,8 @@
 	import RiskPositions from '$lib/components/risk/RiskPositions.svelte';
 	import RiskIcon from '$lib/components/risk/RiskIcon.svelte';
 	import {
-		accountReadings, activity, amount, breakerHealth, configuredCaps, distribution, scopedPositions, signedExposure, signedReadings,
-		riskLink, sectionFor, type Scope, type Section
+		accountReadings, activity, amount, breakerHealth, configuredCaps, distribution, paperPositionRows, scopedPositions, signedExposure, signedReadings,
+		riskLink, sectionFor, type Budget, type Scope, type Section
 	} from '$lib/components/risk/overview';
 
 	let dashboard: ForvenDashboardResponse | null = null;
@@ -42,9 +44,16 @@
 	let loading = true;
 	let error = '';
 	let readVersion = 0;
+	const maxAge = 45_000;
+	let freshUntil = 0;
+	let expiryTimer: ReturnType<typeof setTimeout> | undefined;
+	let walletFreshUntil = Infinity;
+	let walletStale = false;
+	let walletTimer: ReturnType<typeof setTimeout> | undefined;
+	type LimitChange = { kind: 'equity' } | { kind: 'cap' | 'clear'; strategy: string; current?: number; slice?: number };
 	let limitReview: {
 		accountScope: string; network: ReturnType<typeof liveNetwork>;
-		change: { kind: 'equity' } | { kind: 'cap' | 'clear'; strategy: string; current?: number; slice?: number };
+		change: LimitChange; mode: string; expiresAt: number;
 	} | null = null;
 	let realtime: RealtimeRefreshController | null = null;
 	let dashboardStale = false;
@@ -79,12 +88,14 @@
 			['safeguards', 'Rules & Controls']
 		]) as [Section, string][];
 
-	$: telemetryStale = dashboardStale || riskStale;
-	$: staleSources = [dashboardStale ? 'dashboard' : '', riskStale ? 'risk' : ''].filter(Boolean).join(' + ');
+	// Paper positions and signed pool reports do not depend on the live wallet snapshot.
+	$: liveWalletMissing = !shared && scope === 'live' && walletStale;
+	$: telemetryStale = dashboardStale || riskStale || liveWalletMissing;
+	$: staleSources = [dashboardStale ? 'dashboard' : '', riskStale ? 'risk' : '', liveWalletMissing ? 'live wallet' : ''].filter(Boolean).join(' + ');
 	$: unavailable = telemetryStale ? 'Waiting for current readings.' : dashboard?.account?.degraded && scope === 'live' && !shared
 		? 'Wallet data is incomplete.' : '';
 	$: livePoolActive = Boolean(risk?.portfolio_budget_live?.allocator === 'pool' || risk?.portfolio_budget_live?.shared_pool?.active);
-	$: readings = sharedLive && signed ? signedReadings(signed) : shared || telemetryStale ? [] : accountReadings(dashboard, risk);
+	$: readings = sharedLive && signed ? signedReadings(signed) : shared || telemetryStale || walletStale ? [] : accountReadings(dashboard, risk);
 	$: caps = !shared && !telemetryStale && !livePoolActive ? configuredCaps(risk) : [];
 	$: near = readings.filter(row => row.used >= row.limit * 0.75)
 		.sort((a, b) => b.used / b.limit - a.used / a.limit)[0];
@@ -191,10 +202,7 @@
 		if (scope !== 'paper') { paperTrades = null; return; }
 		try {
 			const result = await getForvenAllTrades({ execution_type: 'paper', status: 'OPEN', limit: 1000 });
-			if (version === paperVersion) {
-				paperTrades = result.total === result.trades.length && result.trades.every(t => t.execution_type === 'paper')
-					? result.trades : null;
-			}
+			if (version === paperVersion) paperTrades = paperPositionRows(result);
 		} catch {
 			if (version === paperVersion) paperTrades = null;
 		}
@@ -208,7 +216,7 @@
 		const target = url.hash.slice(1);
 		if (!target) scroller.scrollTop = 0;
 		else if (!pending && (!sharedMode || target === 'portfolio') &&
-			['limits', 'budget', 'liquidity', 'netting', 'regime', 'correlations', 'portfolio', 'allocation-receipt'].includes(target)) {
+			['limits', 'budget', 'liquidity', 'netting', 'regime', 'correlations', 'portfolio', 'allocation-receipt', 'pool-paper'].includes(target)) {
 			document.getElementById(target)?.scrollIntoView({ block: 'start' });
 		}
 	}
@@ -232,10 +240,13 @@
 		)
 	);
 	$: policy = accountPolicy(dashboard, risk);
-	$: tradingAllowed = (telemetryStale || sharedLive) && policy !== false ? null : policy;
-	$: canReset = !telemetryStale && resettableHalt(dashboard, risk);
-	$: canAdjustLimits = !telemetryStale && !!dashboard?.account?.account_scope
+	$: tradingAllowed = (telemetryStale || walletStale || sharedLive) && policy !== false ? null : policy;
+	$: canReset = !telemetryStale && !walletStale && resettableHalt(dashboard, risk);
+	$: canAdjustLimits = !shared && scope === 'live' && !telemetryStale && !!dashboard?.account?.account_scope
 		&& exchangeEquity(dashboard, Date.now()) !== null;
+	$: reviewValid = !!limitReview && canAdjustLimits && limitReview.mode === $pilot.mode
+		&& limitReview.accountScope === dashboard?.account?.account_scope && limitReview.network === network
+		&& unchangedLimit(limitReview.change, liveBudget);
 	$: tradingReason = tradingAllowed !== true && dashboard?.trading_reason === 'OK' ? 'Check the current account safeguards.' : dashboard?.trading_reason || (tradingAllowed === true ? 'OK' : 'Check account status');
 	$: killSwitchActive = Boolean(risk?.kill_switch_active || dashboard?.risk?.kill_switch_active);
 	$: dailyLossHalt = Boolean(risk?.daily_loss_halt || dashboard?.risk?.daily_loss_halt);
@@ -252,7 +263,7 @@
 	$: recoverySummary = recovery?.summary || risk?.recovery_summary || '';
 	$: recoveryRequiresOperator = Boolean(recovery?.requires_operator || risk?.recovery_requires_operator);
 
-	$: liveBudget = telemetryStale || shared || dashboard?.account?.degraded || risk?.portfolio_budget_live?.available === false ? null : risk?.portfolio_budget_live ?? null;
+	$: liveBudget = telemetryStale || walletStale || shared || dashboard?.account?.degraded || risk?.portfolio_budget_live?.available === false ? null : risk?.portfolio_budget_live ?? null;
 	$: liveBudgetRiskUsed = livePoolActive
 		? Number(liveBudget?.shared_pool?.normal_risk_used_usd ?? liveBudget?.shared_pool?.total_risk_used_usd ?? NaN)
 		: Number(liveBudget?.total_open_risk_usd ?? NaN);
@@ -291,6 +302,7 @@
 
 	async function loadRiskData() {
 		const read = ++readVersion;
+		const requestedAt = Date.now();
 		if (!loading && scope === 'paper') void loadPaper(scope);
 		const [dashboardResult, riskResult] = await Promise.allSettled([
 			getForvenDashboard(),
@@ -304,6 +316,7 @@
 			dashboardStale = false;
 		} else {
 			dashboardStale = true;
+			if (dashboardResult.status === 'rejected' && accessDenied(dashboardResult.reason)) dashboard = null;
 		}
 
 		if (riskResult.status === 'fulfilled' && riskResult.value) {
@@ -311,25 +324,65 @@
 			riskStale = false;
 		} else {
 			riskStale = true;
+			if (riskResult.status === 'rejected' && accessDenied(riskResult.reason)) risk = null;
 		}
 
-		if (dashboardStale && riskStale) {
-			error = 'Risk telemetry unavailable.';
+		clearTimeout(expiryTimer);
+		clearTimeout(walletTimer);
+		freshUntil = requestedAt + maxAge;
+		walletFreshUntil = Infinity;
+		walletStale = false;
+		if (!dashboardStale && !riskStale) {
+			const account = dashboard?.account;
+			const currentNetwork = liveNetwork(dashboard);
+			if (risk?.recovery_network && currentNetwork && risk.recovery_network !== currentNetwork) {
+				walletStale = true;
+				error = 'The risk report and wallet network disagree. Refresh before changing limits.';
+			}
+			if (['exchange', 'books_only', 'books_aggregate'].includes(account?.source ?? '')) {
+				walletFreshUntil = Date.parse(account?.synced_at ?? '') + WALLET_MAX_AGE_MS;
+				const walletRemaining = walletFreshUntil - Date.now();
+				if (walletRemaining <= 0 || exchangeEquity(dashboard, Date.now()) === null) walletStale = true;
+				else walletTimer = setTimeout(() => { walletStale = true; }, walletRemaining);
+			}
 		}
-
-		if (!dashboardStale && !riskStale) lastTelemetryAt = new Date();
+		const remaining = freshUntil - Date.now();
+		if (remaining <= 0) markOverdue();
+		if (dashboardStale && riskStale) error = 'Risk telemetry unavailable.';
+		if (!dashboardStale && !riskStale) {
+			lastTelemetryAt = new Date(requestedAt);
+			expiryTimer = setTimeout(markOverdue, remaining);
+		}
 
 		loading = false;
 	}
 
+	function markOverdue(): void {
+		dashboardStale = true;
+		riskStale = true;
+	}
+
+	function accessDenied(error: unknown): boolean {
+		return error instanceof ApiError && [401, 403].includes(error.status);
+	}
+
+	function unchangedLimit(change: LimitChange, budget: Budget | null): boolean {
+		if (change.kind === 'equity') return true;
+		if (!budget || budget.ceiling_error) return false;
+		const row = budget.strategy_sizing?.find(item => item.strategy_id === change.strategy);
+		if (!row) return change.kind === 'cap' && change.current == null && !!budget.ceilings_missing?.includes(change.strategy);
+		return (row.manual_usd ?? undefined) === change.current && (change.kind !== 'clear' || row.mode === 'manual');
+	}
+
 	function requestLimit(kind: 'equity' | 'cap' | 'clear', strategy = '', current?: number): void {
 		const accountScope = dashboard?.account?.account_scope;
-		if (shared || limitReview || !canAdjustLimits || !accountScope || exchangeEquity(dashboard, Date.now()) === null) {
+		if (shared || limitReview || !canAdjustLimits || !accountScope || Date.now() >= freshUntil || exchangeEquity(dashboard, Date.now()) === null) {
 			error = 'Refresh Risk and check the live wallet before changing these limits.';
 			return;
 		}
 		limitReview = {
 			accountScope, network: liveNetwork(dashboard),
+			mode: $pilot.mode, expiresAt: Date.now() + maxAge,
 			change: kind === 'equity' ? { kind } : { kind, strategy, current, slice: capitalSlice?.slice_usd ?? undefined },
 		};
 	}
@@ -350,6 +403,8 @@
 	onDestroy(() => {
 		readVersion++;
 		paperVersion++;
+		clearTimeout(expiryTimer);
+		clearTimeout(walletTimer);
 		realtime?.stop();
 		realtime = null;
 	});
@@ -360,12 +415,23 @@
 	<meta name="description" content="Monitor drawdown, kill-switch state, and live portfolio risk guardrails." />
 </svelte:head>
 
-{#if limitReview && !shared}
-	<LimitReview {...limitReview} dismiss={() => limitReview = null} refresh={() => void loadRiskData()} />
+{#if limitReview}
+	<LimitReview accountScope={limitReview.accountScope} network={limitReview.network} change={limitReview.change}
+		valid={reviewValid} expiresAt={Math.min(limitReview.expiresAt, freshUntil, walletFreshUntil)}
+		dismiss={() => limitReview = null} refresh={() => void loadRiskData()} />
 {/if}
 
+{#snippet usage(used: number, limit: number)}
+	{#if Number.isFinite(used) && Number.isFinite(limit) && limit > 0}
+		<div class="usage" aria-hidden="true">
+			<span class:near={used >= limit * .75} class:full={used >= limit}
+				style:width={Math.min(100, Math.max(0, used / limit * 100)) + '%'}></span>
+		</div>
+	{/if}
+{/snippet}
+
 <div class="h-full overflow-y-auto" bind:this={scroller}>
-<div class="risk-shell">
+<div class="risk-shell" data-testid="risk-page">
 	<header class="flex flex-wrap items-center gap-3">
 		<h1 class="flex items-center gap-2 text-[24px] font-semibold tracking-tight text-sc-ink">
 			<svg width="23" height="23" viewBox="0 0 24 24" class="text-sc-accent" fill="currentColor" aria-hidden="true">
@@ -381,9 +447,12 @@
 			<span class="inline-block size-2 shrink-0 rounded-full {critical ? 'bg-red-400' : caution ? 'bg-amber-400' : 'bg-emerald-400'}" aria-hidden="true"></span>
 			{scope === 'paper' ? 'Simulated · Separate balances' : exchangeLabel(sharedLive ? signed?.network ?? $pilot.localNetwork ?? network : network)}
 		</span>
-		<a class="settings ml-auto inline-flex min-h-9 items-center gap-1.5 rounded-md border border-sc-line2 bg-sc-panel px-3 py-1.5 text-xs font-medium text-sc-ink2 transition-colors hover:border-sc-ink4 hover:text-sc-ink" href="/settings#trading" aria-label="Trading settings">
-			<RiskIcon name="sliders" size={14} /><span>Limits</span>
-		</a>
+		<div class="work-actions ml-auto">
+			<a class="work-button" href={scope === 'paper' ? '/paper-trades' : '/live-trades'}>{scope === 'paper' ? 'Paper desk' : 'Live desk'} ↗</a>
+			<a class="work-button" href="/settings#trading" aria-label="Trading settings">
+				<RiskIcon name="sliders" size={14} /><span>Limits</span>
+			</a>
+		</div>
 	</header>
 
 	{#if !sharedLive || signed || readOnly}
@@ -528,6 +597,7 @@
 								Check live budget
 							{/if}
 						</span>
+						{#if hasOpenRisk}{@render usage(liveBudgetRiskUsed, liveBudgetRiskLimit)}{/if}
 					</div>
 					<div class="kpi">
 						<span class="kpi-label">Daily Loss Used</span>
@@ -537,6 +607,7 @@
 						<span class="kpi-sub">
 							{dailyRow.limit > 0 ? Math.round((dailyRow.used / dailyRow.limit) * 100) : 0}% of {usd(dailyRow.limit)} limit
 						</span>
+						{@render usage(dailyRow.used, dailyRow.limit)}
 					</div>
 					<div class="kpi">
 						<span class="kpi-label">Drop From Peak</span>
@@ -546,9 +617,10 @@
 						<span class="kpi-sub">
 							{usd(ddRow.used)} below {usd(highWaterMark)} peak
 						</span>
+						{@render usage(ddRow.used, ddRow.limit)}
 					</div>
 				</section>
-			{:else if !telemetryStale && !shared && scope === 'paper'}
+			{:else if !telemetryStale && !sharedLive && scope === 'paper'}
 				<section class="kpi-grid" aria-label="Paper risk summary">
 					<div class="kpi">
 						<span class="kpi-label">Sandbox Balance</span>
@@ -565,13 +637,15 @@
 						<strong class="kpi-val">{amount(paperPerTradeRisk) ? formatPct(paperPerTradeRisk) : 'unverified'}</strong>
 						<span class="kpi-sub">Of $10k sandbox</span>
 					</div>
-					<div class="kpi">
-						<span class="kpi-label">Live account · reference</span>
-						<strong class="kpi-val {tradingAllowed === false ? 'text-red-400' : tradingAllowed === true ? 'text-emerald-400' : ''}">
-							{tradingAllowed === false ? 'Halted' : tradingAllowed === true ? 'Clear' : 'Checking'}
-						</strong>
-						<span class="kpi-sub">Live orders only</span>
-					</div>
+					{#if !shared}
+						<div class="kpi">
+							<span class="kpi-label">Live account · reference</span>
+							<strong class="kpi-val {tradingAllowed === false ? 'text-red-400' : tradingAllowed === true ? 'text-emerald-400' : ''}">
+								{tradingAllowed === false ? 'Halted' : tradingAllowed === true ? 'Clear' : 'Checking'}
+							</strong>
+							<span class="kpi-sub">Live orders only</span>
+						</div>
+					{/if}
 				</section>
 			{:else if sharedLive && signed}
 				<section class="kpi-grid" aria-label="Shared account summary">
@@ -683,7 +757,7 @@
 			<!-- RULES & CONTROLS TAB -->
 			<div class="rules-grid" class:single={scope !== 'live'}>
 				<div id="regime" class="scroll-mt-6 min-w-0">
-					<RegimeGatePanel gate={risk?.regime_gate} {scope} on:changed={() => loadRiskData()} />
+					<RegimeGatePanel gate={riskStale ? null : risk?.regime_gate} {scope} on:changed={() => loadRiskData()} />
 				</div>
 
 				{#if scope === 'live'}
@@ -743,7 +817,7 @@
 				{/if}
 			</div>
 
-			{#if !shared}
+			{#if !shared && scope === 'live'}
 				<section id="limits" class="scroll-mt-6 grid gap-3.5 rounded-xl border border-sc-line bg-sc-panel p-[var(--space)]">
 					<div class="flex flex-wrap items-center justify-between gap-2">
 						<div>
@@ -805,6 +879,8 @@
 						<a href="/diagnostics" class="text-sc-ink2 hover:text-sc-ink hover:underline">System diagnostics →</a>
 					</div>
 				</section>
+			{:else if !shared}
+				<a class="text-xs text-sc-accent hover:underline" href="/risk?scope=live#limits">Review live balance baselines →</a>
 			{/if}
 
 			{#if scope === 'live'}
@@ -843,7 +919,7 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--gap);
-		max-width: 1180px;
+		max-width: 1440px;
 		margin: auto;
 		padding: var(--space);
 		font-variant-numeric: tabular-nums;
@@ -899,9 +975,14 @@
 	.kpi {
 		@apply flex flex-col gap-0.5 rounded-xl border border-sc-line bg-sc-panel px-3.5 py-3;
 	}
-	.kpi-label { @apply text-[11.5px] font-medium text-sc-ink3; }
-	.kpi-val { @apply text-[20px] font-semibold tracking-tight text-sc-ink; }
-	.kpi-sub { @apply text-[11.5px] text-sc-ink3; }
+	.kpi:first-child { background: linear-gradient(115deg, #192c44, #101824); }
+	.usage { height: 4px; background: #27364a; margin-top: 9px; border-radius: 5px; overflow: hidden; }
+	.usage span { display: block; height: 100%; background: #8dbfff; }
+	.usage .near { background: #f9bd61; }
+	.usage .full { background: #ff7587; }
+	.kpi-label { font-size: 13px; color: #b0c2d9; }
+	.kpi-val { @apply text-[22px] font-semibold tracking-tight text-sc-ink; }
+	.kpi-sub { font-size: 12px; color: #a4b5cc; }
 
 	.rules-grid {
 		display: grid;

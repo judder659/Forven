@@ -86,7 +86,20 @@ export async function getJournal(
 
 // ---- Compact fills ----
 
+/** Display-only attribution from exchange history, separate from measured results. */
+export interface DeskReconstruction {
+	method: 'matched' | 'candidate' | 'shared' | 'delayed';
+	exit_time_ms: number;
+	exit_price: number;
+	daily_allocation: boolean;
+	gross_usd: number;
+	fees_usd: number;
+	funding_credit_usd: number;
+	estimated_pnl_usd: number;
+}
+
 export interface DeskFill extends NetMeasurement {
+	reconstruction?: DeskReconstruction;
 	id: string;
 	strategy_id: string;
 	asset: string | null;
@@ -103,6 +116,9 @@ export interface DeskFill extends NetMeasurement {
 	opened_at: string | null;
 	closed_at: string | null;
 	gross_pnl_usd: number | null;
+	/** Price change on recorded fills only, before costs. Never use for net metrics. */
+	recorded_fill_pnl_usd?: number | null;
+	net_gap?: 'carried' | 'unresolved_fill' | 'exit_order' | 'account' | 'netted_costs' | 'costs';
 	/** Net of recorded fees and funding (closed trades only). */
 	net_pnl_usd: number | null;
 	costs_usd: number | null;

@@ -21,7 +21,7 @@ from forven.strategies.paper_reconcile import ReconcileAction
 from tests.live_authorization import authorize_full_size
 from tests.test_execution_hardening import setup_account
 from tests.test_portfolio_fit_evidence import _admit
-from tests.test_portfolio_order_bounds import venue as venue
+from tests.test_portfolio_order_bounds import quote_clock as quote_clock, venue as venue
 from tests.test_scanner_pool_sizing import _add_peer
 
 
@@ -127,16 +127,59 @@ def test_checked_positions_distinguishes_verified_value_and_route() -> None:
             checked_positions(state, [signed], netted=False)
 
 
-@pytest.mark.usefixtures("liquid_market")
+def _renew_peer(case: str) -> None:
+    from tests.test_promotion_execution_contract import _contract
+
+    with get_db() as conn:
+        admission = conn.execute(
+            "SELECT id FROM strategy_events WHERE strategy_id='S2' AND from_state<>to_state ORDER BY id DESC LIMIT 1"
+        ).fetchone()[0]
+        conn.execute("UPDATE strategy_events SET created_at='2025-01-01' WHERE id=?", (admission,))
+        conn.execute("UPDATE trades SET timeframe='1d', opened_at='2025-01-03' WHERE id='peer'")
+        contract = _contract(timeframe="1d")
+        prior = {**contract, "engine_version": contract["engine_version"] - 1}
+        if case == "changed_rules":
+            prior["leverage"] = 3
+        if case == "same_engine":
+            prior = contract
+        for rid, cfg, at in [
+            ("earlier-S2", prior, "2025-01-02"),
+            ("approved-S2", contract, "2025-01-02T12:00" if case == "late_entry" else "2025-01-04"),
+        ]:
+            details = {
+                "event": "live_execution_baseline", "live_admission_event_id": admission,
+                "research_gates_revalidated": False,
+                "execution_validation": {"verified": True, "result_id": rid, "contract": cfg,
+                                         "scope": "existing_live_execution"},
+            }
+            actor = "system" if case == "unreviewed" and cfg is prior else "ui"
+            conn.execute(
+                """INSERT INTO strategy_events(strategy_id,from_state,to_state,actor,reason,details_json,created_at)
+                   VALUES ('S2','live_graduated','live_graduated',?,'reviewed',?,?)""",
+                (actor, json.dumps(details), at),
+            )
+
+
+@pytest.mark.usefixtures("liquid_market", "quote_clock")
 @pytest.mark.parametrize(
     "case",
     [
         "empty",
+        "pending_coin",
+        "sweep_mismatch",
+        "equity_tick",
+        "equity_jump",
         "same",
         "opposite",
         "wrong_curve",
         "wrong_asset",
         "wrong_result",
+        "upgraded",
+        "upgraded_correlated",
+        "changed_rules",
+        "same_engine",
+        "late_entry",
+        "unreviewed",
         "lower_share_during_quote",
         "new_fill_during_quote",
         "lost_curve_during_quote",
@@ -146,6 +189,8 @@ def test_checked_positions_distinguishes_verified_value_and_route() -> None:
         "extra_position_during_quote",
         "unmatched_notional",
         "changed_at_signer",
+        "unapproved_wallet",
+        "unknown_leverage_error",
     ],
 )
 def test_final_sdk_size(
@@ -154,12 +199,21 @@ def test_final_sdk_size(
     setup_account()
     contract = _retained("S1", "BTC")
     root = repo_results_dir()
-    if case not in {"empty", "lower_share_during_quote", "new_fill_during_quote"}:
-        _retained("S2", "ETH", sign=1 if case in {"same", "wrong_curve"} else -1)
+    if case in {"pending_coin", "sweep_mismatch"}:
+        from forven import live_netting
+
+        monkeypatch.setattr(live_netting, "enabled", lambda: True)
+        monkeypatch.setattr(live_netting, "active_for", lambda *args: False)
+        assert live_netting.sweep(positions={}, open_orders=[], testnet=False)["coins"] == 0
+    elif case not in {"empty", "equity_tick", "equity_jump", "lower_share_during_quote", "new_fill_during_quote"}:
+        renewal = case in {"upgraded", "upgraded_correlated", "changed_rules", "same_engine", "late_entry", "unreviewed"}
+        _retained("S2", "ETH", sign=1 if case in {"same", "wrong_curve", "upgraded_correlated"} else -1)
         _peer(
             "SOL" if case == "wrong_asset" else "ETH",
-            "earlier-S2" if case == "wrong_result" else "approved-S2",
+            "earlier-S2" if renewal or case == "wrong_result" else "approved-S2",
         )
+        if renewal:
+            _renew_peer(case)
         if case == "unowned":
             state = kv_get("daemon_state")
             wallet = state["exchange_account"]
@@ -198,10 +252,25 @@ def test_final_sdk_size(
         scanner, "_notify_live_open_blocked", lambda *args, **kwargs: None
     )
     venue.update_leverage.return_value = {"status": "ok"}
-    if case == "same":
+    if case == "equity_tick":
+        venue.bulk_orders.return_value["response"]["data"]["statuses"][0]["filled"]["totalSz"] = "0.6"
+    if case in {"unapproved_wallet", "unknown_leverage_error"}:
+        monkeypatch.setattr(hl, "_AGENT_AUTH_CACHE", {})
+        venue.wallet.address = "0x" + "1" * 40
+        info = Mock()
+        info.extra_agents.return_value = []
+
+        def check_wallet(*args: object, **kwargs: object) -> NoReturn:
+            if case == "unknown_leverage_error":
+                raise RuntimeError("unconfirmed response")
+            hl._ensure_agent_authorized_for_trading(venue, info, "0x" + "2" * 40, "fake")
+            pytest.fail("Missing agent approval should refuse trading")
+
+        monkeypatch.setattr(hl, "_exchange_for_trading", check_wallet)
+    if case in {"same", "upgraded", "upgraded_correlated"}:
         venue.bulk_orders.return_value["response"]["data"]["statuses"][0]["filled"][
             "totalSz"
-        ] = "0.666"
+        ] = "0.8" if case == "upgraded" else "0.666"
     if case in {"rate_limited", "same_after_429"}:
 
         class Limited(RuntimeError):
@@ -224,7 +293,20 @@ def test_final_sdk_size(
     def quote(testnet: bool) -> dict[str, float]:
         assert not testnet and venue.update_leverage.called
         if not observations:
-            if case == "lower_share_during_quote":
+            if case in {"pending_coin", "sweep_mismatch"}:
+                # The sweep sees our pending reservation, with no venue exposure yet.
+                assert live_netting.sweep(positions={}, open_orders=[], testnet=False)["coins"] == 1
+                if case == "sweep_mismatch":
+                    sweep = kv_get(live_netting.SWEEP_KV_KEY)
+                    kv_set(live_netting.SWEEP_KV_KEY, {**sweep, "mismatched": ["BTC"]})
+            elif case in {"equity_tick", "equity_jump"}:
+                state = kv_get("daemon_state")
+                equity = 10004 if case == "equity_tick" else 10100
+                state["account_equity"] = equity
+                state["exchange_account"]["accountValue"] = equity
+                state["exchange_account"]["entry_wallets"]["main"]["accountValue"] = equity
+                kv_set("daemon_state", state)
+            elif case == "lower_share_during_quote":
                 kv_set(
                     "forven:settings",
                     {"live_allocator": "pool", "live_pool_sizing_share_pct": 10},
@@ -273,12 +355,37 @@ def test_final_sdk_size(
             "execution_contract": contract,
         },
         action,
-        sizing_equity=2000,
+        sizing_equity=1500 if case in {"equity_tick", "equity_jump"} else 2000,
         leverage=2.0,
     )
     sizes = [call.args[0][0]["sz"] for call in venue.bulk_orders.call_args_list]
     # Neutral = $10k x 20% share x 2% allocation x 2 leverage / $100 = 0.8 units.
-    if case in {"empty", "same", "opposite"}:
+    if case in {"upgraded", "upgraded_correlated"}:
+        assert sizes == ([0.8] if case == "upgraded" else [0.666]), result
+        with get_db() as conn:
+            assert conn.execute(
+                "SELECT json_extract(signal_data,'$.validation_result_id') FROM trades WHERE id='peer'"
+            ).fetchone()[0] == "earlier-S2"
+    elif case in {"unapproved_wallet", "unknown_leverage_error"}:
+        venue.update_leverage.assert_not_called()
+        assert not sizes
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT status,signal_data FROM trades WHERE strategy_id='S1'"
+            ).fetchone()
+        if case == "unapproved_wallet":
+            assert "API wallet is not approved" in result and venue.wallet.address not in result, result
+            assert row["status"] == "FAILED" and not json.loads(row["signal_data"]).get("pending_open_reconcile")
+        else:
+            assert "pending reconciliation" in result, result
+            assert row["status"] == "OPEN" and json.loads(row["signal_data"])["pending_open_reconcile"]
+    elif case in {"wrong_result", "changed_rules", "same_engine", "late_entry", "unreviewed"}:
+        assert not sizes and "BLOCKED" in result
+    elif case in {"sweep_mismatch", "equity_jump"}:
+        assert observations == [case] and not sizes and "pool_sizing_changed" in result, result
+    elif case == "equity_tick":
+        assert sizes == [0.6], result
+    elif case in {"empty", "same", "opposite", "pending_coin"}:
         assert sizes == ([0.666] if case == "same" else [1.0]), result
     elif case == "rate_limited":
         assert sizes == [1.0], (sizes, result)
@@ -316,6 +423,9 @@ def test_final_sdk_size(
         "intent_curve_lost",
         "unproven_risk",
         "rejected_429",
+        "expired_429",
+        "expired_wall_429",
+        "expired_monotonic_429",
         "peer_replaced_quote",
         "reservation_change_quote",
         "wallet_change_quote",
@@ -323,7 +433,7 @@ def test_final_sdk_size(
     ],
 )
 def test_sizing_uses_matching_evidence_and_priced_inventory(
-    venue: Mock, monkeypatch: pytest.MonkeyPatch, case: str
+    venue: Mock, quote_clock: Mock, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     setup_account()
     contract = _retained("S1", "SOL" if case == "own_wrong_asset" else "BTC")
@@ -398,7 +508,23 @@ def test_sizing_uses_matching_evidence_and_priced_inventory(
     )
     monkeypatch.setattr(scanner, "_notify_live_open_blocked", lambda *a, **kw: None)
     venue.update_leverage.return_value = {"status": "ok"}
-    if case == "rejected_429":
+    if case.endswith("_429"):
+        from forven.exchange import risk
+        from forven.portfolio import execution
+
+        recheck = risk.recheck_entry
+
+        def after_authorization(*args: Any, **kwargs: Any) -> Any:
+            checked = recheck(*args, **kwargs)
+            if kwargs.get("retry") and venue.bulk_orders.call_count == 2:
+                limit = execution.MAX_BOOK_AGE_MS
+                wall_age = limit + int(case in {"expired_429", "expired_wall_429"})
+                receipt_age = limit + int(case in {"expired_429", "expired_monotonic_429"})
+                quote_clock.time_ns.return_value += wall_age * 1_000_000
+                quote_clock.monotonic_ns.return_value += receipt_age * 1_000_000
+            return checked
+
+        monkeypatch.setattr(risk, "recheck_entry", after_authorization)
 
         class Denied(RuntimeError):
             status_code = 429
@@ -487,6 +613,9 @@ def test_sizing_uses_matching_evidence_and_priced_inventory(
         assert sizes == [1.0], (sizes, result, summary)
     elif case == "partial_history":
         assert sizes == [0.666], (sizes, result, summary)
+    elif case.startswith("expired_"):
+        assert sizes == [1.0, 1.0] and "arrival_quote_unavailable" in result, (sizes, result)
+        assert summary["status"] == "FAILED" and not summary["pending"]
     elif case == "rejected_429":
         assert sizes == [1.0, 1.0, 1.0] and summary["status"] != "OPEN", (
             sizes,

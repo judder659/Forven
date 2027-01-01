@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
-from forven.agent_context import experiment_review_active
+from forven.agent_context import IncompleteTask, current_claim, experiment_review_active
 from forven.research_contract import ResearchContract, build_research_contract, default_research_settings
+from forven.research_missions import guidance
 from forven.strategy_diversity import render_failure_taxonomy, render_strategy_diversity_guard
 from forven.workspace import read_workspace
 
@@ -264,4 +265,13 @@ def build_research_context(
         if learned:
             sections.append(learned)
 
+    if guidance.enabled("research"):
+        if evidence := guidance.context_section(agent_id, contract.to_dict()):
+            sections.append(evidence)
+    elif current_claim.get() is not None:
+        from forven.agents.execution_state import current_execution
+
+        # A checkpoint with earlier guidance cannot be replayed after rollback.
+        if (execution := current_execution.get()) and guidance.EXPOSURE in execution.checkpoint:
+            raise IncompleteTask(guidance.CHANGED)
     return "\n\n---\n\n".join(section for section in sections if _clean_text(section))

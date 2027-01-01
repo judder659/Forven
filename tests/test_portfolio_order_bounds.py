@@ -72,6 +72,34 @@ def venue(monkeypatch: pytest.MonkeyPatch, forven_db: object) -> Mock:
     return client
 
 
+@pytest.fixture
+def quote_clock(venue: Mock, monkeypatch: pytest.MonkeyPatch) -> Mock:
+    return _pin_quote_clock(monkeypatch)
+
+
+def _pin_quote_clock(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Drive event and receipt age independently of wall time spent in test setup."""
+    import time
+    from forven.exchange import liquidity
+    from forven.portfolio import execution
+
+    # Only pin the recording venue and the book checks. Other fixtures may
+    # still be establishing account state after the quote clock starts.
+    clock = Mock(wraps=time)
+    clock.time_ns.return_value = time.time_ns()
+    clock.monotonic_ns.return_value = time.monotonic_ns()
+    monkeypatch.setattr(hl, "time", clock)
+    monkeypatch.setattr(execution, "time", clock)
+    monkeypatch.setattr(execution, "_recent", execution._recent.copy())
+    book = liquidity._post_info
+
+    def recorded_book(query: dict) -> dict:
+        return {**book(query), "time": clock.time_ns() // 1_000_000}
+
+    monkeypatch.setattr(liquidity, "_post_info", recorded_book)
+    return clock
+
+
 def _terms(direction: str = "long") -> dict:
     return dict(
         trade_id="T1",
@@ -1292,6 +1320,74 @@ def test_require_fresh_actionable_l2_at_submission(
         assert bool(claim) == (condition == "stale_at_signing")
 
 
+@pytest.mark.parametrize("replacement", ["fresh", "stale", "missing", "adverse"])
+def test_signer_wait_requires_a_new_book_before_submission(
+    venue: Mock, monkeypatch: pytest.MonkeyPatch, replacement: str,
+) -> None:
+    """A 2,001 ms wait may refresh the quote outside the lock, never extend it."""
+    from forven.exchange import liquidity
+
+    tid = _registered()
+    bound = hl.strict_bound(**{**_terms(), "trade_id": tid})
+    venue.update_leverage.return_value = {"status": "ok"}
+    assert hl.set_leverage("BTC", 1, testnet=False, entry_bound=bound)["status"] == "ok"
+    quote_clock = _pin_quote_clock(monkeypatch)
+    monkeypatch.setattr(risk, "time", quote_clock)
+    read = liquidity._post_info
+    books: list[int] = []
+    held = False
+    waited = False
+
+    class DelayedSigner:
+        def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+            nonlocal held, waited
+            assert not held
+            if not waited:
+                if not blocking:
+                    return False
+                quote_clock.time_ns.return_value += 2_001_000_000
+                quote_clock.monotonic_ns.return_value += 2_001_000_000
+                waited = True
+            held = True
+            return True
+
+        def release(self) -> None:
+            nonlocal held
+            assert held
+            held = False
+
+    def book(query: dict) -> dict:
+        assert not held
+        data = read(query)
+        books.append(data["time"])
+        if waited:
+            if replacement == "stale":
+                data["time"] = books[0]
+            elif replacement == "missing":
+                data.pop("time")
+            elif replacement == "adverse":
+                data["levels"][0][0]["px"], data["levels"][1][0]["px"] = "102", "102.01"
+        return data
+
+    monkeypatch.setattr(hl, "_HL_SUBMIT_LOCK", DelayedSigner())
+    monkeypatch.setattr(liquidity, "_post_info", book)
+    result = hl.market_order(
+        "BTC", "long", 1, 95, testnet=False, entry_bound=bound, idempotency_key=f"{tid}:open",
+    )
+    assert waited and not held
+    assert len(books) == 2 and books[1] - books[0] == 2_001
+    if replacement == "fresh":
+        assert result["status"] == "ok"
+        venue.bulk_orders.assert_called_once()
+        with get_db() as conn:
+            assert conn.execute(
+                "SELECT received_ms FROM portfolio_strict_acknowledgements WHERE trade_id=?", (tid,)
+            ).fetchone()[0] == books[1]
+    else:
+        assert definitive_open_refusal(result)
+        venue.bulk_orders.assert_not_called()
+
+
 def _ack_before_trade_write(
     venue: Mock, *, quantity: str = "0.4"
 ) -> tuple[str, entry_guard.EntryBound]:
@@ -1302,16 +1398,21 @@ def _ack_before_trade_write(
     venue.bulk_orders.return_value["response"]["data"]["statuses"][0]["filled"][
         "totalSz"
     ] = quantity
-    result = hl.market_order(
-        "BTC",
-        "long",
-        1,
-        95,
-        testnet=False,
-        entry_bound=bound,
-        idempotency_key=f"{tid}:open",
-    )
-    assert result["entry_price"] == 100
+    # This fixture starts with an acknowledged order. Keep the fake book,
+    # signer and receipt on one market tick even under a busy test runner.
+    # test_require_fresh_actionable_l2_at_submission covers actual expiry.
+    with pytest.MonkeyPatch.context() as clock_patch:
+        clock_patch.setattr(risk, "time", _pin_quote_clock(clock_patch))
+        result = hl.market_order(
+            "BTC",
+            "long",
+            1,
+            95,
+            testnet=False,
+            entry_bound=bound,
+            idempotency_key=f"{tid}:open",
+        )
+    assert result.get("entry_price") == 100, result.get("error")
     with get_db() as conn:
         proof = conn.execute(
             "SELECT * FROM portfolio_strict_acknowledgements WHERE trade_id=?", (tid,)

@@ -8,13 +8,24 @@ const api = vi.hoisted(() => ({
 	previewImport: vi.fn(), commitImport: vi.fn(), resolveIdentity: vi.fn(), getAcquireTargets: vi.fn(),
 	startDownloads: vi.fn(), estimateDownloads: vi.fn(),
 }));
+const route = vi.hoisted(() => {
+	const initial = { url: new URL('http://localhost/data/get?symbol=BTC-USDT&timeframe=4h&venue=canonical&streams=') };
+	return { initial, subscribers: new Set<(page: typeof initial) => void>() };
+});
 vi.mock('$lib/api/dataManager', () => api);
 vi.mock('$lib/stores/processTracker', () => ({ addToast: vi.fn() }));
-vi.mock('$app/stores', async () => ({
-	page: (await import('svelte/store')).readable({ url: new URL('http://localhost/data/get?symbol=BTC-USDT&timeframe=4h&venue=canonical&streams=') }),
+vi.mock('$app/stores', () => ({
+	page: {
+		subscribe(callback: (page: typeof route.initial) => void) {
+			callback(route.initial);
+			route.subscribers.add(callback);
+			return () => route.subscribers.delete(callback);
+		},
+	},
 }));
 import Import from '../routes/data/import/+page.svelte';
 import Get from '../routes/data/get/+page.svelte';
+import Presets from '../routes/data/setup/+page.svelte';
 
 let target: HTMLDivElement;
 let app: ReturnType<typeof mount>;
@@ -107,4 +118,53 @@ it('requires an explicit replacement when the requested venue is unavailable', a
 	expect(api.estimateDownloads.mock.calls[0][0]).toEqual([
 		{ symbol: 'BTC-USDT', timeframe: '4h', venue: 'okx:perp', history: { mode: 'all' } },
 	]);
+});
+
+it('uses a new market link on the same route and ignores the previous estimate', async () => {
+	api.resolveIdentity.mockImplementation(async (symbol) => fixtureIdentityResolve(symbol));
+	api.getAcquireTargets.mockImplementation(async (symbol) => fixtureTargets(symbol));
+	let finishOld!: () => void;
+	api.estimateDownloads
+		.mockImplementationOnce((items: DownloadRequestItem[]) => new Promise((resolve) => {
+			finishOld = () => resolve(fixtureEstimate(items));
+		}))
+		.mockImplementation(async (items: DownloadRequestItem[]) => fixtureEstimate(items));
+	app = mount(Get, { target });
+	await settle();
+	await settle(500);
+	const next = { url: new URL('http://localhost/data/get?symbol=ETH-USDT&timeframe=1h&venue=canonical&streams=') };
+	for (const callback of route.subscribers) callback(next);
+	await settle();
+	await settle(500);
+	finishOld();
+	await settle();
+	expect(api.estimateDownloads.mock.calls[0][1].aborted).toBe(true);
+	expect(button('1h').getAttribute('aria-pressed')).toBe('true');
+	expect(button('4h').getAttribute('aria-pressed')).toBe('false');
+	button('Review').click();
+	await settle();
+	api.startDownloads.mockRejectedValueOnce(new Error('Intercepted'));
+	button('Start 1 download').click();
+	await settle();
+	expect(api.startDownloads).toHaveBeenCalledWith([
+		{ symbol: 'ETH-USDT', timeframe: '1h', venue: 'canonical', history: { mode: 'all' } },
+	]);
+});
+
+it('offers supplemental preset streams even when the estimated price candles are already stored', async () => {
+	api.estimateDownloads.mockImplementation(async (items: DownloadRequestItem[]) => {
+		const initial = fixtureEstimate(items);
+		return {
+			...initial, total_bytes: 0,
+			estimates: initial.estimates.map((row) => ({ ...row, new_bars_estimate: 0 })),
+		};
+	});
+	api.startDownloads.mockRejectedValueOnce(new Error('Intercepted'));
+	app = mount(Presets, { target });
+	await settle();
+	button('Set up Starter').click();
+	await settle();
+	expect(api.startDownloads).toHaveBeenCalledWith(['BTC-USDT', 'ETH-USDT', 'SOL-USDT'].map((symbol) => ({
+		symbol, timeframe: '1h', venue: 'canonical', history: { mode: 'all' }, streams: ['funding', 'oi'],
+	})));
 });

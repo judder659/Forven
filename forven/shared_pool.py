@@ -390,9 +390,19 @@ def reviewed_sizing(
         accepted = signal.get("validation_result_id")
         timeframe = signal.get("validation_timeframe")
         if evidence and (evidence["asset"] != row["asset"]
-                         or (accepted and evidence["result_id"] != accepted)
                          or (timeframe and evidence["timeframe"] != timeframe)):
             raise ValueError("peer_evidence_mismatch")
+        if evidence and accepted and evidence["result_id"] != accepted:
+            from forven.strategies.live_revalidation import reviewed_peer_upgrade
+
+            if not timeframe or not reviewed_peer_upgrade(conn, row, accepted, evidence):
+                raise ValueError("peer_evidence_mismatch")
+            # Keep measured cuts, but never award a diversification bonus for
+            # a lot opened on a different engine. Bind both IDs at dispatch.
+            info.setdefault("prior_peer_results", {})[row["id"]] = accepted
+            if info["multiplier"] > 1:
+                info.update(multiplier=1.0, reason="reviewed_peer_upgrade")
+                basis = min(basis, sizing_amount(equity, settings))
         # A legacy lot without a bound result may justify a reduction, never a bonus.
         if not (accepted and timeframe and evidence) and info["multiplier"] > 1:
             info.update(multiplier=1.0, reason="partial_peer_coverage")
@@ -402,17 +412,86 @@ def reviewed_sizing(
         basis = min(basis, positive(authorized_slice))
     revision = (sizing_generation(conn, strategy_id, exclude_trade_id, *preflight, submitted_client=submitted_client)
                 if exclude_trade_id and preflight else generation(conn, strategy_id))
+    def _structural_account(acc: Mapping[str, Any]) -> dict[str, Any]:
+        wallets = acc.get("entry_wallets")
+        clean_wallets = (
+            {
+                k: {wk: wv for wk, wv in v.items() if wk not in ("accountValue", "totalNtlPos", "totalMarginUsed", "equity", "withdrawable")}
+                if isinstance(v, Mapping) else v
+                for k, v in wallets.items()
+            }
+            if isinstance(wallets, Mapping) else wallets
+        )
+        books_val = acc.get("books")
+        clean_books = sorted(books_val.keys()) if isinstance(books_val, Mapping) else books_val
+        return {"entry_wallets": clean_wallets, "books": clean_books, "source": acc.get("source")}
+
     return basis, {
         **info, "network": network, "book": book, "wallet": scope_view(network, account_scope)["wallet"],
         "generation": revision, "reservation_ids": reservations,
         "position_units": positions, "routed_equity_usd": routed_equity,
-        "account_revision": identity({key: account.get(key) for key in (
-            "entry_wallets", "books", "accountValue", "totalNtlPos", "totalMarginUsed", "source",
-        )}),
+        "account_revision": identity(_structural_account(account)),
+        "account_mtm": {
+            "accountValue": float(account.get("accountValue") or 0.0),
+            "totalNtlPos": float(account.get("totalNtlPos") or 0.0),
+            "totalMarginUsed": float(account.get("totalMarginUsed") or 0.0),
+        },
         "policy_revision": identity(_read_settings(settings)), "equity_usd": float(equity),
         "authorized_slice_usd": float(authorized_slice), "basis_usd": float(basis),
         "effective_share_pct": round(float(basis / equity * Decimal(100)), 2),
     }
+
+
+POOL_MTM_DRIFT_KEYS = frozenset({
+    # The reported percentage is rounded from basis / equity. A fixed slice
+    # can have an unchanged dollar basis and a different percentage on a tick.
+    # The authorized ceiling, configured share and multiplier remain exact.
+    "equity_usd", "basis_usd", "base_basis_usd", "effective_share_pct", "account_mtm",
+})
+POOL_MTM_MAX_REL_DRIFT = 0.005  # 0.5% routine mark-to-market tolerance during preflight/submission
+
+
+def structural_plan_revision(plan: Mapping[str, Any], *, generation: str | None = None) -> str:
+    """Hash only structural sizing fields so sub-cent live mark-to-market ticks do not break revision matching."""
+    from forven.portfolio.models import identity
+
+    structural = {k: v for k, v in plan.items() if k not in POOL_MTM_DRIFT_KEYS}
+    if generation is not None:
+        structural["generation"] = generation
+    return identity(structural)
+
+
+def _within_mtm_drift(actual_val: object, expected_val: object, max_rel_drift: float) -> bool:
+    if isinstance(expected_val, Mapping) and isinstance(actual_val, Mapping):
+        if set(expected_val.keys()) != set(actual_val.keys()):
+            return False
+        return all(_within_mtm_drift(actual_val[k], expected_val[k], max_rel_drift) for k in expected_val)
+    try:
+        a = float(actual_val)  # type: ignore[arg-type]
+        e = float(expected_val)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return actual_val == expected_val
+    if e == 0.0:
+        return a == 0.0
+    return abs(a - e) / abs(e) <= max_rel_drift
+
+
+def sizing_plan_matches(
+    actual: Mapping[str, Any],
+    expected: Mapping[str, Any],
+    *,
+    max_rel_drift: float = POOL_MTM_MAX_REL_DRIFT,
+) -> tuple[bool, list[str]]:
+    """Require exact equality on all structural fields and bounded MTM drift on live valuation fields."""
+    changed = [
+        k for k in sorted(set(actual.keys()) | set(expected.keys()))
+        if (
+            not _within_mtm_drift(actual.get(k), expected.get(k), max_rel_drift)
+            if k in POOL_MTM_DRIFT_KEYS
+            else actual.get(k) != expected.get(k)
+        )
+    ]
+    return not changed, changed
 
 
 def slippage_collar(stop_dist_pct: object) -> Decimal:

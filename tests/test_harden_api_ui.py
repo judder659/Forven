@@ -213,6 +213,18 @@ def test_negative_log_limit_is_rejected_before_the_handler(client):
     assert client.get("/api/logs?limit=50").status_code == 200
 
 
+def test_log_level_filter_applies_before_limit(client: TestClient) -> None:
+    with get_db() as conn:
+        conn.executemany(
+            "INSERT INTO activity_log(level, source, message) VALUES (?, 'fixture', ?)",
+            [("error", "older error"), ("ERROR", "newest error"), ("info", "recent update")],
+        )
+    filtered = client.get("/api/logs", params={"limit": 1, "level": " Error "})
+    assert filtered.status_code == 200
+    assert [item["message"] for item in filtered.json()] == ["newest error"]
+    assert client.get("/api/logs?limit=1").json()[0]["message"] == "recent update"
+
+
 def test_recent_trades_limit_is_bounded_too(client):
     """Same class as /api/logs: db.get_recent_trades passes `limit` to "LIMIT ?",
     so `?limit=-1` streamed the WHOLE trade ledger (sizes, fills, PnL)."""

@@ -76,6 +76,51 @@ def test_startup_reaper_preserves_active_local_job(
     }
 
 
+def test_immediate_restart_refunds_a_confirmed_interrupted_worker_once(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workflow, step, original = _claimed_worker(monkeypatch)
+    # Simulate the same PID being reused before the one-minute startup scan.
+    worker._active.clear()
+    original["owner_created_at"] -= 60
+    with get_db() as conn:
+        conn.execute("UPDATE gauntlet_steps SET output_json=? WHERE id=?", (json.dumps(original), step["id"]))
+    assert engine.recover_stale_running_steps(stale_after_minutes=1, refund_restart_attempt=True) == {
+        "blocked_runtime": 1, "attempts_refunded": 1,
+    }
+    assert engine.recover_stale_running_steps(stale_after_minutes=1, refund_restart_attempt=True) == {
+        "blocked_runtime": 0,
+    }
+    with get_db() as conn:
+        conn.execute("UPDATE gauntlet_steps SET updated_at='2000-01-01' WHERE id=?", (step["id"],))
+    assert engine.requeue_retryable_blocked_steps() == 1
+    resumed = engine.resume_workflow(workflow["id"], background_steps=True)["last_outcome"]
+    assert resumed["background_job_id"] != original["background_job_id"]
+    assert resumed["background_attempt"] == original["background_attempt"]
+
+
+@pytest.mark.parametrize("identity", ["legacy", "stale_attempt", "invalid_birth"])
+def test_immediate_restart_leaves_a_fresh_unidentified_claim_alone(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, identity: str,
+) -> None:
+    workflow, step, original = _claimed_worker(monkeypatch)
+    worker._active.clear()
+    if identity == "legacy":
+        for key in ("owner_pid", "owner_created_at", "dispatched_at"):
+            original.pop(key)
+    elif identity == "stale_attempt":
+        original["background_attempt"] -= 1
+        original["owner_created_at"] -= 60
+    else:
+        original["owner_created_at"] = False
+    with get_db() as conn:
+        conn.execute("UPDATE gauntlet_steps SET output_json=? WHERE id=?", (json.dumps(original), step["id"]))
+    assert engine.recover_stale_running_steps(stale_after_minutes=1, refund_restart_attempt=True) == {
+        "blocked_runtime": 0,
+    }
+    assert engine._running_step(workflow["id"])["id"] == step["id"]
+
+
 @pytest.mark.parametrize("owner", ["running", "pid_reused", "expired"])
 def test_polling_across_processes_honours_identity_and_budget(
     forven_db: object, monkeypatch: pytest.MonkeyPatch, owner: str,

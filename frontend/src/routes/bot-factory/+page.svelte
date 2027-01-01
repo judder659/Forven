@@ -1,4 +1,6 @@
 <script lang="ts">
+	import AgentIcon from '$lib/components/agents/AgentIcon.svelte';
+	import BotWorkspace from '$lib/components/BotWorkspace.svelte';
 	const RULE_LABELS: Record<string, string> = { grid: 'Grid bot', dca: 'DCA bot', signal: 'Signal follower' };
 	import { onMount, onDestroy } from 'svelte';
 	import { savedBotIdentity, startReviewedBot, stopReceipt } from '$lib/api/botExecution';
@@ -54,16 +56,17 @@
 	let revision = 0;
 	let disposed = false;
 	let fleetUnavailable = false;
+	let templatesUnavailable = false;
 	let stopReview = '';
 	let deleteReview = '';
 	function canStop(bot: BotConfig): boolean {
 		return ['running', 'paused'].includes(statusOf(bot)) || !!bot.run_id || !!bot.pid;
 	}
-	function actionIdentity(bot: BotConfig | undefined): string {
-		return bot ? JSON.stringify([savedBotIdentity(bot), bot.open_positions, network]) : '';
+	function actionIdentity(bot: BotConfig | undefined, currentNetwork: typeof network): string {
+		return bot ? JSON.stringify([savedBotIdentity(bot), bot.open_positions, currentNetwork]) : '';
 	}
-	$: if (confirmStop && stopReview !== actionIdentity(bots.find(b => b.id === confirmStop))) confirmStop = null;
-	$: if (confirmDelete && deleteReview !== actionIdentity(bots.find(b => b.id === confirmDelete))) confirmDelete = null;
+	$: if (confirmStop && (error || stopReview !== actionIdentity(bots.find(b => b.id === confirmStop), network))) confirmStop = null;
+	$: if (confirmDelete && (error || deleteReview !== actionIdentity(bots.find(b => b.id === confirmDelete), network))) confirmDelete = null;
 
 	function setBotBusy(id: string, busy: boolean) {
 		// Reassign so Svelte tracks the change.
@@ -76,7 +79,13 @@
 	$: hasRunningBots = bots.some(canStop);
 	$: runningCount = bots.filter((b) => (b.runtime_status || b.status) === 'running').length;
 	$: liveCount = bots.filter((b) => b.execution_mode === 'live').length;
-	$: fleetPnl = bots.reduce((sum, b) => sum + (b.realized_pnl ?? 0), 0);
+	function realized(mode: BotConfig['execution_mode'], all: BotConfig[]): number | null {
+		const matching = all.filter(b => b.execution_mode === mode);
+		return matching.length && matching.every(b => Number.isFinite(b.realized_pnl))
+			? matching.reduce((sum, b) => sum + (b.realized_pnl ?? 0), 0) : null;
+	}
+	$: paperPnl = realized('paper', bots);
+	$: livePnl = realized('live', bots);
 	$: openPositions = bots.reduce((sum, b) => sum + (b.open_positions ?? 0), 0);
 
 	async function load() {
@@ -84,13 +93,14 @@
 		try {
 			const [botList, templateList, fleetData] = await Promise.all([
 				listBots(),
-				listTemplates(),
+				listTemplates().catch(() => null),
 				// The cockpit metrics are extra: the roster still renders without them.
 				getBotFleet().catch(() => null),
 			]);
 			if (request !== revision || disposed) return;
 			bots = botList;
-			templates = templateList;
+			templates = templateList ?? [];
+			templatesUnavailable = templateList === null;
 			fleetUnavailable = !fleetData;
 			if (!fleetData) fleet = {};
 			if (fleetData) {
@@ -122,12 +132,13 @@
 	}
 
 	async function handleStop(id: string) {
-		if (busyBots.has(id) || confirmStop !== id || killAllBusy) return;
+		const bot = bots.find(b => b.id === id);
+		if (busyBots.has(id) || confirmStop !== id || killAllBusy || error || !bot || !canStop(bot)
+			|| stopReview !== actionIdentity(bot, network)) return;
 		confirmStop = null;
 		setBotBusy(id, true);
 		try {
-			const live = bots.find(b => b.id === id)?.execution_mode === 'live';
-			const receipt = stopReceipt(await stopBot(id), live);
+			const receipt = stopReceipt(await stopBot(id), bot.execution_mode === 'live');
 			if (receipt.tone !== 'success') stopNotice = receipt.message;
 			addToast(receipt.message, receipt.tone, undefined, 12000);
 			await load();
@@ -139,7 +150,9 @@
 	}
 
 	async function handleDelete(id: string) {
-		if (busyBots.has(id) || confirmDelete !== id || killAllBusy) return;
+		const bot = bots.find(b => b.id === id);
+		if (busyBots.has(id) || confirmDelete !== id || killAllBusy || error || !bot || canStop(bot)
+			|| deleteReview !== actionIdentity(bot, network)) return;
 		confirmDelete = null;
 		setBotBusy(id, true);
 		try {
@@ -292,13 +305,6 @@
 		return 'text-sc-ink3';
 	}
 
-	function statusDot(s: string): string {
-		if (s === 'running') return 'bg-emerald-400 animate-pulse';
-		if (s === 'error') return 'bg-red-500';
-		if (s === 'paused') return 'bg-yellow-400';
-		return 'bg-sc-line2';
-	}
-
 	function fmtUsd(v: number): string {
 		const sign = v < 0 ? '-' : '';
 		return `${sign}$${Math.abs(v).toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
@@ -342,14 +348,16 @@
 </svelte:head>
 
 <svelte:window on:pagehide={rememberBots} />
-<div bind:this={grid} class="mx-auto max-w-7xl px-4 py-6">
+<div bind:this={grid}>
+<BotWorkspace page="bot-factory">
 	<!-- Header -->
-	<div class="mb-4 flex flex-wrap gap-3 items-end justify-between border-b border-sc-line pb-4">
+	<header class="factory-heading">
 		<div>
 			<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Bot Factory</h1>
-			<p class="mt-1 text-xs text-sc-ink3">AI and rule-based trading bots — paper by default. Check the exchange network before deployment.</p>
+			<p>Bots run separately from research agents. New bots start on paper.</p>
 		</div>
 		<div class="flex flex-wrap gap-2">
+			<a href="/settings#hyperliquid" class="terminal-button" title="Manage shared and isolated Hyperliquid wallets">Manage Wallets</a>
 			{#if hasRunningBots}
 				{#if confirmKillAll}
 					<button on:click={handleKillAll} disabled={killAllBusy} aria-busy={killAllBusy} class="terminal-button-danger text-[12px]">
@@ -363,9 +371,9 @@
 			{#if bots.length >= 2}
 				<a href="/bot-factory/arena" class="terminal-button text-[12px]" title="Replay several bots over the same dates and rank them">Compare in Arena</a>
 			{/if}
-			<button on:click={() => goto('/bot-factory/editor')} class="terminal-button-primary text-[12px]">+ New Bot</button>
+			<button on:click={() => goto('/bot-factory/editor')} class="terminal-button-primary inline-flex items-center gap-2"><AgentIcon name="plus" />New Bot</button>
 		</div>
-	</div>
+	</header>
 
 	{#if confirmKillAll}
 		<p role="alert" class="mb-4 text-sm text-red-400">Stop running and paused bots. This also requests reduce-only closes for live positions. {exchange}.</p>
@@ -376,76 +384,57 @@
 	{#if fleetUnavailable}
 		<p role="status" class="mb-4 text-sm text-amber-400">Performance metrics are unavailable. <button class="underline" on:click={load}>Retry</button></p>
 	{/if}
-	<!-- Fleet summary strip -->
-	{#if !loading && bots.length > 0}
-		<div class="rounded-md mb-6 grid grid-cols-2 gap-px border border-sc-line bg-sc-raise sm:grid-cols-5">
-			<div class="bg-sc-panel px-4 py-3">
-				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Bots</div>
-				<div class="mt-1 text-lg font-bold text-sc-ink">{bots.length}</div>
-			</div>
-			<div class="bg-sc-panel px-4 py-3">
-				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Running</div>
-				<div class="mt-1 text-lg font-bold {runningCount > 0 ? 'text-emerald-400' : 'text-sc-ink'}">{runningCount}</div>
-			</div>
-			<div class="bg-sc-panel px-4 py-3">
-				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Live-armed</div>
-				<div class="mt-1 text-lg font-bold {liveCount > 0 ? 'text-red-400' : 'text-sc-ink'}">{liveCount}</div>
-			</div>
-			<div class="bg-sc-panel px-4 py-3">
-				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Open positions</div>
-				<div class="mt-1 text-lg font-bold text-sc-ink">{openPositions}</div>
-			</div>
-			<div class="bg-sc-panel px-4 py-3">
-				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Fleet P&L</div>
-				<div class="mt-1 text-lg font-bold {fleetPnl > 0 ? 'text-emerald-400' : fleetPnl < 0 ? 'text-red-400' : 'text-sc-ink'}">
-					{fleetPnl >= 0 ? '+' : ''}{fmtUsd(fleetPnl)}
-				</div>
-			</div>
+	{#if !loading && !error && bots.length > 0}
+		<div class="summary-strip">
+			<div><span>Bots</span><div>{bots.length}</div></div>
+			<div><span>Running</span><div class:text-emerald-400={runningCount > 0}>{runningCount}</div></div>
+			<div><span>Live-armed</span><div class:text-red-400={liveCount > 0}>{liveCount}</div></div>
+			<div><span>Open positions</span><div>{openPositions}</div></div>
+			<div><span title="Realized P&L of bots currently set to paper">Paper bots · realized</span><div class={pctTone(paperPnl)}>{paperPnl == null ? '—' : fmtUsd(paperPnl)}</div></div>
+			<div><span title="Realized P&L of bots currently armed for live execution">Live bots · realized</span><div class={pctTone(livePnl)}>{livePnl == null ? '—' : fmtUsd(livePnl)}</div></div>
 		</div>
 	{/if}
-
-	<!-- Wallet management lives in Settings › HyperLiquid; live bots pick their
-	     wallet in the GO LIVE drawer on the bot detail page. -->
-	<div class="rounded-md mb-6 flex items-center justify-between border border-sc-line bg-sc-panel px-4 py-2.5">
-		<span class="text-[11px] text-sc-ink3">
-			Live bots can route orders to an isolated Hyperliquid sub-account — create and fund wallets in Settings.
-		</span>
-		<a href="/settings#hyperliquid" class="terminal-button px-2.5 py-1 text-[10px]">Manage Wallets</a>
-	</div>
 
 	{#if loading}
 		<div class="py-20 text-center font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Loading…</div>
 	{:else if error}
 		<div class="py-20 text-center text-sm text-red-400">{error} <button class="underline" on:click={load}>Retry</button></div>
 	{:else if bots.length === 0}
-		<!-- Empty state: template gallery -->
-		<div class="py-10 text-center">
-			<h2 class="text-[14px] font-semibold text-sc-ink">Deploy your first bot</h2>
-			<p class="mb-8 mt-1 text-xs text-sc-ink3">Start from a template or build from scratch</p>
-
-			<div class="mx-auto grid max-w-4xl grid-cols-1 gap-3 text-left sm:grid-cols-2">
-				{#each templates as template}
-					<button on:click={() => createFromTemplate(template.id)} class="terminal-card group p-4 text-left transition-colors hover:border-sc-line2">
-						<div class="text-sm font-bold text-sc-ink group-hover:text-sc-ink">{template.name}</div>
-						<div class="mt-1 text-xs leading-relaxed text-sc-ink3">{template.description}</div>
-					</button>
-				{/each}
-				<button on:click={() => goto('/bot-factory/editor')} class="rounded-md border border-dashed border-sc-line2 p-4 text-left transition-colors hover:border-sc-line2">
-					<div class="text-sm font-bold text-sc-ink2">Blank bot</div>
-					<div class="mt-1 text-xs text-sc-ink3">Start from an empty configuration</div>
-				</button>
+		<section class="starting">
+			<div class="intro">
+				<h2>Build your first bot</h2>
+				<p>Start from a template or choose a blank configuration.</p>
 			</div>
+			<ol>
+				<li><AgentIcon name="setup" size={19} /><span><strong>Configure</strong>Choose a model or trading rules and set limits.</span></li>
+				<li><AgentIcon name="tasks" size={19} /><span><strong>Test on paper</strong>Inspect decisions, fills and replays.</span></li>
+				<li><AgentIcon name="overview" size={19} /><span><strong>Compare</strong>Replay two or more bots in Arena.</span></li>
+			</ol>
+		</section>
+		{#if templatesUnavailable}
+			<p role="status" class="text-sm text-amber-400">Templates are unavailable. <button class="underline" on:click={load}>Retry templates</button></p>
+		{/if}
+		<div class="templates">
+			<button class="blank" on:click={() => goto('/bot-factory/editor')}>
+				<div><AgentIcon name="plus" />Blank bot</div>
+				<p>Start from an empty configuration</p>
+			</button>
+			{#each templates as template}
+				<button on:click={() => createFromTemplate(template.id)}>
+					<div>{template.name} <AgentIcon name="chevron" /></div>
+					<p>{template.description}</p>
+				</button>
+			{/each}
 		</div>
 	{:else}
-		<!-- Fleet table -->
-		<div class="mb-3 flex flex-wrap items-center gap-2">
+		<div class="filters">
 			<input
 				bind:value={filterText}
 				placeholder="Filter by name, model or coin"
 				class="terminal-input w-full max-w-xs text-[12px]"
 				aria-label="Filter bots"
 			/>
-			<select bind:value={filterStatus} class="terminal-input w-auto text-[12px]" aria-label="Show">
+			<select bind:value={filterStatus} class="terminal-select w-auto" aria-label="Show">
 				<option value="all">All bots</option>
 				<option value="attention">Needs attention{attentionCount ? ` (${attentionCount})` : ''}</option>
 				<option value="running">Running</option>
@@ -455,153 +444,192 @@
 				<option value="paper">Paper</option>
 				<option value="live">Live</option>
 			</select>
-			<span class="ml-auto text-[11px] text-sc-ink3">Return is since each bot first ran; "vs {benchmarkSymbol.split('/')[0]}" is against holding {benchmarkSymbol.split('/')[0]} over the same time.</span>
+			<div class="order">
+				<select class="terminal-select" aria-label="Sort bots by" value={sortKey} on:change={e => setSort(e.currentTarget.value as SortKey)}>
+					<option value="health">Health</option><option value="name">Bot name</option>
+					<option value="status">Status</option><option value="return">Return</option>
+					<option value="excess">vs {benchmarkSymbol.split('/')[0]}</option>
+					<option value="win">Win rate</option><option value="open">Open positions</option>
+					<option value="ai">AI today</option><option value="last">Last decision</option>
+				</select>
+				<button type="button" class="terminal-button" on:click={() => setSort(sortKey)} aria-label={sortDir === 1 ? 'Sort descending' : 'Sort ascending'}>{sortDir === 1 ? '↑' : '↓'}</button>
+			</div>
+			{#if filterText || filterStatus !== 'all'}
+				<button type="button" class="clear" on:click={() => { filterText = ''; filterStatus = 'all'; }}>Clear filters</button>
+			{/if}
+			<span class="ml-auto" role="status">{visibleBots.length} of {bots.length} shown</span>
 		</div>
-
-		<div class="terminal-card overflow-x-auto">
-			<table class="w-full min-w-[960px] text-left text-[12px]">
-				<thead class="border-b border-sc-line font-plex-cond text-[11px] uppercase tracking-[0.08em] text-sc-ink3">
-					<tr>
-						{#each [
-							['health', ''],
-							['name', 'Bot'],
-							['status', 'Status'],
-							['return', 'Equity'],
-							['excess', `vs ${benchmarkSymbol.split('/')[0]}`],
-							['win', 'Win rate'],
-							['open', 'Open'],
-							['ai', 'AI today'],
-							['last', 'Last decision'],
-						] as [key, label]}
-							<th class="px-3 py-2 font-medium">
-								<button class="hover:text-sc-ink" on:click={() => setSort(key as SortKey)} title="Sort">
-									{label || 'Health'}{#if sortKey === key}<span class="ml-0.5">{sortDir === 1 ? '▲' : '▼'}</span>{/if}
-								</button>
-							</th>
-						{/each}
-						<th class="px-3 py-2 text-right font-medium">Actions</th>
-					</tr>
-				</thead>
-				<tbody>
-					{#each visibleBots as bot (bot.id)}
-						{@const isBusy = busyBots.has(bot.id) || killAllBusy}
-						{@const status = statusOf(bot)}
-						{@const row = fleet[bot.id]}
-						{@const health = row?.health}
-						{@const isLive = bot.execution_mode === 'live'}
-						{@const walletEquity = bot.live_wallet_equity ?? null}
-						<tr class="border-b border-sc-line align-top last:border-b-0 hover:bg-sc-raise/40">
-							<td class="px-3 py-2.5">
-								<span
-									class="mt-1 inline-block h-2 w-2 rounded-full {healthDot(healthOf(bot))}"
-									title={health?.reasons.length ? health.reasons.join('\n') : healthOf(bot) === 'ok' ? 'Healthy' : 'Not running'}
-								></span>
-							</td>
-							<td class="max-w-[260px] px-3 py-2.5">
-								<div class="flex items-center gap-2">
-									<a href="/bot-factory/{bot.id}" class="truncate font-bold text-sc-ink hover:underline">{bot.name}</a>
-									{#if isLive}
-										<span class="border border-red-900 bg-red-500/10 px-1.5 py-px font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] text-red-400">{network === 'testnet' ? 'Testnet' : network === 'mainnet' ? 'Mainnet' : 'Armed · check network'}</span>
-									{:else}
-										<span class="border border-sc-line2 px-1.5 py-px font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Paper</span>
-									{/if}
-								</div>
-								<div class="mt-0.5 text-[11px] text-sc-ink3">
-									{#if bot.bot_type && bot.bot_type !== 'ai'}
-										{RULE_LABELS[bot.bot_type] ?? bot.bot_type} · decides in code
-									{:else}
-										<span class={bot.model_check && !bot.model_check.ok ? 'text-red-400' : ''} title={bot.model_check?.reason ?? ''}>{bot.model}</span>
-										· {bot.asset_mode === 'locked' ? (bot.locked_pairs || []).join(', ') : 'Free roam'}
-										· {bot.timeframe ?? '1h'} · {bot.decision_cadence === 'candle_close' ? 'per candle' : `every ${bot.cooldown_seconds ?? 60}s`}
-									{/if}
-								</div>
-								{#if !isLive && (bot.bot_type ?? 'ai') === 'ai' && bot.decision_cadence !== 'candle_close'}
-									<button
-										on:click={() => handleApplyRecommended(bot.id)}
-										disabled={isBusy}
-										class="mt-1 text-[11px] text-sky-400 hover:underline disabled:opacity-50"
-										title="Decide once per closed candle instead of on a timer; stops, targets and drawdown are still checked every minute"
-									>Decide once per candle instead</button>
+		<div class="roster">
+			{#each visibleBots as bot (bot.id)}
+				{@const isBusy = busyBots.has(bot.id) || killAllBusy}
+				{@const status = statusOf(bot)}
+				{@const row = fleet[bot.id]}
+				{@const health = row?.health}
+				{@const isLive = bot.execution_mode === 'live'}
+				{@const walletEquity = bot.live_wallet_equity ?? null}
+				<article class="terminal-card" aria-label={bot.name}>
+					<header>
+						<div>
+							<span
+								class="mt-1 inline-block h-2 w-2 rounded-full {healthDot(healthOf(bot))}"
+								title={health?.reasons.length ? health.reasons.join('\n') : healthOf(bot) === 'ok' ? 'Healthy' : 'Not running'}
+							></span>
+							<span class="sr-only">Health {healthOf(bot)}</span>
+						</div>
+						<div class="identity">
+							<div class="flex flex-wrap items-center gap-2">
+								<a href="/bot-factory/{bot.id}" class="name">{bot.name}</a>
+								{#if isLive}
+									<span class="border border-red-900 bg-red-500/10 px-1.5 py-px font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] text-red-400">{network === 'testnet' ? 'Testnet' : network === 'mainnet' ? 'Mainnet' : 'Armed · check network'}</span>
+								{:else}
+									<span class="border border-sc-line2 px-1.5 py-px font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Paper</span>
 								{/if}
-								{#if health && health.reasons.length && status !== 'running' && healthOf(bot) === 'bad'}
-									<div class="mt-1 text-[11px] text-red-400">{health.reasons[0]} <a href="/bot-factory/{bot.id}" class="underline">Fix it</a></div>
-								{:else if bot.error_message && status !== 'running'}
-									<div class="mt-1 truncate text-[11px] text-red-400" title={bot.error_message}>{bot.error_message}</div>
+							</div>
+							<div class="mt-0.5 text-[11px] text-sc-ink3">
+								{#if bot.bot_type && bot.bot_type !== 'ai'}
+									{RULE_LABELS[bot.bot_type] ?? bot.bot_type} · decides in code
+								{:else}
+									<span class={bot.model_check && !bot.model_check.ok ? 'text-red-400' : ''} title={bot.model_check?.reason ?? ''}>{bot.model}</span>
+									· {bot.asset_mode === 'locked' ? (bot.locked_pairs || []).join(', ') : 'Free roam'}
+									· {bot.timeframe ?? '1h'} · {bot.decision_cadence === 'candle_close' ? 'per candle' : `every ${bot.cooldown_seconds ?? 60}s`}
 								{/if}
-							</td>
-							<td class="px-3 py-2.5">
-								<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] {statusColor(status)}">{status}</span>
-								{#if health && health.reasons.length && status === 'running'}
-									<div class="mt-0.5 max-w-[160px] text-[11px] {healthOf(bot) === 'bad' ? 'text-red-400' : 'text-yellow-400'}">{health.reasons[0]}</div>
-								{/if}
-							</td>
-							<td class="px-3 py-2.5">
-								<div class="flex items-center gap-2">
-									<Sparkline data={row?.sparkline ?? []} width={72} height={22} />
-									<div>
-										{#if isLive}
-											<div class="font-bold text-sc-ink" title="Live wallet balance">{walletEquity == null ? '—' : fmtUsd(walletEquity)}</div>
-										{:else}
-											<div class="font-bold text-sc-ink">{fmtUsd(row?.equity ?? (bot.capital_allocation || 0) + (bot.realized_pnl ?? 0))}</div>
-										{/if}
-										<div class="text-[11px] {pctTone(row?.return_pct)}">{fmtPct(row?.return_pct)}</div>
-									</div>
-								</div>
-							</td>
-							<td class="px-3 py-2.5">
-								<div class={pctTone(row?.excess_return_pct)}>{fmtPct(row?.excess_return_pct)}</div>
-								<div class="text-[11px] text-sc-ink3" title="{benchmarkSymbol} buy-and-hold over the same time">{benchmarkSymbol.split('/')[0]} {fmtPct(row?.benchmark_return_pct)}</div>
-							</td>
-							<td class="px-3 py-2.5">
-								<div class="text-sc-ink">{row?.win_rate != null ? `${(row.win_rate * 100).toFixed(0)}%` : '—'}</div>
-								<div class="text-[11px] text-sc-ink3">{row?.closed_trades ?? bot.closed_trades ?? 0} trades</div>
-							</td>
-							<td class="px-3 py-2.5 text-sc-ink">{row?.open_positions ?? bot.open_positions ?? 0}</td>
-							<td class="px-3 py-2.5">
-								<div class="text-sc-ink">${(row?.ai_cost_today_usd ?? bot.llm_cost_today ?? 0).toFixed(2)}</div>
-								<div class="text-[11px] text-sc-ink3" title="AI calls today of the daily cap">{bot.llm_calls_today ?? 0}/{bot.max_llm_calls_per_day} calls</div>
-							</td>
-							<td class="px-3 py-2.5">
-								<div class="text-sc-ink2">{fmtAgo(health?.last_decision_at)}</div>
-								{#if health?.last_action_type}
-									<div class="text-[11px] text-sc-ink3">{health.last_action_type}</div>
-								{/if}
-							</td>
-							<td class="px-3 py-2.5">
-								<div class="flex justify-end gap-1.5">
-									{#if canStop(bot)}
-										{#if confirmStop === bot.id}
-											{@const closesLive = isLive && (bot.open_positions ?? 0) > 0}
-											<button on:click={() => handleStop(bot.id)} disabled={isBusy} aria-busy={isBusy} title={closesLive ? `Closes ${bot.open_positions} live position(s) on Hyperliquid` : ''} class="terminal-button-danger px-2 py-1 text-[12px]">{isBusy ? 'Stopping…' : closesLive ? `Confirm + Close ${bot.open_positions}` : 'Confirm'}</button>
-											<button on:click={() => (confirmStop = null)} disabled={isBusy} class="terminal-button px-2 py-1 text-[12px]">Cancel</button>
-										{:else}
-											<button on:click={() => { stopReview = actionIdentity(bot); confirmStop = bot.id; }} disabled={isBusy} class="terminal-button-danger px-2 py-1 text-[12px]">Stop</button>
-										{/if}
-									{:else if isLive}
-										<a href="/bot-factory/{bot.id}" class="terminal-button-danger px-2 py-1 text-[12px]">Review start</a>
-									{:else}
-										<button on:click={() => handleStart(bot.id)} disabled={isBusy} aria-busy={isBusy} class="terminal-button px-2 py-1 text-[12px] hover:border-emerald-500 hover:bg-emerald-500 hover:text-black">{isBusy ? 'Starting…' : 'Start paper'}</button>
-									{/if}
-									<button on:click={() => goto(`/bot-factory/editor?id=${bot.id}`)} class="terminal-button px-2 py-1 text-[12px]">Edit</button>
-									<button on:click={() => handleClone(bot.id, bot.name)} disabled={isBusy} aria-busy={isBusy} class="terminal-button px-2 py-1 text-[12px]">{isBusy ? '…' : 'Clone'}</button>
-									{#if confirmDelete === bot.id}
-										<button on:click={() => handleDelete(bot.id)} disabled={isBusy} aria-busy={isBusy} class="terminal-button-danger px-2 py-1 text-[12px]">{isBusy ? 'Deleting…' : 'Confirm'}</button>
-										<button on:click={() => (confirmDelete = null)} disabled={isBusy} class="terminal-button px-2 py-1 text-[12px]">Cancel</button>
-									{:else}
-										<button
-											on:click={() => { deleteReview = actionIdentity(bot); confirmDelete = bot.id; }}
-											class="px-2 py-1 text-[12px] text-sc-ink3 transition-colors hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-40"
-											disabled={canStop(bot) || isBusy}
-										>Delete</button>
-									{/if}
-								</div>
-							</td>
-						</tr>
-					{:else}
-						<tr><td colspan="10" class="px-3 py-8 text-center text-sc-ink3">No bots match this filter.</td></tr>
-					{/each}
-				</tbody>
-			</table>
+							</div>
+							{#if !isLive && (bot.bot_type ?? 'ai') === 'ai' && bot.decision_cadence !== 'candle_close'}
+								<button
+									on:click={() => handleApplyRecommended(bot.id)}
+									disabled={isBusy}
+									class="mt-1 text-[11px] text-sky-400 hover:underline disabled:opacity-50"
+									title="Decide once per closed candle instead of on a timer; stops, targets and drawdown are still checked every minute"
+								>Decide once per candle instead</button>
+							{/if}
+							{#if health && health.reasons.length && status !== 'running' && healthOf(bot) === 'bad'}
+								<div class="mt-1 text-[11px] text-red-400">{health.reasons[0]} <a href="/bot-factory/{bot.id}" class="underline">Fix it</a></div>
+							{:else if bot.error_message && status !== 'running'}
+								<div class="mt-1 truncate text-[11px] text-red-400" title={bot.error_message}>{bot.error_message}</div>
+							{/if}
+							{#if isLive}<p class="wallet">{bot.live_wallet || 'Shared wallet'}</p>{/if}
+						</div>
+						<div class="status">
+							<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] {statusColor(status)}">{status}</span>
+							{#if health && health.reasons.length && status === 'running'}
+								<div class="mt-0.5 max-w-[160px] text-[11px] {healthOf(bot) === 'bad' ? 'text-red-400' : 'text-yellow-400'}">{health.reasons[0]}</div>
+							{/if}
+						</div>
+					</header>
+					<dl>
+						<div class="equity">
+							<div>
+								<dt>{isLive ? 'Wallet balance' : 'Paper equity'}</dt>
+								<dd>{#if isLive}{walletEquity == null ? '—' : fmtUsd(walletEquity)}{:else}{fmtUsd(row?.equity ?? (bot.capital_allocation || 0) + (bot.realized_pnl ?? 0))}{/if}</dd>
+							</div>
+							{#if row && row.sparkline?.length > 1}<Sparkline data={row.sparkline} width={88} height={28} />{/if}
+						</div>
+						<div>
+							<dt>Return</dt>
+							<dd class={pctTone(row?.return_pct)}>{fmtPct(row?.return_pct)}</dd>
+						</div>
+						<div>
+							<dt>vs {benchmarkSymbol.split('/')[0]}</dt>
+							<dd class={pctTone(row?.excess_return_pct)}>{fmtPct(row?.excess_return_pct)}</dd>
+							<small>{benchmarkSymbol.split('/')[0]} {fmtPct(row?.benchmark_return_pct)}</small>
+						</div>
+						<div>
+							<dt>Win rate</dt>
+							<dd>{row?.win_rate != null ? (row.win_rate * 100).toFixed(0) + '%' : '—'}</dd>
+							<small>{row?.closed_trades ?? bot.closed_trades ?? 0} trades</small>
+						</div>
+						<div><dt>Open positions</dt><dd>{row?.open_positions ?? bot.open_positions ?? 0}</dd></div>
+						<div>
+							<dt>AI today</dt>
+							<dd>${(row?.ai_cost_today_usd ?? bot.llm_cost_today ?? 0).toFixed(2)}</dd>
+							<small>{bot.llm_calls_today ?? 0}/{bot.max_llm_calls_per_day} calls</small>
+						</div>
+						<div>
+							<dt>Last decision</dt>
+							<dd>{row ? fmtAgo(health?.last_decision_at) : '—'}</dd>
+							{#if health?.last_action_type}<small>{health.last_action_type}</small>{/if}
+						</div>
+					</dl>
+					<footer>
+						{#if canStop(bot)}
+							{#if confirmStop === bot.id}
+								{@const closesLive = isLive && (bot.open_positions ?? 0) > 0}
+								<button on:click={() => handleStop(bot.id)} disabled={isBusy} aria-busy={isBusy} title={closesLive ? `Closes ${bot.open_positions} live position(s) on Hyperliquid` : ''} class="terminal-button-danger px-2 py-1 text-[12px]">{isBusy ? 'Stopping…' : closesLive ? `Confirm + Close ${bot.open_positions}` : 'Confirm'}</button>
+								<button on:click={() => (confirmStop = null)} disabled={isBusy} class="terminal-button px-2 py-1 text-[12px]">Cancel</button>
+							{:else}
+								<button on:click={() => { stopReview = actionIdentity(bot, network); confirmStop = bot.id; }} disabled={isBusy} class="terminal-button-danger px-2 py-1 text-[12px]">Stop</button>
+							{/if}
+						{:else if isLive}
+							<a href="/bot-factory/{bot.id}" class="terminal-button-danger px-2 py-1 text-[12px]">Review start</a>
+						{:else}
+							<button on:click={() => handleStart(bot.id)} disabled={isBusy} aria-busy={isBusy} class="terminal-button px-2 py-1 text-[12px] hover:border-emerald-500 hover:bg-emerald-500 hover:text-black">{isBusy ? 'Starting…' : 'Start paper'}</button>
+						{/if}
+						<button on:click={() => goto(`/bot-factory/editor?id=${bot.id}`)} class="terminal-button px-2 py-1 text-[12px]">Edit</button>
+						<button on:click={() => handleClone(bot.id, bot.name)} disabled={isBusy} aria-busy={isBusy} class="terminal-button px-2 py-1 text-[12px]">{isBusy ? '…' : 'Clone'}</button>
+						{#if confirmDelete === bot.id}
+							<button on:click={() => handleDelete(bot.id)} disabled={isBusy} aria-busy={isBusy} class="terminal-button-danger px-2 py-1 text-[12px]">{isBusy ? 'Deleting…' : 'Confirm'}</button>
+							<button on:click={() => (confirmDelete = null)} disabled={isBusy} class="terminal-button px-2 py-1 text-[12px]">Cancel</button>
+						{:else}
+							<button
+								on:click={() => { deleteReview = actionIdentity(bot, network); confirmDelete = bot.id; }}
+								class="px-2 py-1 text-[12px] text-sc-ink3 transition-colors hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-40"
+								disabled={canStop(bot) || isBusy}
+							>Delete</button>
+						{/if}
+					</footer>
+				</article>
+			{:else}
+				<p class="empty">No bots match this filter.</p>
+			{/each}
 		</div>
+		<p class="note">Returns start at each bot’s first run. The comparison uses {benchmarkSymbol} held over the same period.</p>
 	{/if}
+</BotWorkspace>
 </div>
+
+<style>
+	.starting { background: linear-gradient(110deg,#172b45,var(--panel) 65%); border: 1px solid #2b4060; border-radius: 14px; padding: 22px; }
+	.starting h2 { font-size: 20px; }
+	.intro p, ol, .templates p, dt, .wallet, .filters, .empty, .note { color: var(--muted); font-size: 13px; }
+	ol { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 20px; margin-top: 22px; }
+	li { display: flex; gap: 12px; }
+	li :global(svg), .templates :global(svg) { margin-top: 2px; color: var(--accent); }
+	strong { color: #e9f1fe; display: block; margin-bottom: 2px; font-size: 14px; font-weight: 550; }
+	.templates, .roster { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,310px),1fr)); gap: 15px; margin: 16px 0; }
+	.templates button { text-align: left; border: 1px solid var(--line); background: var(--panel); padding: 18px; border-radius: 14px; }
+	.templates button:hover { border-color: #6899ce; background: #162234; }
+	.templates button div { display: flex; align-items: center; gap: 8px; font-weight: 550; font-size: 16px; }
+	.templates button:not(.blank) div { justify-content: space-between; }
+	.templates .blank { border-style: dashed; border-color: #426284; color: var(--accent); }
+	.templates p { margin-top: 6px; }
+	.filters, .order, footer { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+	.filters input { flex: 1 0 min(240px,100%); }
+	.filters > select { width: auto; max-width: 100%; }
+	.order { flex-wrap: nowrap; min-width: 0; }
+	.clear, .name:hover { color: var(--accent); }
+	.roster { grid-template-columns: repeat(auto-fit,minmax(min(100%,495px),1fr)); }
+	article { display: flex; flex-direction: column; }
+	article header { display: flex; align-items: start; gap: 10px; padding: 16px; }
+	.identity { flex: 1; min-width: 0; }
+	.identity span.border { border-radius: 5px; }
+	.status { max-width: 34%; text-align: right; }
+	.name { font-size: 16px; font-weight: 600; }
+	dl { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 15px; padding: 16px; border-block: 1px solid var(--line); flex: 1; }
+	.equity { grid-column: span 2; display: flex; align-items: center; gap: 12px; }
+	.equity dd { font-size: 20px; }
+	dd { font-size: 15px; font-weight: 550; }
+	small { color: var(--muted); font-size: 12px; }
+	footer { gap: 6px; padding: 12px 16px; }
+	footer button:last-child { margin-left: auto; }
+	.empty { padding: 36px; text-align: center; }
+	@container factory (max-width: 690px) {
+		ol { grid-template-columns: 1fr; gap: 12px; }
+		.starting { padding: 16px; }
+		.filters input { flex-basis: 100%; max-width: none; }
+	}
+	@container factory (max-width: 475px) {
+		dl { grid-template-columns: repeat(2,minmax(0,1fr)); }
+		.equity { justify-content: space-between; }
+		.order, .filters > select { width: 100%; }
+	}
+</style>

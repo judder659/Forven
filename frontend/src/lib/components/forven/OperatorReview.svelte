@@ -74,12 +74,16 @@
 				if (status.system_mode !== review.current || (status.system_mode_at ?? null) !== review.changedAt) {
 					throw new Error('Autonomy changed. Review the current mode before switching.');
 				}
-				const result = await setSystemMode(review.target);
+				const result = await setSystemMode(review.target, {
+					system_mode: review.current,
+					system_mode_at: review.changedAt,
+				});
 				if (result.ok !== true || result.system_mode !== review.target) {
 					throw new Error('Mode change unconfirmed. Refresh status before trying again.');
 				}
 				forvenDashboard.update(current => current && ({ ...current, system_mode: result.system_mode,
-					system_mode_at: result.system_mode_at, paused_manual_counts: result.paused_manual_counts }));
+					system_mode_at: result.system_mode_at, generation_paused: result.generation_paused,
+					paused_manual_counts: result.paused_manual_counts }));
 				outcome = { ok: true, message: `${label} mode enabled. Existing trading halts remain in effect.` };
 			}
 		} catch (error) {

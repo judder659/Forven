@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { mount, unmount } from 'svelte';
+import { ApiError } from '$lib/api/core';
 
 const apiMock = vi.hoisted(() => ({
 	getCriticalHealthAlerts: vi.fn(),
@@ -20,6 +21,7 @@ afterEach(() => {
 	target?.remove();
 	apiMock.getCriticalHealthAlerts.mockReset();
 	localStorage.clear();
+	vi.useRealTimers();
 });
 
 async function flush(): Promise<void> {
@@ -157,5 +159,22 @@ describe('CriticalAlertsBanner', () => {
 		expect(
 			target.querySelector('[data-testid="critical-alerts-count"]')?.textContent,
 		).toContain('1 alert');
+	});
+
+	it('labels unverified alerts during a failed read and clears them on auth loss', async () => {
+		vi.useFakeTimers();
+		const message = 'Protective reconciliation pending for BTC';
+		apiMock.getCriticalHealthAlerts.mockResolvedValueOnce({ alerts: [alert('exchange', message)], count: 1 })
+			.mockRejectedValueOnce(new Error('Offline'))
+			.mockRejectedValueOnce(new ApiError(401, 'Invalid or missing API key'));
+		mountBanner();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(target.textContent).toContain(message);
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(target.textContent).toContain(message);
+		expect(target.textContent).toContain('Current status unavailable');
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(apiMock.getCriticalHealthAlerts).toHaveBeenCalledTimes(3);
+		expect(target.querySelector('[data-testid="critical-alerts-banner"]')).toBeNull();
 	});
 });

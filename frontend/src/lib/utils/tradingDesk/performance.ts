@@ -95,7 +95,7 @@ function curveFrom(since: number | null, start: number, timeline: TradeStats['ti
 export function strategyPerformance(input: {
 	mode: DeskMode;
 	session: PaperTradingSession;
-	stats: TradeStats;
+	stats: Pick<TradeStats, 'net' | 'firstOpened' | 'n' | 'wins' | 'losses' | 'timeline' | 'sliced' | 'sliceSum'>;
 	legs: Leg[];
 	legMath: (LegMath | null)[];
 	stageSince: unknown;

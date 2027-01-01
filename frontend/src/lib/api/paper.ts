@@ -18,6 +18,7 @@ export interface PaperRevalidation {
 	next_attempt_at: string | null;
 	updated_at: string;
 	result_id: string | null;
+	automatic_paused?: boolean;
 	retry_token?: string | null;
 }
 
@@ -50,6 +51,7 @@ interface PositionReconciliation {
 
 export interface PaperPosition extends PositionReconciliation {
 	position_review?: string;
+	execution_type?: string | null;
 	entry_fill_unconfirmed?: boolean;
 	id: string;
 	symbol: string;
@@ -87,8 +89,8 @@ export interface PaperNetPosition {
 	gross_short_size: number;
 	net_size: number;
 	current_price: number;
-	unrealized_pnl: number;
-	unrealized_pnl_pct: number;
+	unrealized_pnl: number | null;
+	unrealized_pnl_pct: number | null;
 	position_count: number;
 }
 

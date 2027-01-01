@@ -16,7 +16,6 @@ from forven.exchange import hyperliquid as hl
 from forven.exchange import liquidity
 from forven.exchange import risk
 from forven.exchange.risk import (
-    MAINNET_MAX_CONCURRENT_POSITIONS,
     _MAINNET_LIMITS,
     _PORTFOLIO_BUDGET_DEFAULTS,
     _TESTNET_LIMITS,
@@ -118,7 +117,8 @@ def test_mainnet_locks_the_budget_and_caps(forven_db, on_mainnet):
     assert settings["live_portfolio_budget_enabled"] is True
     for key, default in _PORTFOLIO_BUDGET_DEFAULTS.items():
         assert settings[key] <= default, key
-    assert settings["max_concurrent_positions"] == MAINNET_MAX_CONCURRENT_POSITIONS
+    # max_concurrent_positions is governed by the operator + portfolio risk budget (no hardcoded 10-slot clamp).
+    assert settings["max_concurrent_positions"] == _loose_settings()["max_concurrent_positions"]
     # The stored settings themselves are untouched.
     assert kv_get("forven:settings", {})["live_portfolio_budget_enabled"] is False
 

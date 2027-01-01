@@ -44,6 +44,134 @@ def test_historical_custom_research_approval_still_queues(forven_db: Path) -> No
     assert [row["id"] for row in db.claim_pending_agent_tasks(agent)] == [task]
 
 
+@pytest.mark.parametrize("status,ref", [
+    ("pending_approval", "display"), ("pending", "numeric"), ("in_progress", "payload"),
+])
+@pytest.mark.parametrize("action", ["approve", "deny"])
+def test_restart_preserves_unstarted_legacy_task_until_an_explicit_decision(
+    forven_db: Path, status: str, ref: str, action: str,
+) -> None:
+    from forven import scheduler
+    from forven.control_plane import status as control_status
+
+    _insert_agent("developer", role="strategy-developer")
+    task = _old_task("developer", "research", status="pending")
+    with db.get_db() as conn:
+        conn.execute("UPDATE agent_tasks SET started_at=NULL WHERE id=?", (task,))
+    display = _records("developer")[1][task]["display_id"]
+    request = db.insert_approval(
+        "task_approval", target_type="task", status=status,
+        target_id={"display": display, "numeric": str(task)}.get(ref),
+        payload={"task_id": task} if ref == "payload" else {},
+    )
+    db.insert_approval("stage", target_type="strategy", status="pending")
+    assert db.recover_dangling_runtime_tasks()["agent_blocked"] == 1
+    assert not any(db.recover_dangling_runtime_tasks().values())
+    scheduler._expire_old_pending_tasks()
+    assert not db.claim_pending_agent_tasks("developer")
+    assert _records("developer")[1][task]["status"] == "blocked"
+    assert db.get_approval(request)["status"] == status
+    with db.get_db() as conn:
+        assert control_status._pending_approval_badge(conn)["count"] == 1
+    item, = approvals.get_approvals_list(status="pending_approval")
+    assert item["id"] == request and item["status"] == "pending_approval"
+    assert item["linked_task"]["id"] == task
+    decide = getattr(approvals, f"post_{action}_approval")
+    assert decide(request, ApprovalDecisionBody())["ok"]
+    with pytest.raises(HTTPException) as repeated:
+        decide(request, ApprovalDecisionBody())
+    assert repeated.value.status_code == 409
+    scheduler._expire_old_pending_tasks()
+    assert control_status.health_check()["details"]["queues"]["agent_stale_pending"] == 0
+    if action == "approve":
+        assert [row["id"] for row in db.claim_pending_agent_tasks("developer")] == [task]
+    else:
+        assert _records("developer")[1][task]["status"] == "failed"
+    assert not db.claim_pending_agent_tasks("developer")
+
+
+def test_recovery_does_not_convert_expired_or_already_started_attempts_to_fresh_reviews(forven_db: Path) -> None:
+    _insert_agent("developer", role="strategy-developer")
+    expired = _old_task("developer", "research", status="pending")
+    prior = _old_task("developer", "research", status="pending")
+    with db.get_db() as conn:
+        conn.execute("UPDATE agent_tasks SET started_at=NULL WHERE id=?", (expired,))
+    db.insert_approval("task_approval", payload={"task_id": expired}, expires_at="2000-01-01")
+    db.insert_approval("task_approval", payload={"task_id": prior})
+    before = _records("developer")
+    db.recover_dangling_runtime_tasks()
+    assert before == _records("developer")
+    assert not db.claim_pending_agent_tasks("developer")
+
+
+def test_denying_an_obsolete_request_preserves_both_conflicting_targets(forven_db: Path) -> None:
+    _insert_agent("developer", role="strategy-developer")
+    first, second = [_old_task("developer", "research", status="blocked") for _ in range(2)]
+    before = _records("developer")
+    request = db.insert_approval(
+        "task_approval", target_type="task", target_id=before[1][first]["display_id"],
+        payload={"task_id": second},
+    )
+    result = approvals.post_deny_approval(request, ApprovalDecisionBody())
+    assert result["status"] == "denied"
+    assert _records("developer") == before
+
+
+def test_recovery_leaves_conflicting_approval_links_unchanged(forven_db: Path) -> None:
+    _insert_agent("developer", role="strategy-developer")
+    first, second = [_old_task("developer", "research", status="pending") for _ in range(2)]
+    with db.get_db() as conn:
+        conn.execute("UPDATE agent_tasks SET started_at=NULL WHERE id IN (?,?)", (first, second))
+    before = _records("developer")
+    request = db.insert_approval(
+        "task_approval", target_type="task", target_id=before[1][first]["display_id"],
+        payload={"task_id": second},
+    )
+    db.recover_dangling_runtime_tasks()
+    assert _records("developer") == before
+    assert not db.claim_pending_agent_tasks("developer")
+    item, = approvals.get_approvals_list(status="pending_approval")
+    assert item["linked_task"] is None
+    with pytest.raises(HTTPException) as caught:
+        approvals.post_approve_approval(request, ApprovalDecisionBody())
+    assert caught.value.status_code == 409
+    assert approvals.post_deny_approval(request, ApprovalDecisionBody())["status"] == "denied"
+    assert _records("developer") == before
+
+
+@pytest.mark.parametrize("bad_id", [2**63, "9" * 200, True, [1], 1.5])
+def test_malformed_task_link_cannot_hide_other_decisions_or_act_on_a_task(
+    review: tuple[int, int], bad_id: object,
+) -> None:
+    task, valid = review
+    before = _records("developer")
+    broken = db.insert_approval("task_approval", payload={"task_id": bad_id})
+    decisions = {r["id"]: r for r in approvals.get_approvals_list(status="pending_approval")}
+    assert decisions[valid]["linked_task"]["id"] == task
+    assert decisions[broken]["linked_task"] is None
+    with pytest.raises(HTTPException) as caught:
+        approvals.post_approve_approval(broken, ApprovalDecisionBody())
+    assert caught.value.status_code == 409
+    assert approvals.post_deny_approval(broken, ApprovalDecisionBody())["status"] == "denied"
+    assert _records("developer") == before
+
+
+def test_failed_denial_write_preserves_the_open_request(
+    review: tuple[int, int], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, request = review
+    before = _records("developer")
+    original = db.get_approval(request)
+
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("interrupted receipt")
+
+    monkeypatch.setattr(approvals, "log_activity", fail)
+    with pytest.raises(RuntimeError, match="interrupted receipt"):
+        approvals.post_deny_approval(request, ApprovalDecisionBody())
+    assert db.get_approval(request) == original and _records("developer") == before
+
+
 @pytest.mark.parametrize("approval", ["retired", "ordinary"])
 def test_checkpoint_cannot_substitute_for_an_approval_decision(forven_db: Path, approval: str) -> None:
     retired = approval == "retired"
@@ -166,6 +294,185 @@ def review(forven_db: Path) -> tuple[int, int]:
 def _callbacks() -> list[dict]:
     with db.get_db() as conn:
         return [dict(row) for row in conn.execute("SELECT * FROM tasks WHERE type='brain_invoke'")]
+
+
+@pytest.mark.parametrize("link", ["padded", "decimal", "display", "payload_display", "payload_id"])
+def test_expired_task_alias_cannot_be_claimed_on_restart(forven_db: Path, link: str) -> None:
+    _insert_agent("developer", role="strategy-developer")
+    task = _old_task("developer", "research", status="pending")
+    with db.get_db() as conn:
+        conn.execute("UPDATE agent_tasks SET started_at=NULL WHERE id=?", (task,))
+    before = _records("developer")
+    display = before[1][task]["display_id"]
+    request = db.insert_approval(
+        "task_approval", target_type="task",
+        target_id={"padded": f"{task:05d}", "decimal": f"{task}.0", "display": f" {display}\t"}.get(link),
+        payload={"payload_display": {"task_display_id": f"\n{display} "}, "payload_id": {"task_id": f"{task}.0"}}.get(link),
+        expires_at="2000-01-01",
+    )
+    assert approvals.expire_overdue_approvals() == 1
+    db.recover_dangling_runtime_tasks()
+    assert not db.claim_pending_agent_tasks("developer")
+    assert _records("developer") == before
+    assert db.get_approval(request)["status"] == "expired"
+
+
+@pytest.mark.parametrize("target", ["strategy", "task"])
+def test_legacy_task_review_holds_only_its_linked_work(forven_db: Path, target: str) -> None:
+    _insert_agent("developer", role="strategy-developer")
+    task, other = [_old_task("developer", "research", status="pending") for _ in range(2)]
+    with db.get_db() as conn:
+        conn.execute("UPDATE agent_tasks SET started_at=NULL WHERE id IN (?,?)", (task, other))
+    request = db.insert_approval(
+        "code_change", target_type=target, target_id=str(task if target == "task" else other),
+        payload={"task_id": task} if target == "strategy" else {}, status="pending",
+    )
+    db.insert_approval("strategy_promotion_approval", target_id="S00001", payload={"task_id": other})
+    assert db.recover_dangling_runtime_tasks()["agent_blocked"] == 1
+    assert [row["id"] for row in db.claim_pending_agent_tasks("developer")] == [other]
+    assert approvals.post_approve_approval(request, ApprovalDecisionBody())["task_id"] == task
+    assert [row["id"] for row in db.claim_pending_agent_tasks("developer")] == [task]
+
+
+@pytest.mark.parametrize("status", ["pending", "blocked"])
+def test_ambiguous_display_review_cannot_select_work_by_current_status(forven_db: Path, status: str) -> None:
+    _insert_agent("developer", role="strategy-developer")
+    task = _old_task("developer", "research", status=status)
+    old = _old_task("developer", "research", status="done")
+    with db.get_db() as conn:
+        conn.execute("UPDATE agent_tasks SET display_id='T11112', started_at=NULL WHERE id IN (?,?)", (task, old))
+    request = db.insert_approval("task_approval", target_type="task", target_id="T11112")
+    before = _records("developer")
+    db.recover_dangling_runtime_tasks()
+    item, = approvals.get_approvals_list(status="pending_approval")
+    assert item["linked_task"] is None
+    assert not db.claim_pending_agent_tasks("developer")
+    with pytest.raises(HTTPException) as caught:
+        approvals.post_approve_approval(request, ApprovalDecisionBody())
+    assert caught.value.status_code == 409
+    assert approvals.post_deny_approval(request, ApprovalDecisionBody())["status"] == "denied"
+    assert _records("developer") == before
+
+
+def test_boolean_task_link_does_not_block_task_one(review: tuple[int, int]) -> None:
+    task, request = review
+    assert task == 1
+    broken = db.insert_approval("task_approval", payload={"task_id": True})
+    assert approvals.post_deny_approval(broken, ApprovalDecisionBody())["status"] == "denied"
+    assert approvals.post_approve_approval(request, ApprovalDecisionBody())["ok"]
+    assert [row["id"] for row in db.claim_pending_agent_tasks("developer")] == [task]
+
+
+@pytest.mark.parametrize("invalid", [False, 0, [], {}])
+def test_malformed_display_reference_must_not_be_discarded(review: tuple[int, int], invalid: object) -> None:
+    task, _ = review
+    broken = db.insert_approval("task_approval", payload={"task_id": task, "task_display_id": invalid})
+    decisions = {r["id"]: r for r in approvals.get_approvals_list(status="pending_approval")}
+    assert decisions[broken]["linked_task"] is None
+    with pytest.raises(HTTPException) as caught:
+        approvals.post_approve_approval(broken, ApprovalDecisionBody())
+    assert caught.value.status_code == 409 and db.get_approval(broken)["status"] == "pending_approval"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("action", ["approve", "deny", "user_complete"])
+def test_overlapping_task_reviews_wait_for_the_last_decision(
+    review: tuple[int, int], reverse: bool, action: str,
+) -> None:
+    task, first = review
+    second = db.insert_approval("task_approval", target_type="task", target_id=f"{task:05d}")
+    if reverse:
+        first, second = second, first
+    before = _records("developer")
+    with pytest.raises(HTTPException) as caught:
+        approvals.post_user_complete_approval(first, ApprovalDecisionBody())
+    assert caught.value.status_code == 409 and not _callbacks()
+    assert approvals.post_approve_approval(first, ApprovalDecisionBody())["status"] == "approved"
+    assert _records("developer") == before
+    with db.get_db() as conn:
+        assert not conn.execute("SELECT 1 FROM kv WHERE key=?", (f"{db.QUEUE_REENTRY_PREFIX}{task}",)).fetchone()
+    db.recover_dangling_runtime_tasks()
+    assert not db.claim_pending_agent_tasks("developer")
+    assert getattr(approvals, f"post_{action}_approval")(second, ApprovalDecisionBody())["ok"]
+    assert _records("developer")[1][task]["status"] == {
+        "approve": "pending", "deny": "failed", "user_complete": "done",
+    }[action]
+    assert [row["id"] for row in db.claim_pending_agent_tasks("developer")] == ([task] if action == "approve" else [])
+    assert not db.claim_pending_agent_tasks("developer")
+    assert len(_callbacks()) == int(action == "user_complete")
+
+
+def test_older_approval_does_not_overwrite_a_newer_denial(review: tuple[int, int]) -> None:
+    task, request = review
+    db.insert_approval("task_approval", payload={"task_id": task}, status="denied")
+    with pytest.raises(HTTPException) as caught:
+        approvals.post_approve_approval(request, ApprovalDecisionBody())
+    assert caught.value.status_code == 409
+    assert db.get_approval(request)["status"] == "pending_approval"
+    assert _records("developer")[1][task]["status"] == "blocked"
+    assert not db.claim_pending_agent_tasks("developer")
+
+
+@pytest.mark.parametrize("cooldown", [None, "2099-01-01"])
+def test_approval_wait_does_not_consume_the_pending_lifetime(
+    review: tuple[int, int], cooldown: str | None,
+) -> None:
+    from forven import scheduler
+
+    task, request = review
+    with db.get_db() as conn:
+        conn.execute("UPDATE agent_tasks SET created_at='2020-01-01', retry_at=? WHERE id=?", (cooldown, task))
+    assert approvals.post_approve_approval(request, ApprovalDecisionBody())["ok"]
+    scheduler._expire_old_pending_tasks()
+    with db.get_db() as conn:
+        assert tuple(conn.execute(
+            "SELECT status,created_at,retry_at FROM agent_tasks WHERE id=?", (task,),
+        ).fetchone()) == ("pending", "2020-01-01", cooldown)
+        marker = conn.execute("SELECT 1 FROM kv WHERE key=?", (f"{db.QUEUE_REENTRY_PREFIX}{task}",)).fetchone()
+        assert bool(marker) is (cooldown is None)
+    assert [row["id"] for row in db.claim_pending_agent_tasks("developer")] == ([] if cooldown else [task])
+
+
+@pytest.mark.parametrize("alias", ["pending", "in_progress"])
+def test_expired_legacy_request_keeps_an_unapproved_queue_row_on_hold(forven_db: Path, alias: str) -> None:
+    _insert_agent("developer", role="strategy-developer")
+    task = _old_task("developer", "research", status="pending")
+    display = _records("developer")[1][task]["display_id"]
+    # An older grant must not become current when a later request expires.
+    db.insert_approval("task_approval", payload={"task_id": task}, status="approved")
+    request = db.insert_approval(
+        "task_approval", target_type="task", target_id=display, status=alias, expires_at="2001-01-01T00:00:00Z",
+    )
+    assert approvals.expire_overdue_approvals() == 1
+    assert db.get_approval(request)["status"] == "expired"
+    db.recover_dangling_runtime_tasks()
+    assert not db.claim_pending_agent_tasks("developer")
+    assert _records("developer")[1][task]["status"] == "pending"
+
+
+@pytest.mark.parametrize("alias", ["pending", "in_progress"])
+def test_legacy_deadline_neither_permits_a_retry_nor_overrides_a_newer_review(forven_db: Path, alias: str) -> None:
+    _insert_agent("developer", role="strategy-developer")
+    task = _old_task("developer", "research", status="blocked")
+    expired = db.insert_approval(
+        "task_approval", payload={"task_id": task}, status=alias, expires_at="2001-01-01T00:00:00Z",
+    )
+    separate = db.insert_approval("stage", target_type="strategy", status=alias, expires_at="2001-01-01T00:00:00Z")
+    with pytest.raises(HTTPException) as conflict:
+        approvals.post_approve_approval(expired, ApprovalDecisionBody())
+    assert conflict.value.status_code == 409
+    assert db.get_approval(expired)["status"] == "expired"
+    assert db.get_approval(expired)["decision"] is None
+    assert db.get_approval(separate)["status"] == alias
+    assert _records("developer")[1][task]["status"] == "blocked"
+    with db.get_db() as conn:
+        assert db.task_approval_blocks_resume(conn, task, None)
+    second = db.insert_approval("task_approval", payload={"task_id": task}, status=alias, expires_at="2099-01-01")
+    assert approvals.expire_overdue_approvals() == 0
+    assert db.get_approval(second)["status"] == alias
+    assert approvals.post_approve_approval(second, ApprovalDecisionBody())["ok"]
+    assert [row["id"] for row in db.claim_pending_agent_tasks("developer")] == [task]
+    assert not db.claim_pending_agent_tasks("developer")
 
 
 def test_retiring_owner_expires_only_the_unresolved_task_requests(review: tuple[int, int]) -> None:

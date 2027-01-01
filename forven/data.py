@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 import pandas as pd
 from forven.columnar import frame_to_arrow
+from forven.dataeng.download_pages import CheckpointError, DownloadPages
 from forven.symbol_mapping import detect_asset_class
 
 try:
@@ -1888,30 +1889,51 @@ def _fetch_range(
     end_ms: int,
     limit_per_call: int = CHUNK_LIMIT,
     progress_callback = None,
+    *,
+    pages: DownloadPages | None = None,
+    exchange_id: str = "",
 ) -> pd.DataFrame:
     timeframe_ms = _timeframe_to_ms(timeframe)
     cursor_ms = max(0, int(start_ms))
-    bound_ms = max(cursor_ms, int(end_ms))
+    bound_ms = int(end_ms)
     chunks: list[pd.DataFrame] = []
     seen_last_ts: set[int] = set()
 
     while cursor_ms <= bound_ms:
-        rows = _fetch_ohlcv_once(exchange, ccxt_symbol, timeframe, cursor_ms, limit_per_call)
-        if not rows:
-            break
-        chunk = _rows_to_frame(rows)
+        # Follow the actual page chain. A progress count alone cannot tell us
+        # the next cursor across venue caps, gaps or a torn checkpoint.
+        path = pages.path(exchange_id, ccxt_symbol, timeframe, cursor_ms) if pages else None
+        chunk = pages.read(path) if pages and path else None
+        restored = chunk is not None
+        requested_at = int(time.time() * 1000) if pages and not restored else None
+        if chunk is None:
+            rows = _fetch_ohlcv_once(exchange, ccxt_symbol, timeframe, cursor_ms, limit_per_call)
+            if not rows:
+                break
+            chunk = _rows_to_frame(rows)
+            batch = len(rows)
+        else:
+            batch = len(chunk)
         if chunk.empty:
             break
 
         last_ts_ms = _to_ms(chunk["timestamp"].iloc[-1])
         if last_ts_ms in seen_last_ts:
             break
+        # Refetch the last page if it contained a forming candle. A restart
+        # after that candle closes must never turn its partial price into history.
+        if pages and path and requested_at is not None and last_ts_ms + timeframe_ms <= requested_at:
+            pages.save(path, chunk)
         seen_last_ts.add(last_ts_ms)
+        # CCXT requests a count from the cursor. Keep its original end for
+        # paging and checkpoint replay, but trim rows past this window.
+        if last_ts_ms > bound_ms:
+            chunk = chunk[chunk["timestamp"] <= pd.Timestamp(bound_ms, unit="ms", tz="UTC")]
         chunks.append(chunk)
 
         next_cursor_ms = last_ts_ms + timeframe_ms
         if progress_callback is not None:
-            progress_callback(next_cursor_ms, bound_ms, len(rows))
+            progress_callback(next_cursor_ms, bound_ms, len(chunk))
         if next_cursor_ms > bound_ms:
             break
         # Stop early only when a short page has already reached the tail of the
@@ -1920,12 +1942,12 @@ def _fetch_range(
         # (e.g. Coinbase's 300-bar cap) or a mid-range exchange gap return fewer
         # than `limit_per_call` rows while `next_cursor_ms` is still well before
         # `bound_ms` and must keep paging.
-        if len(rows) < limit_per_call and next_cursor_ms + 2 * timeframe_ms >= bound_ms:
+        if batch < limit_per_call and next_cursor_ms + 2 * timeframe_ms >= bound_ms:
             break
         cursor_ms = next_cursor_ms
 
         rate_limit = float(getattr(exchange, "rateLimit", 0) or 0)
-        if rate_limit > 0:
+        if not restored and rate_limit > 0:
             time.sleep(rate_limit / 1000.0)
 
     if not chunks:
@@ -2248,8 +2270,9 @@ def _footer_dataset_record(
     }
 
 
-def _estimate_limit_window_start(limit: int, timeframe: str) -> int:
-    now_ms = int(time.time() * 1000)
+def _estimate_limit_window_start(limit: int, timeframe: str, now_ms: int | None = None) -> int:
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
     bars = max(int(limit), 1)
     tf_ms = _timeframe_to_ms(timeframe)
     # Small headroom in case of exchange gaps and clock skew.
@@ -2520,6 +2543,13 @@ def _fetch_ohlcv_polygon(
         except Exception:
             pass
 
+    # Polygon queries use whole dates. Trim the response to the requested
+    # timestamps before publishing an intraday range.
+    if since_ms is not None:
+        fetched = fetched[fetched["timestamp"] >= pd.Timestamp(since_ms, unit="ms", tz="UTC")]
+    if until_ms is not None:
+        fetched = fetched[fetched["timestamp"] <= pd.Timestamp(until_ms, unit="ms", tz="UTC")]
+
     if progress_callback and not fetched.empty:
         progress_callback(0, 0, len(fetched))
 
@@ -2555,6 +2585,8 @@ def fetch_ohlcv_chunked(
     until_ms: int | None = None,
     all_available: bool = False,
     progress_callback = None,
+    *,
+    pages: DownloadPages | None = None,
 ) -> dict[str, Any]:
     # Route to Polygon for polygon exchange
     if exchange_id == "polygon":
@@ -2693,6 +2725,14 @@ def fetch_ohlcv_chunked(
         )
 
     page_limit = _venue_ohlcv_page_limit(exchange_id)
+
+    def _candle_window(start: int, end: int) -> pd.DataFrame:
+        return _fetch_range(
+            exchange, ccxt_symbol, timeframe, start, end,
+            limit_per_call=page_limit, progress_callback=progress_callback,
+            pages=pages, exchange_id=exchange_id,
+        )
+
     try:
         if use_trades:
             if all_available and snapshot is not None and not snapshot.empty:
@@ -2714,46 +2754,23 @@ def fetch_ohlcv_chunked(
                 earliest = _to_ms(snapshot["timestamp"].iloc[0])
                 latest = _to_ms(snapshot["timestamp"].iloc[-1])
                 if latest + tf_ms <= end_ms_to_use:
-                    fetched_blocks.append(
-                        _fetch_range(
-                            exchange, ccxt_symbol, timeframe, latest + tf_ms, end_ms_to_use,
-                            limit_per_call=page_limit, progress_callback=progress_callback,
-                        )
-                    )
+                    fetched_blocks.append(_candle_window(latest + tf_ms, end_ms_to_use))
                 if earliest - tf_ms > 0:
-                    fetched_blocks.append(
-                        _fetch_range(
-                            exchange, ccxt_symbol, timeframe, 0, earliest - tf_ms,
-                            limit_per_call=page_limit, progress_callback=progress_callback,
-                        )
-                    )
+                    fetched_blocks.append(_candle_window(0, earliest - tf_ms))
             else:
-                fetched_blocks.append(
-                    _fetch_range(
-                        exchange, ccxt_symbol, timeframe, 0, end_ms_to_use,
-                        limit_per_call=page_limit, progress_callback=progress_callback,
-                    )
-                )
+                fetched_blocks.append(_candle_window(0, end_ms_to_use))
         elif since_ms is not None:
-            fetched_blocks.append(
-                _fetch_range(
-                    exchange, ccxt_symbol, timeframe, int(since_ms), end_ms_to_use,
-                    limit_per_call=page_limit, progress_callback=progress_callback,
-                )
-            )
+            fetched_blocks.append(_candle_window(int(since_ms), end_ms_to_use))
         else:
             effective_limit = max(1, int(limit or 1000))
             if effective_limit <= page_limit:
                 rows = _fetch_ohlcv_once(exchange, ccxt_symbol, timeframe, None, effective_limit)
                 fetched_blocks.append(_rows_to_frame(rows))
             else:
-                start_ms = _estimate_limit_window_start(effective_limit, timeframe)
-                fetched_blocks.append(
-                    _fetch_range(
-                        exchange, ccxt_symbol, timeframe, start_ms, end_ms_to_use,
-                        limit_per_call=page_limit, progress_callback=progress_callback,
-                    )
-                )
+                start_ms = _estimate_limit_window_start(effective_limit, timeframe, pages.started_ms if pages else now_ms)
+                fetched_blocks.append(_candle_window(start_ms, end_ms_to_use))
+    except CheckpointError:
+        raise
     except Exception as exc:
         # A venue error (network/HTTP/exchange) counts against the breaker so a
         # dead venue fails fast after 3 strikes instead of paying the full

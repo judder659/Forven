@@ -16,9 +16,9 @@
 		<TradingDesk mode="live" observerNetwork={$pilot.localNetwork} />
 	{/key}
 {:else}
-	<div class="h-full min-h-0 overflow-y-auto px-3 py-4">
-		<div class="mx-auto grid max-w-[1380px] gap-3">
-			<h1 class="text-[22px] font-semibold text-sc-ink">Live trades</h1>
+	<div class="h-full min-h-0 overflow-y-auto p-[clamp(12px,1.65vw,26px)]">
+		<div class="mx-auto grid max-w-[1440px] gap-4">
+			<h1 class="text-[21px] sm:text-[24px] tracking-tight font-semibold text-sc-ink">Live trades</h1>
 			<PilotPanel desk />
 		</div>
 	</div>

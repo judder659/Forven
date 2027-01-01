@@ -11,7 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from forven.api_security import require_operator_access
 from forven.diagnostics import api_snapshot
-from forven.task_progress import list_resumable_tasks, resume_task
+from forven.task_progress import NOT_INTERRUPTED, list_resumable_tasks, resume_interrupted_task
 
 router = APIRouter(prefix="/api/diagnostics", tags=["diagnostics"])
 
@@ -31,6 +31,7 @@ def get_resumable_tasks() -> dict:
 @router.post("/resumable/{task_id}/resume", dependencies=[Depends(require_operator_access)])
 def post_resume_task(task_id: int) -> dict:
     """Flip an interrupted task back to ``pending`` so the runner picks it up."""
-    if not resume_task(task_id):
-        raise HTTPException(status_code=404, detail="task not found or not interrupted")
+    reason = resume_interrupted_task(task_id)
+    if reason:
+        raise HTTPException(status_code=404 if reason == NOT_INTERRUPTED else 409, detail=reason)
     return {"ok": True, "task_id": task_id}

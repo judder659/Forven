@@ -15,7 +15,7 @@ from unittest.mock import patch
 def run(home: Path, mission_id: str, step: str) -> None:
     home = home.resolve(strict=True)
     if (home.parent != Path(tempfile.gettempdir()).resolve() or not home.name.startswith("forven-e2e-home-")
-            or step not in {"interrupt", "continue", "study", "review"}):
+            or step not in {"interrupt", "continue", "study", "review", "compare"}):
         raise ValueError("Expected a disposable browser profile and a known step.")
     database = home / "forven.db"
     if database.resolve(strict=True) != database:
@@ -45,7 +45,7 @@ def run(home: Path, mission_id: str, step: str) -> None:
     with patch.object(socket.socket, "connect", side_effect=AssertionError("Network access in offline pilot")):
         from forven.research_missions import budgets, worker
 
-        if step in {"study", "review"}:
+        if step in {"study", "review", "compare"}:
             if not worker.process_one():
                 raise RuntimeError("No study or review was claimed.")
             return

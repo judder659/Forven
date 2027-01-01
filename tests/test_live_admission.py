@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -57,6 +58,31 @@ def test_conflicts_need_the_same_coin_and_a_shared_side():
         {"strategy_id": "D", "coin": "ETH", "sides": frozenset({"short"})},
     ]
     assert conflicts(members) == [{"coin": "BTC", "sides": ["long"], "strategy_ids": ["A", "B"]}]
+
+
+def test_trade_size_history_looks_up_the_effective_strategy(forven_db: Path) -> None:
+    """A capacity check must not read every unrelated trade for every member."""
+    from forven.exchange.risk import _max_traded_size_fraction
+
+    with get_db() as conn:
+        conn.execute("""
+            WITH RECURSIVE history(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM history WHERE n<4096)
+            INSERT INTO trades(id, strategy, strategy_id, asset, direction, status, execution_type, signal_data)
+            SELECT 'historical-'||n, 'target', 'other', 'BTC', 'long', 'CLOSED', 'paper',
+                   '{"kernel_size_fraction":1}' FROM history
+        """)
+        _traded_fraction(conn, "target", 0.2)
+        conn.execute("""
+            INSERT INTO trades(id, strategy, asset, direction, status, execution_type, signal_data)
+            VALUES ('legacy', 'target', 'BTC', 'long', 'CLOSED', 'paper', '{"kernel_size_fraction":0.5}')
+        """)
+        # A full scan takes over 16,000 instructions on this history.
+        conn.set_progress_handler(lambda: 1, 2000)
+        try:
+            assert _max_traded_size_fraction(conn, "target") == 0.5
+            assert _max_traded_size_fraction(conn, "unseen") == 1.0
+        finally:
+            conn.set_progress_handler(None, 0)
 
 
 def test_capacity_report_counts_each_coin_once_per_wallet(forven_db):

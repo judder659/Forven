@@ -11,9 +11,10 @@ import DeskJournalList from '$lib/components/trading/desk/DeskJournalList.svelte
 import DeskPerformance from '$lib/components/trading/desk/DeskPerformance.svelte';
 import DeskStrategyPerformance from '$lib/components/trading/desk/DeskStrategyPerformance.svelte';
 import DeskStrategyRail from '$lib/components/trading/desk/DeskStrategyRail.svelte';
+import { strategyValue } from '$lib/utils/tradingDesk/portfolio';
 import { fillRows } from '$lib/utils/tradingDesk/fills';
 import { buildRows, statsByStrategy } from '$lib/utils/tradingDesk/rows';
-import { checkHistory, expectation, statsFor } from '$lib/utils/tradingDesk/stats';
+import { checkHistory, closeBreakdown, expectation, statsFor } from '$lib/utils/tradingDesk/stats';
 
 const now = Date.parse('2026-10-19T15:00:00Z');
 const session = {
@@ -59,6 +60,71 @@ describe('closed net coverage on the trading desk', () => {
 			curve: [], maxDrawdown: null, maxDrawdownPct: null,
 		});
 		expect(row.expectation).toBeNull();
+	});
+
+	const reconstructed: DeskFill = { ...unverified, net_gap: 'exit_order', reconstruction: {
+		method: 'shared', exit_price: 17, gross_usd: -2.9, fees_usd: 0.12, funding_credit_usd: 0.02,
+		exit_time_ms: now, daily_allocation: true, estimated_pnl_usd: -3,
+	} };
+
+	it('shows estimates in each live row and its details automatically, marking any missing close', () => {
+		const fills = [measured, reconstructed, { ...unverified, id: 'missing' }];
+		const row = rowFor('live', fills);
+		render(DeskStrategyRail, { mode: 'live', rows: [row] });
+		render(DeskStrategyPerformance, { mode: 'live', row });
+		expect(screen.queryByRole('combobox', { name: 'Strategy results' })).toBeNull();
+		for (const id of ['desk-rail-result', 'desk-performance-total']) {
+			expect(screen.getByTestId(id).textContent).toContain('≈+$9.00');
+		}
+		for (const id of ['desk-rail-item', 'desk-strategy-performance']) {
+			const text = screen.getByTestId(id).textContent;
+			for (const value of ['2/3', '4.00', '$3.00']) {
+				expect(text).toContain(value);
+			}
+		}
+		expect(screen.getByTestId('desk-rail-item').textContent).toContain('50.0%');
+		expect(screen.getByTestId('desk-rail-item').textContent).not.toMatch(/verified|estimated|Partial/);
+		expect(screen.getByTestId('desk-rail-result').title).toContain('1 verified · 1 estimated · 1 missing');
+		expect(screen.getByTestId('desk-strategy-performance')).toHaveTextContent('Partial · 1 verified · 1 estimated · 1 missing');
+		expect(row.display?.stats.costs).toBeCloseTo(0.2);
+		expect(row.display?.stats.timeline.at(-1)).toEqual({ time: now, cum: 9 });
+		expect(row.stats).toMatchObject({ measuredCount: 1, net: null, measuredNet: 12 });
+		expect(row.perf.total).toBeNull();
+		expect(row.expectation).toBeNull();
+		expect(reconstructed).toMatchObject({ net_pnl_usd: null, costs_usd: null, closed_at: measured.closed_at });
+		render(DeskFillsTable, { mode: 'live', fills });
+		expect(screen.queryByRole('checkbox', { name: /Reconstructed closes only/ })).toBeNull();
+		const table = screen.getByTestId('desk-fills').textContent;
+		for (const part of ['+$12.00', 'Est. −$3.00', 'Shared exit', 'Est. funding']) expect(table).toContain(part);
+	});
+
+	it('keeps cooldown details and estimate counts out of the live table', () => {
+		const row = rowFor('live', [measured, reconstructed], partial);
+		const message = 'Failed-open cooldown for S1. Wait 5 minutes before retrying.';
+		row.state = 'blocked';
+		row.session = { ...row.session, status: 'blocked', blocked_reason: message };
+		render(DeskStrategyRail, { mode: 'live', rows: [row] });
+		const item = screen.getByTestId('desk-rail-item');
+		expect(item).toHaveTextContent('Blocked');
+		expect(item.textContent).not.toMatch(/cooldown|verified|estimated|retrying/);
+		expect(item).toHaveAccessibleDescription(expect.stringContaining(message));
+		expect(screen.getByTitle(message)).toHaveTextContent('Blocked');
+		expect(screen.getByTestId('desk-rail-result')).toHaveTextContent('≈+$9.00');
+		expect(screen.getByTestId('desk-rail-result').title).toContain('1 verified · 1 estimated');
+	});
+
+	it('keeps estimates out of paper, inconsistent history and verified results', () => {
+		const fills = [measured, reconstructed];
+		const live = rowFor('live', fills, partial);
+		expect(strategyValue(live, 'total')).toBe(9);
+		expect(live.display?.missing).toBe(0);
+		for (const row of [rowFor('paper', fills), rowFor('live', fills, { ...partial, closed: 3 })]) {
+			expect(row.display).toBeUndefined();
+			expect(strategyValue(row, 'total')).toBeNull();
+		}
+		const verified = rowFor('live', [{ ...measured, reconstruction: reconstructed.reconstruction }]);
+		expect(verified.display).toBeUndefined();
+		expect(strategyValue(verified, 'total')).toBe(12);
 	});
 
 	it('keeps a measured zero separate from an unverified close or no closes', () => {
@@ -121,6 +187,21 @@ describe('closed net coverage on the trading desk', () => {
 			expect(text).toContain('$0.00');
 			expect(text).not.toContain('$55.00');
 		}
+	});
+
+	it('keeps gross fill moves separate from verified net and never ranks a partial total', () => {
+		const legacy: DeskFill = { ...unverified, net_gap: 'exit_order', recorded_fill_pnl_usd: -3, gross_pnl_usd: 999 };
+		const row = rowFor('live', [measured, legacy], partial);
+		render(DeskStrategyRail, { mode: 'live', rows: [row] });
+		render(DeskFillsTable, { mode: 'live', fills: [legacy] });
+		const text = screen.getByTestId('desk-rail-result').title;
+		expect(text).toContain('Net +$12.00 (1/2) · Gross −$3.00 (1/2)');
+		expect(text).toContain('Exit order ID missing');
+		expect(screen.getByTestId('desk-fills').textContent).toContain('Gross −$3.00');
+		expect(screen.getByTestId('desk-rail-result').textContent?.trim()).toBe('—');
+		expect(document.body.textContent).not.toMatch(/999|\$9\.00/);
+		expect(closeBreakdown(checkHistory(row.stats, undefined, 'truncated'))).toBeNull();
+		expect(closeBreakdown(statsFor([{ ...unverified, net_gap: 'carried' }]))?.amounts).toBe('');
 	});
 
 	it('shows coverage on the rail, details and comparison panel without awarding wins or a verdict', () => {

@@ -11,7 +11,7 @@ import sqlite3
 import threading
 import time
 from contextlib import closing, contextmanager, nullcontext
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import ModuleType
@@ -740,10 +740,14 @@ def _reuse_worker_schema(path: Path, *, worker: bool) -> bool:
 
 def init_db(*, reuse_verified: bool = False) -> None:
     """Serialize upgrade checks through migration so processes share one verified snapshot."""
+    from forven.backups import MAX_UPGRADE_BACKUP_SECONDS
+
     _assert_db_access_allowed()
     path = Path(FORVEN_DB).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with FileLock(path.with_name(f".{path.name}.migration.lock"), timeout=300, mode=0o600):
+    # Allow one sibling to finish the verified snapshot and apply migrations.
+    # A worker timing out here stops all workers.
+    with FileLock(path.with_name(f".{path.name}.migration.lock"), timeout=MAX_UPGRADE_BACKUP_SECONDS + 180, mode=0o600):
         identity = _database_identity()
         if identity is not None:
             _INITIALIZED_DATABASES.discard(identity)
@@ -912,16 +916,41 @@ def agent_checkpoint_key(task_id: int) -> str:
     return f"brain_checkpoint:{-task_id}" if task_id < 0 else f"agent_checkpoint:{task_id}"
 
 
-def tool_outcome_unknown(conn: sqlite3.Connection, task_id: int) -> bool:
-    """Treat an unreadable checkpoint as unsafe to replay."""
+QUEUE_REENTRY_PREFIX = "task_queue_reentry:"
+
+
+def record_queue_reentry(conn: sqlite3.Connection, task_id: int) -> None:
+    """Give resumed work its normal pending lifetime without changing its creation time.
+
+    Write with the queue transition. Negative IDs are Brain queue items.
+    Managed retries already have retry_at and need no marker.
+    """
+    conn.execute(
+        "INSERT INTO kv(key,value,updated_at) VALUES(?, 'true', ?) "
+        "ON CONFLICT(key) DO UPDATE SET updated_at=excluded.updated_at",
+        (f"{QUEUE_REENTRY_PREFIX}{task_id}", _now()),
+    )
+
+
+def _restart_checkpoint(conn: sqlite3.Connection, task_id: int) -> dict | None:
+    """An absent checkpoint is distinct from an interrupted tool or unreadable state."""
     row = conn.execute("SELECT value FROM kv WHERE key=?", (agent_checkpoint_key(task_id),)).fetchone()
     if not row:
-        return False
+        return {}
     try:
         saved = json.loads(row["value"])
-    except (TypeError, ValueError):
-        return True
-    return not isinstance(saved, dict) or bool(saved.get("inflight") or saved.get("intent"))
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(saved, dict) or saved.get("inflight") or saved.get("intent"):
+        return None
+    if saved.get("has_tools") and not saved.get("messages"):
+        return None
+    return saved
+
+
+def tool_outcome_unknown(conn: sqlite3.Connection, task_id: int) -> bool:
+    """Treat an unreadable checkpoint as unsafe to replay."""
+    return _restart_checkpoint(conn, task_id) is None
 
 
 def agent_task_is_retired(conn: sqlite3.Connection, agent_id: object, task_type: object) -> bool:
@@ -935,6 +964,42 @@ MISSION_TASK_SQL = (
     f"(LOWER(TRIM(agent_tasks.type)) IN ('research_comparison','{REVIEW_TASK_TYPE}') "
     f"OR LOWER(TRIM(COALESCE(agent_tasks.agent_id,''))) IN ('{SKEPTIC_ID}','role:skeptic','role:{SKEPTIC_ID}'))"
 )
+
+# Some strategy and skill decisions include a task in their audit context.
+# They cannot authorize that task. Older task reviews (e.g. code_change)
+# sometimes targeted a strategy and identified the work in the payload.
+NON_TASK_DECISIONS = (
+    "strategy_promotion_approval", "strategy_dethrone_recommendation",
+    "skill_update_proposal", "regime_champion_promotion",
+)
+TASK_REVIEW_SQL = f"""(approvals.approval_type NOT IN {NON_TASK_DECISIONS} AND (
+    approvals.target_type='task' OR approvals.approval_type='task_approval'
+    OR CASE WHEN json_valid(approvals.payload) THEN
+        json_type(approvals.payload,'$.task_id') IS NOT NULL OR
+        json_type(approvals.payload,'$.task_display_id') IS NOT NULL END))"""
+
+# Use exactly the same aliases for worker claims, retirement and queue
+# diagnostics. An open, conflicting link holds both candidates. Only the
+# decision writer can release work, after validating *all* supplied links.
+_ID_WHITESPACE = "char(9,10,11,12,13,32)"
+TASK_APPROVAL_MATCH_SQL = f"""({TASK_REVIEW_SQL} AND (
+    ((approvals.target_type='task' OR approvals.approval_type='task_approval') AND (
+        trim(approvals.target_id,{_ID_WHITESPACE})=t.id OR
+        trim(approvals.target_id,{_ID_WHITESPACE})=t.display_id))
+    OR CASE WHEN json_valid(approvals.payload) THEN
+        (json_type(approvals.payload,'$.task_id') IN ('integer','real','text') AND
+         json_extract(approvals.payload,'$.task_id')=t.id)
+        OR (json_type(approvals.payload,'$.task_display_id')='text' AND
+            trim(json_extract(approvals.payload,'$.task_display_id'),{_ID_WHITESPACE})=t.display_id)
+    END))"""
+
+# Legacy task reviews used both aliases. Other kinds of request may use
+# those states for work that is not waiting for an operator decision.
+PENDING_APPROVAL_SQL = (
+    "(status='pending_approval' OR (status IN ('pending','in_progress') "
+    f"AND {TASK_REVIEW_SQL}))"
+)
+UNEXPIRED_APPROVAL_SQL = "(expires_at IS NULL OR expires_at='' OR julianday(expires_at)>julianday('now'))"
 
 
 def agent_task_is_mission(conn: sqlite3.Connection, task_id: int | str | None) -> bool:
@@ -954,17 +1019,20 @@ def agent_task_is_mission(conn: sqlite3.Connection, task_id: int | str | None) -
     ).fetchone() is not None
 
 
+def latest_task_approval(conn: sqlite3.Connection, task_id: int, display_id: str | None) -> sqlite3.Row | None:
+    """Unresolved reviews take precedence, then the most recent decision."""
+    return conn.execute(
+        f"""SELECT approvals.id, status, decision FROM approvals
+            CROSS JOIN (SELECT CAST(? AS INTEGER) AS id, ? AS display_id) t
+            WHERE {TASK_APPROVAL_MATCH_SQL}
+            ORDER BY status IN ('pending','pending_approval','in_progress') DESC, approvals.id DESC LIMIT 1""",
+        (task_id, display_id or None),
+    ).fetchone()
+
+
 def task_approval_blocks_resume(conn: sqlite3.Connection, task_id: int, display_id: str | None) -> bool:
     """Both numeric and display IDs identified task approvals on older installs."""
-    row = conn.execute(
-        """SELECT status, decision FROM approvals
-           WHERE (target_type='task' OR approval_type='task_approval')
-             AND (target_id IN (?, ?) OR CASE WHEN json_valid(payload) THEN
-                  json_extract(payload,'$.task_id')=CAST(? AS INTEGER)
-                  OR json_extract(payload,'$.task_display_id')=? END)
-           ORDER BY status IN ('pending','pending_approval','in_progress') DESC, id DESC LIMIT 1""",
-        (str(task_id), display_id or None, task_id, display_id or None),
-    ).fetchone()
+    row = latest_task_approval(conn, task_id, display_id)
     # A new explicit approval may supersede a prior denial. An outstanding
     # decision or a task completed manually must never enqueue a new attempt.
     return bool(row and (row["status"] != "approved" or row["decision"] == "completed_by_user"))
@@ -987,11 +1055,17 @@ def _fail_retired_task(conn: sqlite3.Connection, row: sqlite3.Row, note: str, no
     return changed
 
 
+# The resume action and both task lists must agree. An uncapped hosted
+# request has a NULL maximum. Only an explicit zero is known to be free.
+UNRESOLVED_AGENT_CALL_SQL = (
+    "(state IN ('held','overrun') OR (state='pending' AND (capped=1 OR max_cost_microusd IS NOT 0)))"
+)
+
+
 def unresolved_agent_call(conn: sqlite3.Connection, task_id: int) -> bool:
     """Never allow a restarted worker to blindly retry a charged or uncertain turn."""
     return conn.execute(
-        "SELECT 1 FROM agent_call_reservations WHERE task_id=? AND "
-        "(state IN ('held','overrun') OR (state='pending' AND (capped=1 OR max_cost_microusd>0))) LIMIT 1",
+        f"SELECT 1 FROM agent_call_reservations WHERE task_id=? AND {UNRESOLVED_AGENT_CALL_SQL} LIMIT 1",
         (task_id,),
     ).fetchone() is not None
 
@@ -1036,22 +1110,20 @@ def _hold_interrupted_call(conn: sqlite3.Connection, row: sqlite3.Row, now: str)
     """Recovery must not requeue a provider request that may already be billed."""
     task_id = int(row["id"])
     preserve_legacy_charge(conn, task_id)
-    if not unresolved_agent_call(conn, task_id):
-        return False
-    # A verified free attempt cannot incur a charge. Retain its journal
-    # entry and let the normal task checkpoint and tool checks decide replay.
+    # A verified free attempt cannot incur a charge, even with no daily cap.
+    # Retain its journal entry and let checkpoint and tool checks decide replay.
     # Brain queue claims have a separate recovery path and signed task IDs.
-    released = conn.execute(
+    conn.execute(
         """UPDATE agent_call_reservations SET state='released',reason='interrupted_free_route',updated_at=?
-             WHERE task_id=? AND state='pending' AND capped=1 AND max_cost_microusd=0
+             WHERE task_id=? AND state='pending' AND max_cost_microusd=0
                AND (provider='lmstudio' OR (provider='openrouter' AND model_id GLOB '*:free'))""",
         (now, task_id),
-    ).rowcount
-    if released and not unresolved_agent_call(conn, task_id):
+    )
+    if not unresolved_agent_call(conn, task_id):
         return False
     changed = conn.execute(
         "UPDATE agent_tasks SET status='blocked', error=?, completed_at=? "
-        "WHERE id=? AND status IN ('running','pending') AND started_at IS ?",
+        "WHERE id=? AND status IN ('running','pending','interrupted') AND started_at IS ?",
         ("Reconcile the outstanding provider receipt before resuming this task.", now, row["id"], row["started_at"]),
     ).rowcount
     if changed:
@@ -1062,6 +1134,203 @@ def _hold_interrupted_call(conn: sqlite3.Connection, row: sqlite3.Row, now: str)
             (f"agent_checkpoint:{row['id']}", json.dumps({"billing_preflight": True}), now),
         )
     return True
+
+
+def _restart_output(value: str | None) -> dict:
+    try:
+        output = json.loads(value) if value else {}
+    except (TypeError, ValueError, RecursionError):
+        output = {}
+    return output if isinstance(output, dict) else {}
+
+
+def _can_restart_agent_task(conn: sqlite3.Connection, row: sqlite3.Row, output: dict, saved: dict) -> bool:
+    """Check durable progress and replay limits in the same transaction as the restart."""
+    task_id = int(row["id"])
+    if row["dismissed_at"] or task_approval_blocks_resume(conn, task_id, row["display_id"]):
+        return False
+    try:
+        requeues = int(output.get("restart_requeues", 0))
+    except (TypeError, ValueError, OverflowError):
+        # A malformed historical counter must not stop startup or reset its budget.
+        return False
+    if not 0 <= requeues < _MAX_RESTART_REQUEUES:
+        return False
+    # The model loop restores an entire, completed round on its original route.
+    # An incomplete round must not turn into an invocation with a fresh prompt.
+    messages = saved.get("messages")
+    if messages and not (
+        isinstance(messages, list) and all(isinstance(turn, dict) for turn in messages)
+        and all(isinstance(saved.get(k), str) and saved[k].strip() for k in ("provider", "model_id"))
+    ):
+        return False
+    if not is_auto_resumable(row["type"], row["checkpoint_count"]):
+        if row["type"] != "generate_strategies" or not messages:
+            return False
+    # An uncapped provider can leave an unverified receipt without a billing
+    # hold. Allow an operator to review it, never silently repeat the request.
+    if conn.execute(
+        "SELECT 1 FROM agent_call_reservations WHERE task_id=? AND state IN ('pending','unverified') LIMIT 1",
+        (task_id,),
+    ).fetchone():
+        return False
+    output["restart_requeues"] = requeues + 1
+    return True
+
+
+def _recover_agent_tasks(conn: sqlite3.Connection, status: str, now: str) -> dict[str, int]:
+    """Use the same evidence and retry limits after a clean stop or an abrupt exit."""
+    recovered = {"agent_completed": 0, "agent_requeued": 0, "agent_failed": 0}
+    rows = conn.execute(
+        """SELECT t.id, t.agent_id, t.display_id, t.type, t.started_at, t.output_data, t.dismissed_at,
+                  t.strategy_id, TRIM(COALESCE(s.hypothesis_id, '')) != '' AS registered,
+                  (SELECT COUNT(*) FROM task_checkpoints c WHERE c.task_id=t.id) AS checkpoint_count
+             FROM agent_tasks t LEFT JOIN strategies s ON s.id=t.strategy_id
+            WHERE t.status=?""",
+        (status,),
+    ).fetchall()
+    note = "Recovered after process restarted; task was previously running."
+    for row in rows:
+        if agent_task_is_mission(conn, row["id"]):
+            continue
+        if agent_task_is_retired(conn, row["agent_id"], row["type"]):
+            if status == "running":
+                recovered["agent_failed"] += _fail_retired_task(conn, row, note, now)
+            continue
+        output = _restart_output(row["output_data"])
+        if row["registered"] and row["type"] in ("generate_strategies", "develop_candidate"):
+            output.update({
+                "response": "Completed at restart: the task had registered its strategy before the process stopped.",
+                "execution": "restart_recovery_after_registration",
+                "strategy_id": row["strategy_id"],
+            })
+            conn.execute(
+                "UPDATE agent_tasks SET status='done', error=NULL, completed_at=?, output_data=? WHERE id=?",
+                (now, json.dumps(output), row["id"]),
+            )
+            recovered["agent_completed"] += 1
+        elif _hold_interrupted_call(conn, row, now):
+            recovered["agent_blocked"] = recovered.get("agent_blocked", 0) + 1
+        elif (saved := _restart_checkpoint(conn, int(row["id"]))) is None:
+            # Preserve the worker's tool boundary without claiming a new turn
+            # just to discover that its outcome still needs reconciliation.
+            conn.execute(
+                "UPDATE agent_tasks SET status='blocked', error=?, completed_at=?, retry_at=NULL WHERE id=?",
+                ("A prior tool was interrupted. Reconcile its outcome before resuming.", now, row["id"]),
+            )
+            recovered["agent_blocked"] = recovered.get("agent_blocked", 0) + 1
+        elif _can_restart_agent_task(conn, row, output, saved):
+            conn.execute(
+                "UPDATE agent_tasks SET status='pending', started_at=NULL, completed_at=NULL, "
+                "error=NULL, retry_at=NULL, output_data=? WHERE id=?",
+                (json.dumps(output), row["id"]),
+            )
+            record_queue_reentry(conn, int(row["id"]))
+            recovered["agent_requeued"] += 1
+        elif status == "running":
+            # Gracefully interrupted work remains available for operator review.
+            conn.execute(
+                "UPDATE agent_tasks SET status='failed', error=?, completed_at=? WHERE id=?",
+                (note, now, row["id"]),
+            )
+            recovered["agent_failed"] += 1
+    return recovered
+
+
+def recover_interrupted_agent_tasks() -> int:
+    """Recover saved work while holding the runtime lock, before workers start."""
+    with get_db_immediate() as conn:
+        return _recover_agent_tasks(conn, "interrupted", _now())["agent_requeued"]
+
+
+def resume_interrupted_tasks_on_startup() -> int:
+    """Apply the same restart limits and receipt checks used after a crash."""
+    try:
+        requeued = recover_interrupted_agent_tasks()
+    except Exception as exc:
+        log.warning("Could not resume interrupted agent tasks: %s", exc)
+        return 0
+    if requeued:
+        log.info("Startup resumed %d interrupted agent task(s)", requeued)
+    return requeued
+
+
+def approval_task_ref(approval: Mapping[str, object]) -> tuple[int | None, str | None]:
+    """Read legacy task targets without truncating an ID or discarding a conflicting link."""
+    payload = approval.get("payload")
+    fields = payload if isinstance(payload, dict) else {}
+    raw_id = fields.get("task_id")
+    raw_display = fields.get("task_display_id")
+    if raw_display is not None and not isinstance(raw_display, str):
+        return None, None
+    display = (raw_display or "").strip() or None
+    target = str(approval.get("target_id") or "").strip() if approval.get("target_type") == "task" else ""
+    if target and not re.fullmatch(r"[0-9]+(?:\.0+)?", target):
+        if display and display != target:
+            return None, None
+        display = target
+        target = ""
+    task_id = None
+    for value in (raw_id, target or None):
+        if value is None:
+            continue
+        # SQLite also matched integral numeric strings such as "1.0" in old payloads.
+        match = re.fullmatch(r"([0-9]{1,19})(?:\.0+)?", str(value).strip())
+        if not match:
+            return None, None
+        number = int(match[1])
+        if not 0 < number < 2**63 or (task_id is not None and task_id != number):
+            return None, None
+        task_id = number
+    return task_id, display
+
+
+def approval_task_row(conn: sqlite3.Connection, approval: Mapping[str, object]) -> sqlite3.Row | None:
+    """Resolve the original task before testing eligibility, even if a namesake finished."""
+    task_id, display = approval_task_ref(approval)
+    if task_id is None and not display:
+        return None
+    lookup = "t.id=?" if task_id is not None else "t.display_id=?"
+    candidates = conn.execute(
+        f"""SELECT t.id, t.display_id, t.agent_id, t.type, t.strategy_id, t.status, t.dismissed_at,
+                   t.title, t.retry_at, a.enabled
+            FROM agent_tasks t LEFT JOIN agents a ON a.id=t.agent_id WHERE {lookup} LIMIT 2""",
+        (task_id or display,),
+    ).fetchall()
+    if len(candidates) != 1 or (display and candidates[0]["display_id"] != display):
+        return None
+    task = candidates[0]
+    payload = approval.get("payload")
+    if isinstance(payload, dict) and any(
+        field in payload and payload[field] != task[column]
+        for field, column in (("agent_id", "agent_id"), ("task_type", "type"), ("strategy_id", "strategy_id"))
+    ):
+        return None
+    return task
+
+
+def _restore_task_approval_holds(conn: sqlite3.Connection) -> int:
+    """Older profiles can have a never-started task queued behind an open review.
+
+    Restore the blocked state expected by the decision writer before the
+    scheduler can age out the task. Never approve or restart a task here.
+    """
+    held = 0
+    for review in conn.execute(
+        f"""SELECT target_type, target_id, payload FROM approvals WHERE {TASK_REVIEW_SQL}
+            AND status IN ('pending','pending_approval','in_progress') AND {UNEXPIRED_APPROVAL_SQL}"""
+    ):
+        task = approval_task_row(conn, {**review, "payload": _parse_json_value(review["payload"])})
+        if task is None:
+            continue
+        held += conn.execute(
+            f"""UPDATE agent_tasks SET status='blocked'
+                WHERE id=? AND status='pending' AND started_at IS NULL AND completed_at IS NULL
+                  AND dismissed_at IS NULL AND retry_at IS NULL AND NOT {MISSION_TASK_SQL}
+                  AND NOT EXISTS (SELECT 1 FROM research_attempts WHERE task_id=agent_tasks.id)""",
+            (task["id"],),
+        ).rowcount
+    return held
 
 
 def recover_dangling_runtime_tasks() -> dict[str, int]:
@@ -1082,81 +1351,16 @@ def recover_dangling_runtime_tasks() -> dict[str, int]:
     from forven.system_mode_policy import initial_queue_status_for_source, normalize_task_source
 
     now = datetime.now(timezone.utc).isoformat()
-    agent_note = "Recovered after process restarted; task was previously running."
     brain_note = "Recovered after process restarted; queue item was previously running."
-    recovered = {"agent_completed": 0, "agent_requeued": 0, "agent_failed": 0, "brain_requeued": 0}
 
     # Keep claim selection and state transition in one writer transaction so
     # fallback/API workers cannot duplicate work under contention.
     with get_db_immediate() as conn:
-        delivered = conn.execute(
-            """
-            SELECT t.id, t.strategy_id, t.output_data FROM agent_tasks t
-            JOIN strategies s ON s.id = t.strategy_id
-            WHERE t.status = 'running'
-              AND t.type IN ('generate_strategies', 'develop_candidate')
-              AND NOT EXISTS (SELECT 1 FROM research_attempts WHERE task_id=t.id)
-              AND TRIM(COALESCE(s.hypothesis_id, '')) != ''
-            """
-        ).fetchall()
-        for row in delivered:
-            try:
-                output = json.loads(row["output_data"]) if row["output_data"] else {}
-            except (TypeError, ValueError):
-                output = {}
-            output = output if isinstance(output, dict) else {}
-            output.update({
-                "response": "Completed at restart: the task had registered its strategy before the process stopped.",
-                "execution": "restart_recovery_after_registration",
-                "strategy_id": row["strategy_id"],
-            })
-            conn.execute(
-                "UPDATE agent_tasks SET status='done', error=NULL, completed_at=?, output_data=? WHERE id=?",
-                (now, json.dumps(output), int(row["id"])),
-            )
-        recovered["agent_completed"] = len(delivered)
-
-        agent_rows = conn.execute(
-            """
-            SELECT t.id, t.agent_id, t.type, t.started_at, t.output_data,
-                   (SELECT COUNT(*) FROM task_checkpoints c WHERE c.task_id = t.id) AS checkpoint_count
-            FROM agent_tasks t WHERE t.status = 'running'
-            """
-        ).fetchall()
-        agent_ids = []
-        for row in agent_rows:
-            if agent_task_is_mission(conn, row["id"]):
-                continue
-            if agent_task_is_retired(conn, row["agent_id"], row["type"]):
-                recovered["agent_failed"] += _fail_retired_task(conn, row, agent_note, now)
-                continue
-            if _hold_interrupted_call(conn, row, now):
-                recovered["agent_blocked"] = recovered.get("agent_blocked", 0) + 1
-                continue
-            try:
-                output = json.loads(row["output_data"]) if row["output_data"] else {}
-            except (TypeError, ValueError):
-                output = {}
-            output = output if isinstance(output, dict) else {}
-            requeues = int(output.get("restart_requeues") or 0)
-            if requeues < _MAX_RESTART_REQUEUES and is_auto_resumable(row["type"], int(row["checkpoint_count"] or 0)):
-                output["restart_requeues"] = requeues + 1
-                conn.execute(
-                    "UPDATE agent_tasks SET status='pending', started_at=NULL, completed_at=NULL, "
-                    "error=NULL, retry_at=NULL, output_data=? WHERE id=?",
-                    (json.dumps(output), int(row["id"])),
-                )
-                recovered["agent_requeued"] += 1
-            else:
-                agent_ids.append(str(row["id"]))
-        if agent_ids:
-            placeholders = ",".join("?" for _ in agent_ids)
-            conn.execute(
-                f"UPDATE agent_tasks SET status='failed', error=?, completed_at=? WHERE id IN ({placeholders})",
-                (agent_note, now, *agent_ids),
-            )
-            recovered["agent_failed"] += len(agent_ids)
-
+        recovered = _recover_agent_tasks(conn, "running", now)
+        held = _restore_task_approval_holds(conn)
+        if held:
+            recovered["agent_blocked"] = recovered.get("agent_blocked", 0) + held
+        recovered["brain_requeued"] = 0
         brain_rows = conn.execute(
             "SELECT id, source, type FROM tasks WHERE status = 'running'"
         ).fetchall()
@@ -1172,6 +1376,8 @@ def recover_dangling_runtime_tasks() -> dict[str, int]:
                 "UPDATE tasks SET status=?, claimed_at=NULL, completed_at=NULL, error=?, retry_at=NULL WHERE id=?",
                 (next_status, "Brain disabled. Waiting for re-enablement." if paused else brain_note, int(row["id"])),
             )
+            if next_status == "pending":
+                record_queue_reentry(conn, -int(row["id"]))
             recovered["brain_requeued"] += 1
 
     return recovered
@@ -1786,6 +1992,7 @@ CREATE INDEX IF NOT EXISTS idx_strategies_deployed
     ON strategies (status, updated_at DESC) WHERE status='deployed';
 CREATE INDEX IF NOT EXISTS idx_trades_strategy_id ON trades (strategy_id);
 CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades (strategy);
+CREATE INDEX IF NOT EXISTS idx_trades_effective_strategy ON trades (COALESCE(strategy_id, strategy));
 CREATE INDEX IF NOT EXISTS idx_trades_status ON trades (status);
 -- The ledger falls back to the import date and breaks ties by ID. The
 -- recent activity feed intentionally keeps unstamped rows last, in row order.
@@ -2360,6 +2567,101 @@ def _normalize_strategy_identifiers(conn: sqlite3.Connection) -> None:
     normalize_report_references(conn, templates, FORVEN_LAB_DB)
 
 
+def _task_history_labels(conn: sqlite3.Connection, candidates: set[str]) -> set[str]:
+    """Keep the original labels of runs cited by records with no safe relinking path."""
+    wanted = json.dumps(sorted(candidates))
+    reserved: set[str] = set()
+    for table, column in (
+        ("task_audit_log", "task_id"),
+        ("agent_task_messages", "task_display_id"),
+        ("tool_truncations", "task_display_id"),
+        ("strategies", "origin_task_id"),
+        ("quant_skills_history", "evidence_task_id"),
+        ("skill_outcome_events", "evidence_task_id"),
+        ("research_attempts", "task_display_id"),
+        ("research_handoffs", "origin_task_id"),
+    ):
+        # This runs before all versions have installed the optional tables.
+        if not any(row["name"] == column for row in conn.execute(f"PRAGMA table_info({table})")):
+            continue
+        reserved.update(row[0] for row in conn.execute(
+            f"SELECT DISTINCT {column} FROM {table} WHERE {column} IN (SELECT value FROM json_each(?))",
+            (wanted,),
+        ))
+    return reserved
+
+
+def _task_display_id_updates(conn: sqlite3.Connection) -> dict[int, str]:
+    """Move approval references with their original tasks in the migration transaction."""
+    previous = {
+        row["id"]: str(row["display_id"] or "").strip()
+        for row in conn.execute("SELECT id, display_id FROM agent_tasks ORDER BY id")
+    }
+    moves: dict[int, str] = {}
+    for task_id, old in previous.items():
+        new = format_prefixed_id("T", task_id)
+        if old != new:
+            moves[task_id] = new
+    if not moves:
+        return {}
+
+    # An older T counter could lag the rowid. Resolve against the entire old
+    # table, including finished and archived tasks, before changing any label.
+    owners: dict[str, int | None] = {}
+    for task_id, display in previous.items():
+        if display:
+            owners[display] = None if display in owners else task_id
+    reserved = _task_history_labels(conn, set(moves.values()) | {previous[key] for key in moves if previous[key]})
+    repairs: list[tuple[int, sqlite3.Row, dict]] = []
+    for row in conn.execute("SELECT id, approval_type, target_type, target_id, payload FROM approvals"):
+        payload = _parse_json_value(row["payload"]) if row["payload"] else {}
+        link = str(payload.get("task_display_id") or "").strip() if isinstance(payload, dict) else ""
+        if row["target_type"] != "task" and row["approval_type"] != "task_approval":
+            # Other reviews can show a linked task in their audit context.
+            if link:
+                reserved.add(link)
+            continue
+        target = str(row["target_id"] or "").strip()
+        labels = {link, target if not target.isdecimal() else ""} - {""}
+        if not labels:
+            continue
+        numeric, display = approval_task_ref({**row, "payload": payload})
+        owner = owners.get(display) if display else None
+        if (owner is None or numeric not in (None, owner) or labels != {display}
+                or not isinstance(payload, dict) or "_legacy_task_link" in payload):
+            reserved.update(labels)
+        elif owner in moves:
+            repairs.append((owner, row, payload))
+
+    # Keeping an ambiguous or missing label also prevents a different task
+    # taking it. Follow that task's old label until the collision chain ends.
+    incoming = {new: previous[task_id] for task_id, new in moves.items()}
+    pending = list(reserved)
+    while pending:
+        old = incoming.get(pending.pop())
+        if old and old not in reserved:
+            reserved.add(old)
+            pending.append(old)
+    moves = {
+        task_id: new for task_id, new in moves.items()
+        if new not in reserved and previous[task_id] not in reserved
+    }
+    for owner, row, payload in repairs:
+        if owner not in moves:
+            continue
+        target = row["target_id"]
+        payload["_legacy_task_link"] = {"target_id": target, "task_display_id": payload.get("task_display_id")}
+        if str(target or "").strip() == previous[owner] and not previous[owner].isdecimal():
+            target = moves[owner]
+        if payload.get("task_display_id"):
+            payload["task_display_id"] = moves[owner]
+        conn.execute(
+            "UPDATE approvals SET target_id=?,payload=? WHERE id=?",
+            (target, json.dumps(payload), row["id"]),
+        )
+    return moves
+
+
 def _run_migrations(conn: sqlite3.Connection):
     """Run additive schema migrations for existing databases."""
     version_row = conn.execute("SELECT MAX(version) AS version FROM schema_version").fetchone()
@@ -2887,15 +3189,8 @@ def _run_migrations(conn: sqlite3.Connection):
         "UPDATE agent_tasks SET audit_log = '[]' WHERE audit_log IS NULL OR TRIM(audit_log) = ''"
     )
 
-    # Normalize all task IDs to canonical T00001 format.
-    all_task_rows = conn.execute(
-        "SELECT id, display_id FROM agent_tasks ORDER BY id"
-    ).fetchall()
-    for task_row in all_task_rows:
-        task_id = int(task_row["id"])
-        expected_display_id = format_prefixed_id("T", task_id)
-        if str(task_row["display_id"] or "").strip() == expected_display_id:
-            continue
+    # Normalize task IDs only when the original approval links remain intact.
+    for task_id, expected_display_id in _task_display_id_updates(conn).items():
         conn.execute(
             "UPDATE agent_tasks SET display_id = ? WHERE id = ?",
             (expected_display_id, task_id),
@@ -4310,6 +4605,17 @@ def _next_retry_at(now: datetime, error: str | None, default_seconds: int = 60) 
     return (now + timedelta(seconds=delay)).isoformat()
 
 
+def task_retry_count(value: object, limit: int) -> int:
+    """Treat an unreadable retry history as spent without stopping the queue."""
+    if value is None:
+        return 0
+    try:
+        count = int(str(value))
+    except ValueError:
+        return limit
+    return count if count >= 0 else limit
+
+
 def requeue_brain_task(
     task_id: int,
     detail: str,
@@ -4331,7 +4637,7 @@ def requeue_brain_task(
             return True
         if _hold_brain_call(conn, task_id):
             return False
-        retry_count = int(row["retry_count"] or 0)
+        retry_count = task_retry_count(row["retry_count"], max_retries)
         if retry_count >= max_retries:
             conn.execute(
                 "UPDATE tasks SET status='failed', error=?, completed_at=?, retry_at=NULL WHERE id=?",
@@ -4964,12 +5270,12 @@ def get_daily_pnl_trades(
     accounting = _trade_accounting()
     reports = accounting.reported_trades_sql(
         "id,display_id,strategy_id,strategy,strategy_name,asset,symbol,direction,status,execution_type,"
-        "entry_price,fill_entry_price,exit_price,opened_at,closed_at,signal_data",
+        "entry_price,fill_entry_price,exit_price,fill_exit_price,opened_at,closed_at,signal_data",
         f"{where} AND report_utc(closed_at)>=report_utc(?) AND report_utc(closed_at)<report_utc(?)",
     )
     sql = f"""
         SELECT id,display_id,strategy_id,strategy,strategy_name,asset,symbol,direction,status,execution_type,
-               size,leverage,entry_price,fill_entry_price,exit_price,opened_at,closed_at,signal_data,
+               size,leverage,entry_price,fill_entry_price,exit_price,fill_exit_price,opened_at,closed_at,signal_data,
                gross AS gross_pnl_usd, net AS net_pnl_usd, measurement_status,
                CASE WHEN net IS NOT NULL THEN fee_dollars END AS fees_usd,
                CASE WHEN net IS NOT NULL THEN funding END AS funding_usd, COUNT(*) OVER () AS total
@@ -5202,7 +5508,9 @@ def list_approvals(
     filters = []
     params: list = []
 
-    if status is not None:
+    if _normalize_approval_status(status) == "pending_approval":
+        filters.append(PENDING_APPROVAL_SQL)
+    elif status is not None:
         filters.append("status = ?")
         params.append(_normalize_approval_status(status))
     if approval_type is not None:
@@ -6437,44 +6745,53 @@ _OWNERSHIP_MISMATCH_RETRY_CAP = 5
 _OWNERSHIP_MISMATCH_RETRY_MINUTES = 3
 
 
-def claim_pending_agent_tasks(agent_id: str, limit: int | None = None) -> list[dict]:
+def agent_task_claim_limit(limit: int | None = None) -> int:
+    if limit is None:
+        return _runtime_claim_limit("agent_task_claim_limit", 5)
+    return _coerce_bounded_int(limit, 5, 1, 20)
+
+
+def claim_pending_agent_tasks(
+    agent_id: str, limit: int | None = None, *, exclude_ids: tuple[int, ...] = (),
+) -> list[dict]:
     """Claim up to `limit` pending tasks for an agent and return them.
 
     Claimed tasks are immediately marked as `running` so concurrent runners won't
     process the same task twice.
     """
+    from forven.research_missions.brain_missions import hold_inactive_assignment
     from forven.system_mode_policy import SYSTEM_SOURCE, USER_SOURCE, is_manual_mode
 
-    if limit is None:
-        limit = _runtime_claim_limit("agent_task_claim_limit", 5)
-    else:
-        limit = _coerce_bounded_int(limit, 5, 1, 20)
-    if limit <= 0:
-        return []
+    limit = agent_task_claim_limit(limit)
 
     now = datetime.now(timezone.utc).isoformat()
     source_clause = ""
     params: list[object] = [agent_id, now]
-    if is_manual_mode():
-        source_clause = "AND COALESCE(source, ?) = ? "
-        params.extend([SYSTEM_SOURCE, USER_SOURCE])
-    params.append(max(limit, 1) * 5)
+    if exclude_ids:
+        source_clause = f"AND id NOT IN ({','.join('?' for _ in exclude_ids)}) "
+        params.extend(exclude_ids)
     # HARDEN-DATA-OPS (nonatomic-task-claim): BEGIN IMMEDIATE, not get_db().
     # The SELECT-then-UPDATE-by-id below is a read-then-write state transition;
     # on a plain deferred txn two runners could both read the same pending row
     # and both mark it running — the agent task then EXECUTES TWICE (duplicated
     # LLM spend, duplicated tool side effects on live containers). The
     # compare-and-set guard on the UPDATE is the second belt (see below).
-    with get_db_immediate() as conn:
+    with get_db_immediate() as conn, kv_read_scope(connection=conn):
         # A worker can be disabled between the fleet query and this claim.
         if not agent_enabled(conn, agent_id) or agent_is_retired(conn, agent_id):
             return []
+        if is_manual_mode():
+            source_clause += "AND COALESCE(source, ?) = ? "
+            params.extend([SYSTEM_SOURCE, USER_SOURCE])
         if agent_id.strip().lower() == "execution-trader":
             # A custom developer may have inherited the slug, never old orders.
             source_clause += " AND LOWER(TRIM(type)) <> 'execution' "
-        rows = conn.execute(
-            "SELECT * FROM agent_tasks WHERE agent_id = ? AND status = 'pending' AND dismissed_at IS NULL "
-            "AND (retry_at IS NULL OR retry_at <= ?) "
+        # A prefix of held approvals can remain pending indefinitely. Limit
+        # successful claims, not the search for an eligible task. Snapshot
+        # small identifiers before changing rows in this writer transaction.
+        candidates = conn.execute(
+            "SELECT id,display_id,started_at FROM agent_tasks WHERE agent_id = ? AND status = 'pending' AND dismissed_at IS NULL "
+            "AND (retry_at IS NULL OR julianday(retry_at) <= julianday(?)) "
             f"AND NOT {MISSION_TASK_SQL} "
             "AND NOT EXISTS (SELECT 1 FROM research_attempts WHERE task_id=agent_tasks.id) "
             f"{source_clause}"
@@ -6485,16 +6802,21 @@ def claim_pending_agent_tasks(agent_id: str, limit: int | None = None) -> list[d
             "ORDER BY (COALESCE(source,'system')='user') DESC, "
             "CASE WHEN datetime(created_at) <= datetime('now','-30 minutes') THEN 0 ELSE 1 END, "
             "CASE WHEN datetime(created_at) <= datetime('now','-30 minutes') THEN datetime(created_at) END, "
-            "priority DESC, datetime(created_at), id LIMIT ?",
+            "priority DESC, datetime(created_at), id",
             tuple(params),
         ).fetchall()
 
         ids: list[str] = []
         claimed_rows: list[dict] = []
-        for row in rows:
-            if _hold_interrupted_call(conn, row, now):
+        for candidate in candidates:
+            if _hold_interrupted_call(conn, candidate, now):
                 continue
-            if task_approval_blocks_resume(conn, int(row["id"]), row["display_id"]):
+            if task_approval_blocks_resume(conn, int(candidate["id"]), candidate["display_id"]):
+                continue
+            row = conn.execute(
+                "SELECT * FROM agent_tasks WHERE id=? AND status='pending'", (candidate["id"],),
+            ).fetchone()
+            if row is None or hold_inactive_assignment(conn, row):
                 continue
             _, error = _claim_ownership_for_task(conn, agent_id, row)
             if error:
@@ -6513,10 +6835,7 @@ def claim_pending_agent_tasks(agent_id: str, limit: int | None = None) -> list[d
                 # fail after the cap. (Structural cases — e.g. a system-owned
                 # reference/prebuilt container — are excluded upstream from ever
                 # being assigned a pipeline task.)
-                try:
-                    retry_count = int(row["retry_count"] or 0)
-                except (KeyError, IndexError, TypeError, ValueError):
-                    retry_count = 0
+                retry_count = task_retry_count(row["retry_count"], _OWNERSHIP_MISMATCH_RETRY_CAP)
                 if retry_count < _OWNERSHIP_MISMATCH_RETRY_CAP:
                     retry_at = (
                         datetime.now(timezone.utc)
@@ -6574,34 +6893,39 @@ def _rows_we_actually_claimed(
     return {str(row["id"]) for row in rows}
 
 
-def claim_pending_tasks(task_type: str, limit: int | None = None, priority: bool = True) -> list[dict]:
+def brain_task_claim_limit(limit: int | None = None) -> int:
+    if limit is None:
+        return _runtime_claim_limit("brain_task_claim_limit", 6)
+    return _coerce_bounded_int(limit, 6, 1, 20)
+
+
+def claim_pending_tasks(
+    task_type: str, limit: int | None = None, priority: bool = True, *, exclude_ids: tuple[int, ...] = (),
+) -> list[dict]:
     """Claim pending tasks of a specific type and mark them as running."""
     from forven.system_mode_policy import SYSTEM_SOURCE, USER_SOURCE, is_manual_mode
 
-    if limit is None:
-        limit = _runtime_claim_limit("brain_task_claim_limit", 6)
-    else:
-        limit = _coerce_bounded_int(limit, 6, 1, 20)
-    if limit <= 0:
-        return []
-
+    limit = brain_task_claim_limit(limit)
     now = datetime.now(timezone.utc).isoformat()
-    order = "ORDER BY (COALESCE(source,'system')='user') DESC, priority DESC, created_at" if priority else "ORDER BY (COALESCE(source,'system')='user') DESC, created_at"
+    order = "ORDER BY (COALESCE(source,'system')='user') DESC, " + ("priority DESC, " if priority else "") + "created_at, id"
     source_clause = ""
     params: list[object] = [task_type, now]
-    if is_manual_mode():
-        source_clause = "AND COALESCE(source, ?) = ? "
-        params.extend([SYSTEM_SOURCE, USER_SOURCE])
-    params.append(limit)
+    if exclude_ids:
+        source_clause = f"AND id NOT IN ({','.join('?' for _ in exclude_ids)}) "
+        params.extend(exclude_ids)
     # HARDEN-DATA-OPS (nonatomic-task-claim): same race as the agent queue above —
     # a brain_invoke row read as pending by two runners was executed twice (two
     # LLM calls, two sets of tool side effects). BEGIN IMMEDIATE + compare-and-set.
-    with get_db_immediate() as conn:
+    with get_db_immediate() as conn, kv_read_scope(connection=conn):
         if task_type == "brain_invoke" and not agent_enabled(conn, "brain"):
             return []
+        if is_manual_mode():
+            source_clause += "AND COALESCE(source, ?) = ? "
+            params.extend([SYSTEM_SOURCE, USER_SOURCE])
+        params.append(limit)
         rows = conn.execute(
             f"SELECT * FROM tasks WHERE type = ? AND status = 'pending' AND dismissed_at IS NULL "
-            f"AND (retry_at IS NULL OR retry_at <= ?) {source_clause}{order} LIMIT ?",
+            f"AND (retry_at IS NULL OR julianday(retry_at) <= julianday(?)) {source_clause}{order} LIMIT ?",
             tuple(params),
         ).fetchall()
 
@@ -6634,6 +6958,8 @@ def recover_stale_running_tasks(
         fail_agents: Agent IDs that should be marked failed when stale instead of
             automatically retried (to avoid duplicate side effects on live actions).
     """
+    from forven.task_timeouts import AGENT_TASK_PROGRESS_KV_PREFIX
+
     if stale_minutes <= 0:
         return {"agent_requeued": 0, "agent_failed": 0, "brain_requeued": 0}
 
@@ -6642,22 +6968,31 @@ def recover_stale_running_tasks(
     recovered = {"agent_requeued": 0, "agent_failed": 0, "brain_requeued": 0}
     note = f"Recovered after stale running task timeout ({stale_minutes}m)"
 
-    def _is_stale_ts(ts_value: str | None) -> bool:
-        if not ts_value:
-            return True
-        return ts_value < cutoff_iso
-
     def _compose_recovery_error(raw_error: str | None) -> str:
         value = (str(raw_error).strip() if raw_error else "")
         if value:
             return f"{note}; prior_error={value[:140]}"
         return note
 
+    # Stale recovery runs immediately after the progress-aware reaper. Never
+    # reclaim a working model turn that just passed that check. Compare SQLite
+    # UTC timestamps and ISO timestamps by instant, including on old profiles.
+    stale_start = "(started_at IS NULL OR julianday(started_at) < julianday(?))"
+    # The worker owns bounded retries. Only legacy transient failures without
+    # a terminal retry decision are eligible for the fallback sweep.
+    retryable = """
+        status='failed' AND dismissed_at IS NULL AND error IS NOT NULL
+        AND instr(lower(error), 'retries exhausted')=0
+        AND (completed_at IS NULL OR julianday(completed_at) < julianday(?))
+        AND (created_at IS NULL OR julianday(created_at) < julianday(?))
+    """
     with get_db_immediate() as conn:
         stale_agent_rows = conn.execute(
             "SELECT id, agent_id, type, started_at FROM agent_tasks WHERE status='running' "
-            "AND (started_at IS NULL OR started_at < ?)",
-            (cutoff_iso,),
+            f"AND {stale_start} "
+            "AND NOT EXISTS (SELECT 1 FROM kv WHERE key=? || agent_tasks.id "
+            "AND julianday(updated_at) >= julianday(?))",
+            (cutoff_iso, AGENT_TASK_PROGRESS_KV_PREFIX, cutoff_iso),
         ).fetchall()
 
         retry_ids: list[str] = []
@@ -6686,7 +7021,7 @@ def recover_stale_running_tasks(
             placeholders = ",".join("?" for _ in retry_ids)
             recovered["agent_requeued"] = conn.execute(
                 f"UPDATE agent_tasks SET status='pending', error=?, retry_at=?, started_at=NULL WHERE id IN ({placeholders}) "
-                "AND status='running' AND (started_at IS NULL OR started_at < ?)",
+                f"AND status='running' AND {stale_start}",
                 (note, _next_retry_at(datetime.now(timezone.utc), note), *retry_ids, cutoff_iso),
             ).rowcount
 
@@ -6694,7 +7029,7 @@ def recover_stale_running_tasks(
             placeholders = ",".join("?" for _ in fail_ids)
             recovered["agent_failed"] += conn.execute(
                 f"UPDATE agent_tasks SET status='failed', error=?, completed_at=? WHERE id IN ({placeholders}) "
-                "AND status='running' AND (started_at IS NULL OR started_at < ?)",
+                f"AND status='running' AND {stale_start}",
                 (note, datetime.now(timezone.utc).isoformat(), *fail_ids, cutoff_iso),
             ).rowcount
 
@@ -6707,18 +7042,27 @@ def recover_stale_running_tasks(
             ).fetchall()
         }
         failed_agent_rows = conn.execute(
-            "SELECT id, agent_id, error, completed_at, created_at, strategy_id, type FROM agent_tasks "
-            "WHERE status='failed' AND error IS NOT NULL "
-            "ORDER BY id DESC",
+            "SELECT id, agent_id, error, completed_at, created_at, strategy_id, type, "
+            "CASE WHEN json_valid(input_data) THEN json_extract(input_data,'$.brain_mission_id') END AS brain_mission "
+            "FROM agent_tasks "
+            f"WHERE {retryable} ORDER BY id DESC",
+            (cutoff_iso, cutoff_iso),
         ).fetchall()
         for row in failed_agent_rows:
             if not (_is_likely_rate_limit_error(row["error"]) or _is_likely_transient_provider_error(row["error"])):
                 continue
-            if not (_is_stale_ts(row["completed_at"]) and _is_stale_ts(row["created_at"])):
-                continue
             if agent_task_is_mission(conn, row["id"]):
                 continue
             if agent_task_is_retired(conn, row["agent_id"], row["type"]):
+                continue
+            # A specialist may have failed before the operator cancelled its
+            # mission. Retain that failure, without starting a new paid turn.
+            if row["brain_mission"] is not None and (
+                not _table_exists(conn, "brain_research_missions") or not conn.execute(
+                    "SELECT 1 FROM brain_research_missions WHERE id=? AND task_id=? AND state='active'",
+                    (row["brain_mission"], row["id"]),
+                ).fetchone()
+            ):
                 continue
             strategy_id = str(row["strategy_id"] or "").strip()
             task_type = str(row["type"] or "").strip()
@@ -6743,12 +7087,11 @@ def recover_stale_running_tasks(
 
         failed_brain_rows = conn.execute(
             "SELECT id, error, completed_at, created_at FROM tasks "
-            "WHERE type='brain_invoke' AND status='failed' AND error IS NOT NULL",
+            f"WHERE type='brain_invoke' AND {retryable}",
+            (cutoff_iso, cutoff_iso),
         ).fetchall()
         for row in failed_brain_rows:
             if not (_is_likely_rate_limit_error(row["error"]) or _is_likely_transient_provider_error(row["error"])):
-                continue
-            if not (_is_stale_ts(row["completed_at"]) and _is_stale_ts(row["created_at"])):
                 continue
             if _hold_brain_call(conn, int(row["id"])):
                 recovered["brain_blocked"] = recovered.get("brain_blocked", 0) + 1
@@ -6762,10 +7105,14 @@ def recover_stale_running_tasks(
                 ),
             )
             recovered["brain_requeued"] += 1
+        # Brain tool rounds checkpoint in the same claim before and after a
+        # call. Keep that original claim while its checkpoint is advancing.
         stale_brain_rows = conn.execute(
             "SELECT id FROM tasks WHERE type='brain_invoke' AND status='running' "
-            "AND (claimed_at IS NULL OR claimed_at < ?)",
-            (cutoff_iso,),
+            "AND (claimed_at IS NULL OR julianday(claimed_at) < julianday(?)) "
+            "AND NOT EXISTS (SELECT 1 FROM kv WHERE key='brain_checkpoint:' || tasks.id "
+            "AND julianday(updated_at) >= julianday(?))",
+            (cutoff_iso, cutoff_iso),
         ).fetchall()
 
         brain_ids = [str(r["id"]) for r in stale_brain_rows if not _hold_brain_call(conn, int(r["id"]))]
@@ -6846,7 +7193,7 @@ def reap_long_running_agent_tasks(timeout_minutes: int = 30) -> int:
                 if stamped is not None:
                     progress_at[str(kv_row["key"])] = stamped
 
-        orphaned_rows: list[tuple[sqlite3.Row, int]] = []
+        orphaned_rows: list[tuple[sqlite3.Row, int, bool]] = []
         for row in running_rows:
             started_at = _parse_task_ts(row["started_at"]) or _parse_task_ts(row["created_at"])
             if started_at is None:
@@ -6857,25 +7204,31 @@ def reap_long_running_agent_tasks(timeout_minutes: int = 30) -> int:
             )
             effective_timeout_minutes = _task_timeout_minutes(row["type"])
             ceiling_minutes = _task_ceiling_minutes(row["type"])
+            past_ceiling = started_at < now_dt - timedelta(minutes=ceiling_minutes)
             if last_activity < now_dt - timedelta(minutes=effective_timeout_minutes):
-                orphaned_rows.append((row, effective_timeout_minutes))
-            elif started_at < now_dt - timedelta(minutes=ceiling_minutes):
-                orphaned_rows.append((row, ceiling_minutes))
+                orphaned_rows.append((row, effective_timeout_minutes, past_ceiling))
+            elif past_ceiling:
+                orphaned_rows.append((row, ceiling_minutes, True))
 
         if not orphaned_rows:
             return 0
 
         reaped = 0
-        for row, effective_timeout_minutes in orphaned_rows:
+        for row, effective_timeout_minutes, past_ceiling in orphaned_rows:
             note = f"Timed out after {effective_timeout_minutes} minutes (reaper cancellation)"
             if agent_task_is_retired(conn, row["agent_id"], row["type"]):
                 reaped += _fail_retired_task(conn, row, note, now_iso)
                 continue
+            # The sweep uses a deferred transaction. A worker may have made
+            # progress, or a new claim taken over, before our first write.
             cursor = conn.execute(
                 "UPDATE agent_tasks "
                 "SET status='failed', error=?, completed_at=?, retry_at=NULL "
-                "WHERE id=? AND status='running'",
-                (note, now_iso, row["id"]),
+                "WHERE id=? AND status='running' AND started_at IS ? "
+                "AND (? OR NOT EXISTS (SELECT 1 FROM kv WHERE key=? AND julianday(updated_at) >= julianday(?)))",
+                (note, now_iso, row["id"], row["started_at"], past_ceiling,
+                 f"{AGENT_TASK_PROGRESS_KV_PREFIX}{row['id']}",
+                 (now_dt - timedelta(minutes=effective_timeout_minutes)).isoformat()),
             )
             if int(cursor.rowcount or 0) <= 0:
                 continue

@@ -34,22 +34,23 @@
 		PaperTradingSession,
 	} from '$lib/api';
 	import { setLiveNotionalCeiling } from '$lib/api/forven';
-	import { ApiOutcomeUnknownError } from '$lib/api/core';
-	import { actionWarning, reconciliationWarning, type DeskAction } from '$lib/utils/tradingDesk/reconciliation';
+	import { ApiError, ApiOutcomeUnknownError } from '$lib/api/core';
+	import { actionWarning, reconciliationWarning, sameDeskSession, type DeskAction, type PositionChange } from '$lib/utils/tradingDesk/reconciliation';
 	import { getSchedulerJobs, type LiveFleet, type SchedulerJobSummary } from '$lib/api/dashboard';
 	import { getDeskFills, getFleet, getMarketContext, type DeskFill, type DeskMode, type MarketContext } from '$lib/api/desk';
 	import { forvenDashboard, forvenRisk } from '$lib/stores/forven';
 	import { forvenLivePrices, forvenWsConnected } from '$lib/stores/forvenWebSocket';
 	import { getProbationOverview, type ProbationOverview } from '$lib/api/probation';
 	import { setPageContext } from '$lib/stores/pageContext';
-	import { buildAttention, type SideTab } from '$lib/utils/tradingDesk/attention';
+	import { buildAttention, type AttentionItem, type SideTab } from '$lib/utils/tradingDesk/attention';
 	import { fmtTime, cap1, fmtPct, fmtPx, fmtQty, fmtUsd, num, parseTs } from '$lib/utils/tradingDesk/format';
-	import { exchangeLabel, liveNetwork } from '$lib/utils/liveDashboard';
+	import { dashboardMarks, exchangeLabel, liveNetwork } from '$lib/utils/liveDashboard';
 	import { accountPolicy, blockingGates, deskReviewScope, exchangeEquity, orderLimits, walletMargin } from '$lib/utils/tradingDesk/gates';
 	import { legAsset, stopPnlUsd } from '$lib/utils/tradingDesk/position';
 	import { buildRows, livePrice, sortRows, statsByStrategy, type DeskRow, type RailFilter } from '$lib/utils/tradingDesk/rows';
 	import { emptyJournal, journalNotice, readJournal, JOURNAL_DAYS } from '$lib/utils/tradingDesk/journal';
 	import type { FillHistory } from '$lib/utils/tradingDesk/stats';
+	import DeskEvidence from './DeskEvidence.svelte';
 	import DeskPortfolioHistory from './DeskPortfolioHistory.svelte';
 	import DeskPortfolioRisk from './DeskPortfolioRisk.svelte';
 	import { exposureOf, realizedCurve } from '$lib/utils/tradingDesk/portfolio';
@@ -87,6 +88,10 @@
 	const BLOT_TABS: BlotTab[] = ['positions', 'orders', 'strategies', 'decisions', 'fills', 'performance', 'risk'];
 
 	let sessions: PaperTradingSession[] = [];
+	$: liveRemainders = mode !== 'paper' ? [] : sessions.flatMap(session =>
+		(session.positions?.length ? session.positions : session.position ? [session.position] : [])
+			.filter(position => position.execution_type === 'live')
+			.map(position => ({ position, strategy: session.strategy_id || session.id })));
 	let fleet: LiveFleet | null = null;
 	let probation: ProbationOverview | null = null;
 	$: sharedPoolActive = mode === 'live' && (risk?.portfolio_budget_live?.allocator === 'pool' || probation?.shared_pool_active === true);
@@ -101,6 +106,8 @@
 	let fills: DeskFill[] = [];
 	let fillHistory: FillHistory = 'loading';
 	let fillRequest = 0;
+	let marketRequest = 0;
+	let archivedDetailRequest = 0;
 	let market: MarketContext | null = null;
 	let jobs: SchedulerJobSummary[] = [];
 	let equity: ForvenEquityHistory | null = null;
@@ -118,9 +125,11 @@
 	let chosenId: string | null = null;
 	let railFilter: RailFilter = 'all';
 	let sideTab: SideTab = 'position';
-	let blotTab: BlotTab = 'strategies';
+	let blotTab: BlotTab = linkTarget($page.url) === null ? 'positions' : 'strategies';
 	let portfolioView = false;
 	let controls = false;
+	let visibleAttention: AttentionItem[] = [];
+	$: if (!attention.length) visibleAttention = [];
 	let filters = false;
 	let riskPane: HTMLElement;
 	let diagnostics: HTMLElement;
@@ -141,11 +150,11 @@
 	let blotter: HTMLElement;
 	let blotScope: BlotScope = 'all';
 	let busy = false;
-	let confirmSpec: (ConfirmSpec & { expiresAt: number; target: string; increasesExposure?: boolean }) | null = null;
+	type DeskConfirmation = ConfirmSpec & { increasesExposure?: boolean; requiresMark?: boolean };
+	let confirmSpec: (DeskConfirmation & { expiresAt: number; target: string }) | null = null;
 	let confirmBusy = false;
 	let clock = Date.now();
 	let rowsNow = Date.now();
-	let prices: Record<string, number> = {};
 	let chartAtr: number | null = null;
 	let chartRefresh = 0;
 	let sessionRequest = 0;
@@ -165,7 +174,7 @@
 	let stopTimers: Array<() => void> = [];
 	let clockTimer: ReturnType<typeof setInterval> | null = null;
 	let eventTimer: ReturnType<typeof setTimeout> | null = null;
-	let unsubscribePrices: (() => void) | null = null;
+	let refreshAccount = false;
 
 	$: fresh = statusAt > 0 && clock - statusAt < 45_000;
 	$: observerMismatch = readOnly && fresh && !!verifiedDashboard &&
@@ -178,6 +187,7 @@
 	$: unavailable = !!loadError || sessionStale || !sessionsLoaded ||
 		(mode === 'live' && (!network || !risk || !dash));
 	$: statsMap = statsByStrategy(fills);
+	$: prices = dashboardMarks(verifiedDashboard, $forvenLivePrices, $forvenWsConnected, clock);
 	$: rows = sortRows(buildRows({ mode, sessions, fleet, stats: statsMap, fillHistory, prices, sliceUsd, now: rowsNow }));
 	// A link is an identity constraint on every refresh, including same-route navigation.
 	// Never resolve duplicates by the changing scorecard order or by a display name.
@@ -231,7 +241,7 @@
 		return max === null || pct > max ? pct : max;
 	}, null);
 	$: selectedMarket = selected ? market?.assets?.[selected.asset] ?? null : null;
-	$: selectedLivePrice = selected ? livePrice(prices, selected.session.symbol) : null;
+	$: selectedLivePrice = selected && $forvenWsConnected ? livePrice($forvenLivePrices, selected.session.symbol) : null;
 	$: budget = risk?.portfolio_budget_live ?? null;
 	$: sliceUsd = readOnly ? null : num(budget?.capital_slice?.slice_usd);
 	$: profile = (selected?.session.decision_params ?? selected?.session.params ?? {}).execution_profile as Record<string, unknown> | undefined;
@@ -266,6 +276,14 @@
 
 	// ---- loading ----
 
+	function accessDenied(error: unknown): boolean {
+		return error instanceof ApiError && [401, 403].includes(error.status);
+	}
+
+	function marketAssets(rows: PaperTradingSession[]): string[] {
+		return [...new Set(rows.map(session => String(session.symbol ?? '').toUpperCase().split(/[/:_-]/)[0]).filter(Boolean))].sort();
+	}
+
 	async function loadSessions(): Promise<void> {
 		if (busy) return; // a returning action carries the truth; don't let a poll clobber it
 		const request = ++sessionRequest;
@@ -276,31 +294,41 @@
 			if (!Array.isArray(next) || next.some(row => !row || typeof row.id !== 'string' || !row.id)) {
 				throw new Error('Invalid session list. Refresh to try again.');
 			}
+			if (next.some(row => row.compat_kind && row.compat_kind !== (mode === 'live' ? 'deployed' : 'paper'))) {
+				throw new Error('Session data belongs to the wrong trading desk. Refresh to try again.');
+			}
 			clock = Date.now();
 			sessionsAt = requestedAt;
+			const marketChanged = marketAssets(next).join() !== marketAssets(sessions).join();
 			sessions = next;
 			loadError = null;
 			rowsNow = Date.now();
-			if (!sessionsLoaded) {
-				sessionsLoaded = true;
-				void loadMarket();
-			}
+			sessionsLoaded = true;
+			if (marketChanged) void loadMarket();
 		} catch (error) {
-			if (request === sessionRequest) loadError = error instanceof Error ? error.message : 'Could not load the strategies.';
+			if (request !== sessionRequest || busy) return;
+			if (accessDenied(error)) {
+				sessions = [];
+				marketRequest++;
+				market = null;
+			}
+			loadError = error instanceof Error ? error.message : 'Could not load the strategies.';
 		}
 	}
 
 	async function loadStatus(): Promise<void> {
 		const seq = ++statusSeq;
 		const requestedAt = Date.now();
+		const priorDashboard = $forvenDashboard;
+		const priorRisk = $forvenRisk;
 		const [d, r] = await Promise.allSettled([getForvenDashboard(), getForvenRisk()]);
 		if (seq !== statusSeq) return;
 		clock = Date.now();
 		verifiedDashboard = d.status === 'fulfilled' ? d.value : null;
 		verifiedRisk = r.status === 'fulfilled' ? r.value : null;
 		statusAt = requestedAt;
-		forvenDashboard.set(clock - requestedAt < 45_000 ? verifiedDashboard : null);
-		forvenRisk.set(clock - requestedAt < 45_000 ? verifiedRisk : null);
+		if ($forvenDashboard === priorDashboard) forvenDashboard.set(clock - requestedAt < 45_000 ? verifiedDashboard : null);
+		if ($forvenRisk === priorRisk) forvenRisk.set(clock - requestedAt < 45_000 ? verifiedRisk : null);
 	}
 
 	async function loadFleet(): Promise<void> {
@@ -312,8 +340,11 @@
 			fleet = next;
 			fleetFailed = false;
 			lastFleetAt = Date.now();
-		} catch {
-			if (seq === fleetSeq) fleetFailed = true;
+		} catch (error) {
+			if (seq === fleetSeq) {
+				fleetFailed = true;
+				if (accessDenied(error)) fleet = null;
+			}
 		} finally {
 			if (seq === fleetSeq) fleetAttempted = true;
 		}
@@ -348,19 +379,24 @@
 			if (request !== fillRequest) return;
 			fills = result.fills;
 			fillHistory = result.truncated ? 'truncated' : 'complete';
-		} catch {
+		} catch (error) {
 			// Keep the last records visible while suspending current performance claims.
-			if (request === fillRequest) fillHistory = 'unavailable';
+			if (request === fillRequest) {
+				fillHistory = 'unavailable';
+				if (accessDenied(error)) fills = [];
+			}
 		}
 	}
 
 	async function loadMarket(): Promise<void> {
-		const assets = [...new Set(sessions.map((session) => String(session.symbol ?? '').toUpperCase().split(/[/:_-]/)[0]).filter(Boolean))];
-		if (!assets.length) return;
+		const request = ++marketRequest;
+		const assets = marketAssets(sessions);
+		if (!assets.length) { market = null; return; }
 		try {
-			market = await getMarketContext(assets, 72);
-		} catch {
-			/* funding and OI are optional context */
+			const next = await getMarketContext(assets, 72);
+			if (request === marketRequest) market = next;
+		} catch (error) {
+			if (request === marketRequest && accessDenied(error)) market = null;
 		}
 	}
 
@@ -407,17 +443,22 @@
 	}
 
 	async function openArchived(strategy: LifecycleStrategy): Promise<void> {
+		const request = ++archivedDetailRequest;
 		portfolioView = false;
 		leaveLink();
 		archivedDetail = { strategy, events: [] };
 		archivedDetailLoading = true;
 		try {
 			const detail = await getLifecycleStrategy(strategy.id);
-			if (archivedDetail?.strategy.id === strategy.id) archivedDetail = { strategy: detail.strategy, events: detail.events };
+			if (request === archivedDetailRequest && archivedDetail?.strategy.id === strategy.id) {
+				archivedDetail = { strategy: detail.strategy, events: detail.events };
+			}
 		} catch (error) {
-			actionError = error instanceof Error ? error.message : 'Could not load that strategy.';
+			if (request === archivedDetailRequest && archivedDetail?.strategy.id === strategy.id) {
+				actionError = error instanceof Error ? error.message : 'Could not load that strategy.';
+			}
 		} finally {
-			archivedDetailLoading = false;
+			if (request === archivedDetailRequest) archivedDetailLoading = false;
 		}
 	}
 
@@ -536,10 +577,19 @@
 		if (sessions.some((session) => session.id === sessionId)) selectSession(sessionId);
 	}
 
-	function handleTradeEvent(): void {
+	function handleTradeEvent(event: Event): void {
+		const detail = (event as CustomEvent<Record<string, unknown>>).detail;
+		const type = String(detail?.event ?? detail?.type ?? '');
+		// Worker progress can arrive faster than a session read finishes.
+		if (type.startsWith('task_') || type === 'mcp_session_opened') return;
+		if (type === 'risk_alert' || type.startsWith('kill_switch_')) refreshAccount = true;
 		if (eventTimer) return;
 		eventTimer = setTimeout(() => {
 			eventTimer = null;
+			if (refreshAccount) {
+				refreshAccount = false;
+				void loadStatus();
+			}
 			void Promise.allSettled([loadSessions(), loadFills(), loadJournal(), loadFleet()]);
 			chartRefresh += 1;
 		}, 900);
@@ -552,7 +602,7 @@
 		rowsNow = Date.now();
 	}
 
-	async function runAction(label: DeskAction, fn: () => Promise<PaperTradingSession>, notice: string): Promise<void> {
+	async function runAction(label: DeskAction, fn: () => Promise<PaperTradingSession>, notice: string, expected?: PositionChange): Promise<void> {
 		if (readOnly || busy || !selected) return;
 		const before = selected.session;
 		++sessionRequest;
@@ -561,13 +611,18 @@
 		actionNotice = null;
 		try {
 			const result = await fn();
-			const warning = actionWarning(label, before, result);
-			if (result?.id === before.id && result.symbol === before.symbol && result.account_scope === before.account_scope) {
+			const warning = actionWarning(label, before, result, expected);
+			if (warning) {
+				// An incomplete receipt is not evidence of a flat position.
+				sessionsAt = 0;
+				if (sameDeskSession(before, result) && (result.position || result.positions?.length)) updateSession(result);
+				actionError = warning;
+			} else {
 				updateSession(result);
+				actionNotice = notice;
 			}
-			if (warning) actionError = warning;
-			else actionNotice = notice;
 		} catch (error) {
+			sessionsAt = 0;
 			actionError = error instanceof ApiOutcomeUnknownError
 				? `${label} outcome unknown. Refresh positions and verify the result before retrying.`
 				: `${label} failed. ${error instanceof Error ? error.message : 'Refresh the desk and check the position.'}`;
@@ -597,14 +652,15 @@
 	$: if (confirmSpec && !confirmBusy && clock >= confirmSpec.expiresAt) expireReview();
 
 	$: if (confirmSpec && !confirmBusy && (archivedDetail || actionTarget(selected) !== confirmSpec.target
+		|| (confirmSpec.requiresMark && selected?.mark == null)
 		|| unavailable || sessionNetworkMismatch || confirmScope !== reviewScope || (mode === 'live' && confirmNetwork !== network) || (mode === 'live' && confirmSpec.increasesExposure && (gatesBlocking.length || confirmBudget !== budgetKey)))) {
 		confirmSpec = null;
 		actionError = 'The strategy, position or account status changed. Review it again before confirming.';
 	}
 
-	function openConfirm(row: DeskRow, spec: ConfirmSpec & { increasesExposure?: boolean }): void {
+	function openConfirm(row: DeskRow, spec: DeskConfirmation): void {
 		if (readOnly || unavailable || !reviewScope || row.session.id !== selected?.session.id || (mode === 'live' && row.session.account_network && row.session.account_network !== network)
-			|| (spec.increasesExposure && gatesBlocking.length)) {
+			|| (spec.increasesExposure && gatesBlocking.length) || (spec.requiresMark && row.mark === null)) {
 			actionError = 'Refresh account status before reviewing this action.';
 			return;
 		}
@@ -620,6 +676,9 @@
 		if (Date.now() >= confirmSpec.expiresAt) return expireReview();
 		if (unavailable || confirmScope !== reviewScope || (mode === 'live' && (network !== confirmNetwork || Date.now() - statusAt >= 45_000))
 			|| Date.now() - sessionsAt >= 45_000
+			|| (confirmSpec.requiresMark && livePrice(
+				dashboardMarks(verifiedDashboard, $forvenLivePrices, $forvenWsConnected, Date.now()), selected?.session.symbol,
+			) === null)
 			|| (mode === 'live' && selected?.session.account_network && selected.session.account_network !== network)
 			|| (mode === 'live' && confirmSpec.increasesExposure && (!exchangeEquity(dash, Date.now()) || gatesBlocking.length || confirmBudget !== budgetKey))) {
 			confirmSpec = null;
@@ -707,7 +766,8 @@
 					warn: 'No order is placed.',
 					rows: [['Effect', paused ? 'The strategy stops managing this position; you own the exit' : 'The strategy manages the exit again'], ['Stop', 'Stays where it is']],
 					cta: paused ? 'Pause' : 'Resume',
-					run: () => runAction('Auto-management', () => setPaperAutoManagement(sessionId, paused, confirmScope, review), paused ? `${row.sid} is yours to manage.` : `${row.sid} is back under the strategy.`),
+					run: () => runAction('Auto-management', () => setPaperAutoManagement(sessionId, paused, confirmScope, review),
+						paused ? `${row.sid} is yours to manage.` : `${row.sid} is back under the strategy.`, { manual_pause: paused }),
 				});
 				break;
 			}
@@ -730,7 +790,8 @@
 					],
 					cta: price !== null ? 'Move stop' : 'Remove stop',
 					danger: price === null,
-					run: () => runAction('Stop change', () => adjustPaperStopLoss(sessionId, price, confirmScope, review), price !== null ? `Stop set to ${fmtPx(price)} on ${row.sid}.` : `Stop removed on ${row.sid}.`),
+					run: () => runAction('Stop change', () => adjustPaperStopLoss(sessionId, price, confirmScope, review),
+						price !== null ? `Stop set to ${fmtPx(price)} on ${row.sid}.` : `Stop removed on ${row.sid}.`, { stop_loss_price: price }),
 				});
 				break;
 			}
@@ -742,7 +803,8 @@
 					warn: liveWarn(mode === 'live' ? 'This rests a reduce-only take-profit on Hyperliquid.' : 'the simulated target changes.'),
 					rows: [['Target', `${leg.takeProfit !== null ? fmtPx(leg.takeProfit) : 'none'} → ${price !== null ? fmtPx(price) : 'none'}`]],
 					cta: price !== null ? 'Set target' : 'Remove target',
-					run: () => runAction('Target change', () => adjustPaperTakeProfit(sessionId, price, confirmScope, review), price !== null ? `Target set to ${fmtPx(price)} on ${row.sid}.` : `Target removed on ${row.sid}.`),
+					run: () => runAction('Target change', () => adjustPaperTakeProfit(sessionId, price, confirmScope, review),
+						price !== null ? `Target set to ${fmtPx(price)} on ${row.sid}.` : `Target removed on ${row.sid}.`, { take_profit_price: price }),
 				});
 				break;
 			}
@@ -756,6 +818,7 @@
 		const options = review.options;
 		openConfirm(row, {
 			increasesExposure: true,
+			requiresMark: true,
 			title: `Open ${review.direction} ${row.asset}`,
 			warn: liveWarn(mode === 'live'
 				? `This places a market order, then rests a reduce-only stop at ${fmtPx(review.stop)}.`
@@ -771,7 +834,8 @@
 			],
 			cta: mode === 'live' ? `Place ${network} ${review.direction}` : `Open paper ${review.direction}`,
 			danger: mode === 'live',
-			run: () => runAction('Open', () => openManualPaperPosition(row.session.id, options, confirmScope), `Opened ${review.direction} ${row.asset} on ${row.sid}.`),
+			run: () => runAction('Open', () => openManualPaperPosition(row.session.id, options, confirmScope),
+				`Opened ${review.direction} ${row.asset} on ${row.sid}.`, { side: review.direction }),
 		});
 	}
 
@@ -823,9 +887,6 @@
 	// ---- lifecycle ----
 
 	onMount(() => {
-		unsubscribePrices = forvenLivePrices.subscribe((map) => {
-			prices = map ?? {};
-		});
 		window.addEventListener('forven:event', handleTradeEvent);
 		window.addEventListener('forven:reconnected', onVisible);
 		window.addEventListener('forven:select-session', handleSelectEvent);
@@ -867,8 +928,10 @@
 		statusSeq++;
 		sessionRequest++;
 		fleetSeq++;
+		fillRequest++;
+		marketRequest++;
+		archivedDetailRequest++;
 		stopTimers.forEach((stop) => stop());
-		unsubscribePrices?.();
 		if (clockTimer) clearInterval(clockTimer);
 		if (eventTimer) clearTimeout(eventTimer);
 		if (typeof window !== 'undefined') {
@@ -883,18 +946,25 @@
 </script>
 
 <div class="flex h-full min-h-0 flex-col overflow-hidden bg-sc-bg" data-testid={`trading-desk-${mode}`}>
-	<div class="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-2 py-3 sm:px-4">
-		<div class="desk mx-auto grid max-w-[1376px] grid-cols-1 gap-3 text-sc-ink">
+	<div class="desk-page min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
+		<div class="desk mx-auto grid max-w-[1440px] grid-cols-1 text-sc-ink">
 			<header class="heading">
 				<div class="brand">
-					<DeskIcon name="logo" size={29} />
 					<h1>{mode === 'live' ? 'Live trades' : 'Paper trades'}</h1>
-					<span class="environment">{mode === 'live' ? networkLabel : 'Simulation'}{readOnly ? ' · Read only' : ''}</span>
+					<span class="environment" class:live={mode === 'live'}>{mode === 'live' ? networkLabel : 'Simulation'}{readOnly ? ' · Read only' : ''}</span>
 				</div>
 				<div class="tools">
-					<button type="button" class="switcher" aria-pressed={portfolioView} on:click={() => portfolioView = !portfolioView}>
-						<DeskIcon name={portfolioView ? 'back' : 'pulse'} /> {portfolioView ? 'Trading desk' : 'Portfolio'}
-					</button>
+					<div class="views" role="group" aria-label="Desk view">
+						<button type="button" aria-pressed={!portfolioView} on:click={() => portfolioView = false}>
+							<DeskIcon name="pulse" /> Trading desk
+						</button>
+						<button type="button" aria-pressed={portfolioView} on:click={() => portfolioView = true}>
+							<DeskIcon name="bars" /> Portfolio
+						</button>
+					</div>
+					<a class="desk-outline" href={`/pnl-calendar?scope=${mode}`}>
+						<DeskIcon name="clock" size={15} /> P&amp;L calendar
+					</a>
 					<button type="button" class="desk-outline" aria-controls="desk-controls" aria-expanded={controls} on:click={() => controls = !controls}>
 						<DeskIcon name="filter" size={15} /> Desk controls
 					</button>
@@ -906,6 +976,14 @@
 				</div>
 			</header>
 
+			{#if liveRemainders.length}
+				<div role="alert" class="rounded border border-red-800 bg-red-950/20 p-3 text-sm text-red-300" data-testid="live-remainder">
+					{#each liveRemainders as { position, strategy }}
+						<p>Live position recorded for {strategy} · {position.symbol} · {position.side} {fmtQty(position.size)} · {position.id}</p>
+					{/each}
+					These positions are excluded from the simulation. Check the exchange and <a class="underline" href="/all-trades">All Trades</a> before acting.
+				</div>
+			{/if}
 			{#if actionError && actionError !== selectedWarning}
 				<div class="flex items-start justify-between gap-3 rounded-md border border-[#e5574f]/45 bg-[#e5574f]/10 px-3 py-2 text-[12.5px] text-[#f3b1ab]" role="alert">
 					<span>{actionError}</span>
@@ -955,14 +1033,14 @@
 					{openLong} {openShort} {riskAtStops} {maxBookRiskPct} now={clock}
 				/>
 			{/if}
-			{#if !controls && (attention.length || (mode === 'live' && !unavailable && gatesBlocking.length))}
+			{#if !controls && (visibleAttention.length || (mode === 'live' && !unavailable && gatesBlocking.length))}
 				<button type="button" class="notice" on:click={() => controls = true}>
 					{#if mode === 'live' && !unavailable && gatesBlocking.length}
 						{#if readOnly}Order submission disabled{#if dash?.trading_reason} · {dash.trading_reason}{/if}
 						{:else if policy === false}{dash?.trading_reason || 'Trading blocked'}
 						{:else}{policy === null ? 'Account checks incomplete' : gatesBlocking[0]}{/if}
 					{/if}
-					{#if attention.length}<span>{attention.length} need attention · {attention[0].title}</span>{/if}
+					{#if visibleAttention.length}<span>{visibleAttention.length} need attention · {visibleAttention[0].title}</span>{/if}
 					<DeskIcon name="right" size={14} />
 				</button>
 			{/if}
@@ -999,7 +1077,7 @@
 					{/if}
 
 					{#if attention.length}
-						<DeskAttention {mode} items={attention} on:show={(event) => showAttention(event.detail.strategyId, event.detail.tab)} />
+						<DeskAttention {mode} items={attention} bind:visible={visibleAttention} on:show={(event) => showAttention(event.detail.strategyId, event.detail.tab)} />
 					{/if}
 					{#if portfolioView && sessionsLoaded && !unavailable && !fleetFailed}
 						<DeskAccountStrip {mode} {readOnly} dashboard={dash} {risk} {fleet} {sessions}
@@ -1030,12 +1108,13 @@
 							market={selectedMarket}
 							asset={selected.asset}
 							livePrice={selectedLivePrice}
+							mark={selected.mark}
 							refreshToken={chartRefresh}
 							now={clock}
 							bind:atr={chartAtr}
 						/>
 					{:else if !archivedDetail}
-						<section class="grid justify-items-center gap-2 rounded-xl border border-sc-line bg-sc-panel px-4 py-6 text-center text-[13px] text-sc-ink2 [overflow-wrap:anywhere]">
+						<section class="empty grid justify-items-center gap-2 rounded-xl border border-sc-line bg-sc-panel px-4 py-6 text-center text-[13px] text-sc-ink2 [overflow-wrap:anywhere]">
 							{#if loadError}
 								Could not load the strategies: {loadError}
 							{:else if !sessionsLoaded}
@@ -1051,9 +1130,10 @@
 							{:else if rows.length}
 								The selected session is no longer available. Select a strategy from the list.
 							{:else}
-								<h2 class="text-base font-semibold text-sc-ink">{mode === 'live' ? 'No deployed strategies.' : 'No paper strategies yet.'}</h2>
+								<div class="empty-symbol"><DeskIcon name="pulse" size={24} /></div>
+								<h2 class="text-lg font-semibold text-sc-ink">{mode === 'live' ? 'No deployed strategies.' : 'No paper strategies yet.'}</h2>
 								<p class="max-w-sm">{mode === 'live' ? 'Strategies appear here once deployed. Check the account separately for exchange exposure.' : 'Strategies appear here when they reach paper trading after validation.'}</p>
-								<a class="inline-flex min-h-10 items-center font-semibold text-sc-accent underline underline-offset-2" href={mode === 'live' ? '/paper-trades' : '/lab'}>{mode === 'live' ? 'Review paper strategies' : 'Review strategies in The Forge'}</a>
+								<a class="empty-action" href={mode === 'live' ? '/paper-trades' : '/lab'}>{mode === 'live' ? 'Review paper strategies' : 'Review strategies in The Forge'} <DeskIcon name="arrow" /></a>
 							{/if}
 						</section>
 					{/if}
@@ -1122,7 +1202,7 @@
 												strategyId={selected.sid}
 												asset={selected.asset}
 												tradeMode={selected.session.trade_mode}
-												price={selectedLivePrice ?? (num(selected.session.current_price) || null)}
+												price={selected.mark}
 												equity={ticketEquity}
 												takerBps={num(selected.session.taker_fee_bps) ?? 4.5}
 												validatedLeverage={num(selected.session.leverage) ?? 1}
@@ -1168,6 +1248,7 @@
 						<div class="min-w-0" bind:this={historyPane}>
 							<DeskPortfolioHistory {mode} {exposure} openPnl={exposure ? openPnl : null} {realized} {equity} {fillHistory} unavailable={unavailable || accountMismatch || fleetFailed} now={rowsNow} />
 						</div>
+						<DeskEvidence />
 					{/if}
 					<DeskBlotter
 						{readOnly}
@@ -1202,6 +1283,7 @@
 							{readOnly}
 							{mode}
 							{rows}
+							fleet={fleetFailed ? null : fleet}
 							selectedId={archivedDetail ? null : selectedId}
 							showFilters={filters}
 							on:shortcut={(event) => onShortcut(event.detail)}
@@ -1260,32 +1342,46 @@
 {/if}
 
 <style>
+	.desk-page { padding: clamp(12px,1.65vw,26px) clamp(12px,1.65vw,26px) 36px; }
 	.desk {
-		container-type:inline-size;
-		--pad:clamp(16px,1.4vw,21px);
-		--line:var(--border-color);
-		--desk-accent:theme('colors.sc.accent');
-		--desk-selected:theme('colors.sc.accent / 8%');
-		--gain:#4edbb0;
-		--loss:#ff8190;
-		--muted:theme('colors.sc.ink3');
-		font:14px/1.45 Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;
+		container: desk / inline-size;
+		gap: 15px;
+		--pad: clamp(14px,1.4vw,21px);
+		--line: #253146;
+		--desk-accent: #8dbfff;
+		--desk-selected: #192b41;
+		--gain: #59dabc;
+		--loss: #ff94a1;
+		--muted: #a4b5cc;
+		font-size: 14px;
+		line-height: 1.45;
 		color:var(--text-primary);
 		font-variant-numeric:tabular-nums;
 	}
-	.heading,.brand,.tools,.tools>* ,footer,footer>* ,.notice {display:flex;align-items:center;gap:9px;flex-wrap:wrap}
-	.heading {justify-content:space-between;padding:2px 0 5px}
-	.brand,.switcher {color:var(--desk-accent)}
-	h1 {color:var(--text-primary);font-size:21px;letter-spacing:-.8px;font-weight:650}
-	.environment {font-size:11.5px;background:var(--desk-selected);border-radius:6px;padding:3px 7px}
-	.environment::before {content:'';display:inline-block;width:6px;height:6px;border-radius:50%;background:currentColor;margin:0 6px 1px 0}
-	.tools>* {height:34px;padding:0 9px;gap:7px;font-weight:600;font-size:13px;border-radius:8px}
-	.desk-outline {border:1px solid var(--line)}
-	.tools>*:hover,.tools [aria-expanded=true] {background:#ffffff0d}
-	.power {color:var(--loss)}
+	.heading, .brand, .tools, .tools > *, .views button, footer, footer > *, .notice { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+	.heading { justify-content: space-between; gap: 12px; }
+	.brand { min-width: 0; }
+	h1 { color: #e9f1fe; font-size: 24px; line-height: 1.3; letter-spacing: -.65px; font-weight: 600; }
+	.environment { font-size: 12px; color: var(--desk-accent); background: #14243a; border-radius: 6px; padding: 4px 8px; }
+	.environment.live { color: #efbc77; background: #efbc7714; }
+	.environment::before { content: ''; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; margin: 0 6px 1px 0; }
+	.tools { color: #c1d3ec; font-size: 13px; font-weight: 500; }
+	.tools > * { background: #111a28; border: 1px solid #2b3b52; min-height: 36px; padding: 7px 11px; border-radius: 8px; }
+	.tools .views { gap: 2px; padding: 3px; background: #0b121d; }
+	.views button { padding: 5px 10px; border-radius: 6px; color: var(--muted); }
+	.views button[aria-pressed=true] { background: #20314a; color: #e4edfc; }
+	.desk-outline:hover, .tools [aria-expanded=true] { background: #20314a; color: white; }
+	.views button:hover { color: white; }
+	.power { color: var(--loss); padding: 8px; }
+	.tools .power:hover { background: #ff94a11c; color: var(--loss); border-color: #633a48; }
+	.empty { padding-block: clamp(24px, 3vw, 40px); align-content: center; }
+	.empty-symbol { display: grid; place-items: center; width: 46px; aspect-ratio: 1; border-radius: 14px; color: var(--desk-accent); background: #8dbfff12; margin-bottom: 5px; }
+	.empty-action { display: inline-flex; align-items: center; gap: 7px; font-weight: 550; color: #07182c; background: #92c5ff; border-radius: 8px; padding: 9px 14px; margin-top: 6px; }
+	.empty-action:hover { background: #b4d8ff; }
 	.diagnostics {display:contents}
 	.diagnostics.open,.control-details:not([hidden]) {display:grid;gap:10px;min-width:0}
-	.notice {color:#f3bf6a;font-size:12px;text-align:left}
+	.notice {color:#efbc77;font-size:13px;text-align:left;padding:10px 14px;background:#efbc770a;border:1px solid #efbc7738;border-radius:10px}
+	.notice :global(svg) {margin-left:auto}
 	.notice span {overflow-wrap:anywhere}
 	footer {color:var(--muted);font-size:12px;padding:5px 0 8px}
 	footer button {margin-right:auto}
@@ -1296,13 +1392,13 @@
 	.panel-tabs button {min-height:50px;border-bottom:2px solid transparent;margin-bottom:-1px;font-size:13px;font-weight:600;color:var(--muted)}
 	.panel-tabs button[aria-selected=true]{border-color:var(--desk-accent);color:var(--text-primary)}
 	.manager {padding:2px var(--pad) var(--pad);gap:16px}
-	.desk :global(.rounded-xl) {border-radius:14px}
+	.desk :global(.rounded-xl:not(.summary)) {border-radius:14px;background-color:#101824;border-color:var(--line)}
 	.desk :global([class~="text-[#5ccac4]"]){color:var(--gain)}
 	.desk :global([class~="text-[#f2956f]"]){color:var(--loss)}
-	.workspace{display:grid;grid-template-columns:minmax(0,1fr) minmax(318px,27%);gap:12px;min-width:0}
+	.workspace{display:grid;grid-template-columns:minmax(0,1fr) minmax(318px,27%);gap:15px;min-width:0}
 	.workspace.single {grid-template-columns:minmax(0,1fr)}
 	.lower {align-items:start}
-	.book-stack {display:grid;grid-template-columns:minmax(0,1fr);gap:12px;min-width:0}
+	.book-stack {display:grid;grid-template-columns:minmax(0,1fr);gap:15px;min-width:0}
 	.activity {padding:var(--pad)}
 	.event {width:100%;display:flex;gap:12px;padding:14px 0;align-items:center;text-align:left;font-size:13px}
 	.event b,.event small {display:block}
@@ -1312,9 +1408,17 @@
 	.event+.event {border-top:1px solid var(--line)}
 	.manager-body{max-height:372px;flex:1}
 	@container (max-width:650px) {
-		.heading {gap:5px}
-		.tools>* {font-size:12px;height:31px}
+		h1 {font-size:21px}
+		.tools {font-size:12px;gap:6px}
+		.tools>* {min-height:34px;padding-inline:8px}
+		.views button {justify-content:center;flex:1}
+		.tools .views {width:100%}
+		.tools .desk-outline:not(.power) {flex:auto;justify-content:center}
 		.desk .manager {padding-inline:14px}
+	}
+	@container desk (max-width:355px) {
+		.tools .desk-outline:not(.power):not([aria-label]) :global(svg) { display:none; }
+		.tools .views button { padding-inline: 3px; }
 	}
 	@container (max-width:939px){
 		.workspace{grid-template-columns:minmax(0,1fr)}

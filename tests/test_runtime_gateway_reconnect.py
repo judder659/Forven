@@ -69,8 +69,10 @@ def test_gateway_reconnect_keeps_inflight_work(
     release = Mock()
     monkeypatch.setattr(runtime_worker, "acquire_runtime_worker_lock", acquire)
     monkeypatch.setattr(runtime_worker, "release_runtime_worker_lock", release)
+    order: list[str] = []
     recovery = [
-        (db, "recover_dangling_runtime_tasks", Mock(return_value={})),
+        (db, "resume_interrupted_tasks_on_startup", Mock(side_effect=lambda: order.append("resume") or 0)),
+        (db, "recover_dangling_runtime_tasks", Mock(side_effect=lambda: order.append("recover") or {})),
         (db, "recover_stale_running_tasks", Mock(return_value={})),
         (system_mode_policy, "reconcile_manual_mode_backlog", Mock(return_value={})),
         (scheduler, "reset_scheduler_job_locks", Mock(return_value=0)),
@@ -93,6 +95,7 @@ def test_gateway_reconnect_keeps_inflight_work(
     gateway._bootstrap.assert_awaited_once()
     for _, _, operation in recovery:
         assert operation.call_count == int(not api_active)
+    assert order == ([] if api_active else ["resume", "recover"])
     acquire.assert_called_once()
     assert release.call_count == int(not api_active)
 
@@ -110,7 +113,7 @@ def test_gateway_loops_wait_for_runtime_recovery(method: str) -> None:
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("failure", ["schema", "recovery"])
+@pytest.mark.parametrize("failure", ["schema", "resume", "recovery"])
 def test_gateway_does_not_dispatch_when_initialization_fails(
     monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
@@ -121,6 +124,8 @@ def test_gateway_does_not_dispatch_when_initialization_fails(
     monkeypatch.setattr(runtime_worker, "acquire_runtime_worker_lock", acquire)
     monkeypatch.setattr(runtime_worker, "release_runtime_worker_lock", release)
     monkeypatch.setattr(db, "ensure_db_initialized", Mock(side_effect=RuntimeError("schema") if failure == "schema" else None))
+    monkeypatch.setattr(db, "resume_interrupted_tasks_on_startup",
+                        Mock(side_effect=RuntimeError("resume") if failure == "resume" else None, return_value=0))
     monkeypatch.setattr(db, "recover_dangling_runtime_tasks", Mock(side_effect=RuntimeError("recovery")))
     gateway = SimpleNamespace(
         user=SimpleNamespace(name="fixture", id=1), agent_id=None,
@@ -129,5 +134,5 @@ def test_gateway_does_not_dispatch_when_initialization_fails(
     with pytest.raises(RuntimeError, match=failure):
         asyncio.run(bot.ForvenBot.on_ready(gateway))
     assert not gateway._ready_event.is_set()
-    assert acquire.call_count == release.call_count == int(failure == "recovery")
+    assert acquire.call_count == release.call_count == int(failure != "schema")
     gateway._bootstrap.assert_not_awaited()

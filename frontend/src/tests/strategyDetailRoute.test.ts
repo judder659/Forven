@@ -43,13 +43,13 @@ const paperMocks = vi.hoisted(() => ({
 	closePaperPosition: vi.fn(),
 }));
 
-const appMocks = vi.hoisted(() => ({
-	goto: vi.fn(),
-	pageValue: {
+const appMocks = vi.hoisted(() => {
+	const page = {
 		params: { id: 'S0001' },
 		url: new URL('http://localhost/lab/strategy/S0001'),
-	},
-}));
+	};
+	return { goto: vi.fn(), pageValue: page, subscribers: new Set<(value: typeof page) => void>() };
+});
 
 const toastMocks = vi.hoisted(() => ({
 	addToast: vi.fn(),
@@ -96,7 +96,8 @@ vi.mock('$app/stores', () => ({
 	page: {
 		subscribe(callback: (value: typeof appMocks.pageValue) => void) {
 			callback(appMocks.pageValue);
-			return () => {};
+			appMocks.subscribers.add(callback);
+			return () => appMocks.subscribers.delete(callback);
 		},
 	},
 }));
@@ -1332,6 +1333,77 @@ describe('/lab/strategy/[id] backtest history', () => {
 		}), { background: true });
 		expect(target.textContent).toContain('B2002');
 		expect(target.querySelector('[data-testid="selected-chart-source"]')?.textContent).toContain('Stored snapshot');
+	});
+
+	it('opens the completed job’s exact report even when it was a what-if run', async () => {
+		const updated = buildContainer(['B3003', 'B2002', 'B1001']);
+		const history = updated.history as { backtests: Record<string, unknown>[] };
+		history.backtests[1] = buildHistoryItem('B2002', { config: { what_if: true } });
+		apiMocks.getStrategyContainer.mockResolvedValueOnce(buildContainer(['B1001'])).mockResolvedValueOnce(updated);
+		apiMocks.submitBacktest.mockResolvedValue({ job_id: 'JOB-2', status: 'queued', result_id: 'B2002' });
+		apiMocks.getJob.mockResolvedValue({ status: 'succeeded', result_id: 'B2002' });
+		apiMocks.getResult.mockImplementation(async (resultId: string) => buildResult(resultId));
+		apiMocks.getResultChartContext.mockImplementation(async (resultId: string) => buildChartContext(resultId));
+		app = mount(StrategyDetailPage, { target });
+		await openBacktestHistory(target);
+		clickButtonByText(target, 'Run the Gauntlet');
+		await waitForCondition(() => apiMocks.getResultChartContext.mock.calls.some(([id]) => id === 'B2002'));
+		expect(apiMocks.getResultChartContext).not.toHaveBeenCalledWith('B3003');
+	});
+
+	it('keeps edits made while a background Gauntlet run is finishing', async () => {
+		const job = deferred<{ status: string; result_id: string }>();
+		apiMocks.getStrategyContainer.mockResolvedValueOnce(buildContainer(['B1001']))
+			.mockResolvedValueOnce(buildContainer(['B2002', 'B1001']));
+		apiMocks.submitBacktest.mockResolvedValue({ job_id: 'JOB-2', status: 'queued', result_id: 'B2002' });
+		apiMocks.getJob.mockReturnValue(job.promise);
+		apiMocks.getResult.mockImplementation(async (id: string) => buildResult(id));
+		apiMocks.getResultChartContext.mockImplementation(async (id: string) => buildChartContext(id));
+		app = mount(StrategyDetailPage, { target });
+		await openBacktestHistory(target);
+		clickButtonByText(target, 'Run the Gauntlet');
+		await waitForCondition(() => apiMocks.getJob.mock.calls.length === 1);
+		const symbol = () => target.querySelector<HTMLInputElement>('#container-backtest-symbol')!;
+		symbol().value = 'ETH/USDT';
+		symbol().dispatchEvent(new Event('input', { bubbles: true }));
+		await flush();
+		expect(symbol().value).toBe('ETH/USDT');
+		job.resolve({ status: 'succeeded', result_id: 'B2002' });
+		await waitForCondition(() => apiMocks.getResultChartContext.mock.calls.some(([id]) => id === 'B2002'));
+		expect(symbol().value).toBe('ETH/USDT');
+	});
+
+	it.each(['submission', 'poll'])('keeps an old strategy’s pending %s out of a new strategy', async (pending) => {
+		const response = deferred<{ job_id: string; status: string }>();
+		const job = deferred<{ status: string }>();
+		const next = buildContainer(['B2002'], { strategyName: 'Next strategy' });
+		Object.assign(next.strategy as object, { id: 'S0002', display_id: 'S0002' });
+		apiMocks.getStrategyContainer
+			.mockImplementation(async (id) => id === 'S0001' ? buildContainer(['B1001']) : next);
+		apiMocks.submitBacktest.mockReturnValue(response.promise);
+		apiMocks.getJob.mockReturnValue(job.promise);
+		apiMocks.getResult.mockImplementation(async (id: string) => buildResult(id));
+		apiMocks.getResultChartContext.mockImplementation(async (id: string) => buildChartContext(id));
+		app = mount(StrategyDetailPage, { target });
+		await openBacktestHistory(target);
+		clickButtonByText(target, 'Run the Gauntlet');
+		await waitForCondition(() => apiMocks.submitBacktest.mock.calls.length === 1);
+		if (pending === 'poll') {
+			response.resolve({ job_id: 'JOB-OLD', status: 'queued' });
+			await waitForCondition(() => apiMocks.getJob.mock.calls.length === 1);
+		}
+
+		const page = { params: { id: 'S0002' }, url: new URL('http://localhost/lab/strategy/S0002') };
+		for (const callback of appMocks.subscribers) callback(page);
+		await waitForCondition(() => target.querySelector('[data-testid="backtest-row-B2002"]') !== null);
+		response.resolve({ job_id: 'JOB-OLD', status: 'succeeded' });
+		job.resolve({ status: 'succeeded' });
+		await flush();
+		expect(target.textContent).not.toContain('JOB-OLD');
+		expect(target.textContent).not.toContain('Gauntlet completed.');
+		expect(toastMocks.addToast).not.toHaveBeenCalledWith('Gauntlet completed', 'success', '/lab/strategy/S0002');
+		const button = [...target.querySelectorAll('button')].find((el) => el.textContent?.includes('Run the Gauntlet'));
+		expect(button?.disabled).toBe(false);
 	});
 
 	it('surfaces stock datasets as backtestable symbol suggestions', async () => {

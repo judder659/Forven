@@ -53,6 +53,7 @@ from forven.exchange import books as books_mod
 from forven.exchange import risk as risk_mod
 from forven.portfolio import maker_close
 from forven.portfolio.stop_change import Authorization as StopAuthorization, Tightening
+from forven.price_snapshot import fresh_prices
 from forven.sim.clock import get_now
 from forven.trade_state import (
     _coerce_optional_float,
@@ -221,9 +222,8 @@ def _fresh_manual_mark(session: dict, trade: dict | None = None) -> float:
     NOT the cached daemon mid (_paper_mid): its updated_at is the daemon's PUBLISH time, blind to
     a stale VALUE (see paper-backstamp-vs-live-fillnow), so when price is moving a manual entry
     landed off the candle it opened on (below the low). One direct venue read per click is fine
-    for a user action (unlike the hot close/refresh paths, which stay on the cached mid). Falls
-    back to the cached mid when the venue read is unavailable — logged, since a silent fallback
-    looks identical to a fresh fill from the caller's side."""
+    for a user action (unlike the hot close/refresh paths, which stay on the cached mid).
+    Simulated fills may fall back to a cached venue mark that is still current."""
     symbol = str(session.get("symbol") or "").strip().upper()
     asset = (trading_domain._normalize_asset_key(symbol) or symbol.split("/", 1)[0]).strip().upper()
     fallback_reason = "no asset resolved from symbol"
@@ -253,11 +253,23 @@ def _fresh_manual_mark(session: dict, trade: dict | None = None) -> float:
             fallback_reason = f"{asset} missing from venue price read"
         except Exception as exc:  # noqa: BLE001 - any venue-read failure falls back to the cached mid
             fallback_reason = f"venue read failed: {exc}"
+    if (_trade_is_live(trade) if trade is not None else _session_is_live(session)):
+        log.warning(
+            "manual fill: fresh venue price unavailable for %s (%s) — falling back to cached mid",
+            asset or symbol, fallback_reason,
+        )
+        return _paper_mid(session, trade)
+
+    mark = paper_domain._resolve_session_current_price(
+        fresh_prices(kv_get("daemon_state", {}) or {}), symbol,
+    )
+    if mark is None:
+        raise HTTPException(status_code=503, detail="Current market price unavailable. Refresh before submitting.")
     log.warning(
         "manual fill: fresh venue price unavailable for %s (%s) — falling back to cached mid",
         asset or symbol, fallback_reason,
     )
-    return _paper_mid(session, trade)
+    return mark
 
 
 def _refresh(session_id: str) -> dict:
@@ -459,7 +471,9 @@ def _live_close_trade(trade: dict, *, close_reason: str, note: str | None = None
     _recheck_before_action(trade)
     exit_requested = exit_start(testnet, asset)
     try:
-        if live_netting.active_for(vault):
+        netted = live_netting.active_for(vault)
+        account = live_netting._stop_account(testnet) if netted else None
+        if netted:
             # NETTING-1: the coin's position is shared; the engine sends the order
             # that takes THIS trade out of it.
             result = live_netting.close_position(
@@ -496,8 +510,12 @@ def _live_close_trade(trade: dict, *, close_reason: str, note: str | None = None
     if confirmed is not None and confirmed.amount < size:
         return _confirmed_manual_partial(trade, size, confirmed)
     if receipt.outcome == "filled" and fill is not None:
+        evidence = live_netting.manual_netted_evidence(result, account, testnet)
+        extra.update(evidence)
         closed = close_trade_record(
             str(trade["id"]),
+            fill_exit_price=fill if evidence.get("netting_close_mode") in ("reduce", "through_zero")
+            and not evidence.get("netting_fill_price_estimated") else None,
             signal_exit_price=fill,
             exit_price=fill,
             close_reason=close_reason,

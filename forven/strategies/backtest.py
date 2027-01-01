@@ -42,7 +42,7 @@ import numpy as np
 import pandas as pd
 
 
-from forven.cpu_priority import lower_process_priority as _lower_worker_priority
+from forven.strategies.concurrency import init_research_worker
 from forven.db import create_strategy_container, get_db, init_db, next_container_id
 
 
@@ -229,7 +229,7 @@ def _describe_signal_walk_error(exc: Exception) -> str:
 
 def _init_strategy_worker(source: tuple[str, str, str] | None) -> None:
     """Keep one-shot paper replays scoped to the same source in every spawn."""
-    _lower_worker_priority("gauntlet")
+    init_research_worker()
     if source is not None:
         from forven.strategies.registry import restore_single_custom_source
 
@@ -3439,7 +3439,7 @@ def _run_creator_worker(purpose: str, bars: int, target, *args):
 
     with backtest_subprocess_slot(purpose), concurrent.futures.ProcessPoolExecutor(
         max_workers=1, mp_context=multiprocessing.get_context("spawn"),
-        initializer=_lower_worker_priority, initargs=("gauntlet",),
+        initializer=init_research_worker,
     ) as executor:
         future = executor.submit(target, *args)
         return _wait_for_worker_result(

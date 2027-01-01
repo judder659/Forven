@@ -1,0 +1,130 @@
+{
+  "name": "phase-5e-balanced-v1",
+  "seed": "ba49eac93fe125955e949e624c2501b6510242ed333e641229968676cf8f3305",
+  "queues": [
+    {
+      "id": "short-2",
+      "first": 2,
+      "seconds": [
+        309,
+        345,
+        718,
+        488,
+        630,
+        429,
+        335,
+        642,
+        458,
+        331,
+        651,
+        307
+      ]
+    },
+    {
+      "id": "short-4",
+      "first": 4,
+      "seconds": [
+        640,
+        320,
+        321,
+        674,
+        703,
+        346,
+        399,
+        355,
+        711,
+        433,
+        567,
+        304
+      ]
+    },
+    {
+      "id": "mixed-2",
+      "first": 2,
+      "seconds": [
+        484,
+        1300,
+        967,
+        1281,
+        966,
+        1062,
+        1260,
+        642,
+        804,
+        603,
+        836,
+        1139
+      ]
+    },
+    {
+      "id": "mixed-4",
+      "first": 4,
+      "seconds": [
+        1018,
+        816,
+        876,
+        561,
+        509,
+        698,
+        1304,
+        608,
+        1241,
+        782,
+        759,
+        934
+      ]
+    },
+    {
+      "id": "long-2",
+      "first": 2,
+      "seconds": [
+        1402,
+        1395,
+        1421,
+        1392,
+        1461,
+        1565,
+        1443,
+        1445,
+        1127,
+        1574,
+        1501,
+        1241
+      ]
+    },
+    {
+      "id": "long-4",
+      "first": 4,
+      "seconds": [
+        1087,
+        1373,
+        1257,
+        1677,
+        1466,
+        1104,
+        1435,
+        1456,
+        1615,
+        1549,
+        1666,
+        1246
+      ]
+    }
+  ],
+  "reference_sha256": "ba8ce9222d1a38880992684f17ab8ecc382e3ec3487d4f4f8a9089b16a1e389a",
+  "admission_seconds": 1800,
+  "poll_seconds": 5,
+  "host_slots": 3,
+  "developer_identities": 1,
+  "outside_share_pct": 0,
+  "daily_tasks": 12,
+  "attempt_microusd": 2000,
+  "limits": {
+    "min_gain_pct_each": 10,
+    "min_valid_per_arm": 10,
+    "max_cost_per_valid_microusd": 2500,
+    "max_scan_p95_ms": 100,
+    "max_duplicates": 0,
+    "max_failures": 0
+  }
+}

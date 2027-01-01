@@ -7,8 +7,9 @@ from fastapi import HTTPException
 
 from forven import api_core as core
 from forven.agent_spend import attach_task_usage
-from forven.db import get_db, get_db_immediate, get_task_tool_calls, log_activity
+from forven.db import UNRESOLVED_AGENT_CALL_SQL, get_db, get_db_immediate, get_task_tool_calls, log_activity
 from forven.operational_privacy import log_view
+from forven.research_missions.brain_missions import assignment_hold
 from forven.research_missions.models import OPERATOR, TERMINAL
 from forven.util import sanitize_json_floats
 
@@ -53,6 +54,11 @@ _GLOBAL_TASK_LIST_COLUMNS: tuple[str, ...] = (
     "dismissed_by", "dismissed_note",
 )
 
+_AGENT_TASK_QUEUE_COLUMNS = (
+    "id", "agent_id", "type", "priority", "created_at", "started_at", "completed_at", "retry_at", "retry_count",
+)
+_GLOBAL_TASK_QUEUE_COLUMNS = ("id", "type", "payload", "status", "priority", "created_at", "claimed_at", "completed_at")
+
 
 def _list_columns(columns: tuple[str, ...], alias: str = "") -> str:
     prefix = f"{alias}." if alias else ""
@@ -84,37 +90,38 @@ def _mission_fields(row: dict) -> dict:
     }
 
 
-def _normalize_agent_task_row(row: dict) -> dict:
-    payload = core._safe_json(row.get("input_data"))
-    output_data = core._safe_json(row.get("output_data"))
+def _normalize_agent_task_row(row: dict, *, include_details: bool = True) -> dict:
     parsed = {
         "id": row.get("id"),
         "agent_id": row.get("agent_id"),
         "type": str(row.get("type") or "agent_task"),
-        "title": row.get("title") or "",
-        "description": row.get("description"),
         "status": str(row.get("status") or "pending"),
         "priority": row.get("priority", 0),
         "created_at": row.get("created_at"),
         "started_at": row.get("started_at"),
         "completed_at": row.get("completed_at"),
-        "error": row.get("error"),
         "retry_at": row.get("retry_at"),
         "retry_count": int(row.get("retry_count") or 0),
-        "input_data": payload,
-        "output_data": output_data,
-        "input_tokens": row.get("input_tokens") or 0,
-        "output_tokens": row.get("output_tokens") or 0,
-        "total_tokens": row.get("total_tokens") or 0,
-        "provider": row.get("provider"),
-        "model_id": row.get("model_id"),
+        "source": "agent_tasks",
     }
-    parsed["source"] = "agent_tasks"
-    parsed.update(_mission_fields(row))
+    if include_details:
+        parsed.update(
+            title=row.get("title") or "",
+            description=row.get("description"),
+            error=row.get("error"),
+            input_data=core._safe_json(row.get("input_data")),
+            output_data=core._safe_json(row.get("output_data")),
+            input_tokens=row.get("input_tokens", 0),
+            output_tokens=row.get("output_tokens", 0),
+            total_tokens=row.get("total_tokens", 0),
+            provider=row.get("provider"),
+            model_id=row.get("model_id"),
+        )
+        parsed.update(_mission_fields(row))
     return sanitize_json_floats(parsed)
 
 
-def _normalize_global_task_row(row: dict) -> dict:
+def _normalize_global_task_row(row: dict, *, include_details: bool = True) -> dict:
     payload = core._safe_json(row.get("payload")) or {}
     status = str(row.get("status") or "pending")
     task_type = str(row.get("type") or "task")
@@ -125,10 +132,21 @@ def _normalize_global_task_row(row: dict) -> dict:
     if agent_id is None and task_type == "brain_invoke":
         agent_id = "brain"
 
-    title = str(payload.get("title") or payload.get("job_name") or payload.get("message") or "").strip()
-    if not title:
-        title = task_type
+    parsed = {
+        "id": row.get("id"),
+        "agent_id": str(agent_id) if agent_id else None,
+        "type": task_type,
+        "status": status,
+        "priority": row.get("priority", 0),
+        "created_at": row.get("created_at"),
+        "started_at": row.get("claimed_at"),
+        "completed_at": row.get("completed_at"),
+        "source": "tasks",
+    }
+    if not include_details:
+        return sanitize_json_floats(parsed)
 
+    title = str(payload.get("title") or payload.get("job_name") or payload.get("message") or "").strip()
     command = payload.get("command")
     description = None
     if command:
@@ -138,22 +156,14 @@ def _normalize_global_task_row(row: dict) -> dict:
     elif payload.get("job_id"):
         description = f"job:{payload.get('job_id')}"
 
-    return sanitize_json_floats({
-        "id": row.get("id"),
-        "agent_id": str(agent_id) if agent_id else None,
-        "type": task_type,
-        "title": title,
-        "description": description,
-        "status": status,
-        "priority": row.get("priority", 0),
-        "created_at": row.get("created_at"),
-        "started_at": row.get("claimed_at"),
-        "completed_at": row.get("completed_at"),
-        "input_data": payload,
-        "output_data": core._safe_json(row.get("result")),
-        "source": "tasks",
-        "error": row.get("error"),
-    })
+    parsed.update(
+        title=title or task_type,
+        description=description,
+        input_data=payload,
+        output_data=core._safe_json(row.get("result")),
+        error=row.get("error"),
+    )
+    return sanitize_json_floats(parsed)
 
 
 def _is_global_task_history_noise(row: dict) -> bool:
@@ -214,18 +224,26 @@ def _ensure_dismissible_status(status: object) -> str:
     return normalized
 
 
-def get_agent_tasks() -> list[dict[str, object]]:
+def get_agent_tasks(*, include_details: bool = True) -> list[dict[str, object]]:
     """Task queue with status, priority, agent_id, timestamps.
 
     Slim rows only — no output_data/result blobs (see _AGENT_TASK_LIST_COLUMNS).
+    The heartbeat also skips private input and audit fields on agent tasks.
     """
+    agent_columns = (
+        tuple(c for c in _AGENT_TASK_LIST_COLUMNS if c != "status")
+        if include_details else _AGENT_TASK_QUEUE_COLUMNS
+    )
+    global_columns = _GLOBAL_TASK_LIST_COLUMNS if include_details else _GLOBAL_TASK_QUEUE_COLUMNS
+    mission_columns = (
+        ", t.status AS stored_status, COALESCE(e.mission_id,m.id) AS mission_id, m.state AS mission_state"
+        if include_details else ""
+    )
     with get_db() as conn:
         agent_rows = [
             dict(row)
             for row in conn.execute(
-                f"SELECT {_list_columns(tuple(c for c in _AGENT_TASK_LIST_COLUMNS if c != 'status'), 't')}, "
-                f"{_RUN_STATUS} AS status, t.status AS stored_status, "
-                "COALESCE(e.mission_id,m.id) AS mission_id, m.state AS mission_state "
+                f"SELECT {_list_columns(agent_columns, 't')}, {_RUN_STATUS} AS status{mission_columns} "
                 f"FROM agent_tasks t {_MISSION_LINK}"
                 "WHERE t.dismissed_at IS NULL ORDER BY t.created_at DESC LIMIT 200",
                 (OPERATOR,),
@@ -233,7 +251,7 @@ def get_agent_tasks() -> list[dict[str, object]]:
         ]
         task_rows: list[dict] = []
         for row in conn.execute(
-            f"SELECT {_list_columns(_GLOBAL_TASK_LIST_COLUMNS)} FROM tasks "
+            f"SELECT {_list_columns(global_columns)} FROM tasks "
             "WHERE dismissed_at IS NULL ORDER BY created_at DESC LIMIT 200"
         ).fetchall():
             parsed_row = dict(row)
@@ -241,7 +259,8 @@ def get_agent_tasks() -> list[dict[str, object]]:
                 continue
             task_rows.append(parsed_row)
 
-    merged = [_normalize_agent_task_row(row) for row in agent_rows] + [_normalize_global_task_row(row) for row in task_rows]
+    merged = [_normalize_agent_task_row(row, include_details=include_details) for row in agent_rows]
+    merged.extend(_normalize_global_task_row(row, include_details=include_details) for row in task_rows)
     merged.sort(
         key=lambda row: (
             int(row.get("priority", 0) or 0),
@@ -369,6 +388,8 @@ def get_task_containers(
         "SELECT "
         f"{_list_columns(tuple(c for c in _AGENT_TASK_LIST_COLUMNS if c != 'status'), 't')}, "
         f"{_RUN_STATUS} AS status, t.status AS stored_status, "
+        "EXISTS(SELECT 1 FROM agent_call_reservations "
+        f"WHERE task_id=t.id AND {UNRESOLVED_AGENT_CALL_SQL}) AS provider_receipt_hold, "
         "s.display_id AS strategy_display_id, "
         "s.stage AS strategy_stage, "
         "s.name AS strategy_name, COALESCE(e.mission_id,m.id) AS mission_id, m.state AS mission_state "
@@ -383,8 +404,26 @@ def get_task_containers(
     with get_db() as conn:
         conn.execute("BEGIN")
         rows = [dict(row) for row in conn.execute(sql, (OPERATOR, *params)).fetchall()]
+        for row in rows:
+            if row["status"] == "blocked":
+                if reason := assignment_hold(conn, row):
+                    row["brain_mission_hold"] = reason
+                row["provider_receipt_hold"] = bool(row["provider_receipt_hold"])
+            else:
+                row.pop("provider_receipt_hold")
         attach_task_usage(conn, rows)
     return {"tasks": [log_view(_normalize_task_container_row(row)) for row in rows]}
+
+
+def _task_for_audit(conn: sqlite3.Connection, display_id: str) -> sqlite3.Row | None:
+    """A legacy run label may belong to multiple tasks. Never guess whose evidence this is."""
+    matches = conn.execute(
+        "SELECT id, display_id FROM agent_tasks WHERE LOWER(display_id)=LOWER(?) LIMIT 2",
+        (display_id,),
+    ).fetchall()
+    if len(matches) > 1:
+        raise HTTPException(status_code=409, detail="Multiple historical tasks share this ID. Their history is ambiguous.")
+    return matches[0] if matches else None
 
 
 def get_task_container_audit(task_display_id: str) -> dict[str, object]:
@@ -394,6 +433,9 @@ def get_task_container_audit(task_display_id: str) -> dict[str, object]:
 
     with get_db() as conn:
         conn.execute("BEGIN")
+        parent = _task_for_audit(conn, normalized)
+        if parent is None:
+            raise HTTPException(status_code=404, detail=f"task container not found: {normalized}")
         row = conn.execute(
             "SELECT "
             "t.*, "
@@ -404,9 +446,9 @@ def get_task_container_audit(task_display_id: str) -> dict[str, object]:
             "FROM agent_tasks t "
             "LEFT JOIN strategies s ON s.id = t.strategy_id "
             f"{_MISSION_LINK}"
-            "WHERE LOWER(t.display_id) = LOWER(?) "
+            "WHERE t.id = ? "
             "LIMIT 1",
-            (OPERATOR, normalized),
+            (OPERATOR, parent["id"]),
         ).fetchone()
 
         if row is None:
@@ -445,6 +487,11 @@ def get_task_transcript(task_display_id: str) -> dict[str, object]:
         raise HTTPException(status_code=400, detail="task_display_id is required")
     from forven.db import get_task_messages
 
+    if normalized.upper().startswith(("T", "AT")):
+        with get_db() as conn:
+            parent = _task_for_audit(conn, normalized)
+            if parent is not None:
+                normalized = parent["display_id"]
     return log_view(sanitize_json_floats({
         "task_display_id": normalized,
         "messages": get_task_messages(normalized),

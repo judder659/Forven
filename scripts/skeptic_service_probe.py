@@ -99,7 +99,7 @@ def _never(*args: object, **kwargs: object) -> NoReturn:
     raise RuntimeError("No dispatch is permitted in recovery.")
 
 
-def _stage(stage: str, artifacts: str) -> None:
+def _stage(stage: str, artifacts: str, *, subscription: bool = False) -> None:
     home = Path.cwd()
     start = stage == "dispatch"
     _require(home == Path.home() and home != ROOT, "Requires a disposable home.")
@@ -110,7 +110,7 @@ def _stage(stage: str, artifacts: str) -> None:
     from forven import agent_billing, config, db
     from forven.bot import seed_default_agents
     from forven.research_missions import (
-        experiments, ledger, policy, queries, repository as repo, review_protocol, review_route, worker,
+        experiments, policy, queries, repository as repo, review_protocol, review_route, worker,
     )
     from forven.routers.research_missions import router
 
@@ -155,18 +155,25 @@ def _stage(stage: str, artifacts: str) -> None:
     path = f"experiments/{eid}/reviews"
     digest = request(path)["packet_digest"]
 
+    terms = review_route.OAUTH_TERMS if subscription else review_route.LOCAL_TERMS
+
     def call(packet: dict, seconds: float) -> review_route.Completion:
+        if subscription:
+            from scripts.oauth_service_probe import exchange
+
+            return exchange(packet, home, seconds)
         return _invoke(artifacts, home, packet, seconds)
 
-    candidate = review_route.Candidate(eid, digest, call if start else _never)
+    candidate = review_route.Candidate(eid, digest, call if start else _never, oauth_rehearsal=subscription)
     with review_route.qualification(candidate):
         view = request(path)
-        _require(view["terms"] == review_route.LOCAL_TERMS and not view["eligible"], "Unexpected terms or eligibility.")
+        _require(view["terms"] == terms and not view["eligible"], "Unexpected terms or eligibility.")
 
         def command(action: str) -> dict:
             return {
                 "action": action, "command_id": secrets.token_hex(16), "expected_version": view["version"],
-                "packet_digest": digest, "max_tokens": view["terms"]["max_tokens"], "max_cost_microusd": 0,
+                "packet_digest": digest, "max_tokens": view["terms"]["max_tokens"],
+                "max_cost_microusd": terms["max_cost_microusd"],
                 "reason": "Rehearse a synthetic review and its original receipt.",
             }
 
@@ -196,17 +203,20 @@ def _stage(stage: str, artifacts: str) -> None:
         _require(not worker.process_one(), "Unexpected automatic follow-up.")
         with db.get_db() as conn:
             calls = conn.execute(
-                """SELECT r.id,r.state,r.receipt_digest,m.input_tokens,m.output_tokens,m.cost_usd
+                """SELECT r.id,r.state,r.receipt_digest,r.provenance,m.input_tokens,m.output_tokens,m.cost_usd
                    FROM research_reservations r LEFT JOIN agent_model_calls m ON r.id=m.id
-                   WHERE r.route=? AND r.price_basis=?""", ledger.SKEPTIC_ROUTE,
+                   WHERE r.route=? AND r.price_basis=?""", (terms["provider"], terms["model"]),
             ).fetchall()
             _require(len(calls) == 1, "Expected one independent reservation.")
             receipt = calls[0]
             verified = receipt["state"] == "settled"
             if verified:
                 usage = json.loads((home / "usage.json").read_text())
+                if subscription:
+                    _require(receipt["provenance"] == "subscription_estimate", "Missing subscription attribution.")
                 _require(all(receipt[field] == usage[field] for field in ("input_tokens", "output_tokens"))
-                         and receipt["cost_usd"] == 0 and not done["review"]["usage"]["pending_tokens"],
+                         and receipt["cost_usd"] == usage.get("estimate_microusd", 0) / 1_000_000
+                         and not done["review"]["usage"]["pending_tokens"],
                          "The profile and local usage must match.")
             else:
                 _require(receipt["state"] == "held" and done["review"]["usage"]["pending_tokens"] == 3264,

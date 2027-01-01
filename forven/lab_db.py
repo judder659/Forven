@@ -32,6 +32,7 @@ from forven.lab_models import (
     LabSignalIntent,
     LabSnapshotManifest,
     LabStrategyRegimeObservation,
+    WORKER_STATUS_META_KEY,
 )
 
 log = logging.getLogger(__name__)
@@ -2434,30 +2435,40 @@ def recover_stale_lab_jobs(*, worker_timeout_seconds: int = 90) -> int:
     with get_lab_db() as conn:
         rows = conn.execute(
             """
-            SELECT id, claimed_by FROM lab_job_queue
+            SELECT id, claimed_by, attempts, heartbeat_at, lease_expires_at, started_at, updated_at FROM lab_job_queue
             WHERE state = ?
               AND (
-                (lease_expires_at IS NOT NULL AND datetime(lease_expires_at) <= datetime(?))
-                OR (heartbeat_at IS NOT NULL AND datetime(heartbeat_at) <= datetime(?))
+                julianday(lease_expires_at) <= julianday(?)
+                OR julianday(heartbeat_at) <= julianday(?)
+                -- Pre-lease queues gained three nullable columns on upgrade.
+                -- Wait a full timeout from the last recorded activity.
+                OR (claimed_by IS NULL AND heartbeat_at IS NULL AND lease_expires_at IS NULL
+                    AND NULLIF(MAX(COALESCE(julianday(updated_at),0), COALESCE(julianday(started_at),0),
+                                   COALESCE(julianday(created_at),0)),0) <= julianday(?))
               )
             """,
-            (LabJobState.RUNNING.value, now_iso, heartbeat_cutoff),
+            (LabJobState.RUNNING.value, now_iso, heartbeat_cutoff, heartbeat_cutoff),
         ).fetchall()
-        job_ids = [str(row["id"]) for row in rows]
-        if not job_ids:
-            return 0
-        placeholders = ",".join("?" for _ in job_ids)
-        _execute_lab_write(
-            conn,
-            f"""
-            UPDATE lab_job_queue
-            SET state = ?, updated_at = ?, claimed_by = NULL, heartbeat_at = NULL,
-                lease_expires_at = NULL, started_at = NULL
-            WHERE id IN ({placeholders})
-            """,
-            (LabJobState.QUEUED.value, now_iso, *job_ids),
-        )
-    for row in rows:
+        recovered = []
+        for row in rows:
+            # A heartbeat or completion may have committed after our read.
+            # Only requeue the exact expired claim observed in this sweep.
+            changed = _execute_lab_write(
+                conn,
+                """
+                UPDATE lab_job_queue
+                SET state = ?, updated_at = ?, claimed_by = NULL, heartbeat_at = NULL,
+                    lease_expires_at = NULL, started_at = NULL
+                WHERE id = ? AND state = ? AND claimed_by IS ? AND attempts IS ?
+                  AND heartbeat_at IS ? AND lease_expires_at IS ? AND started_at IS ? AND updated_at IS ?
+                """,
+                (LabJobState.QUEUED.value, now_iso, row["id"], LabJobState.RUNNING.value,
+                 row["claimed_by"], row["attempts"], row["heartbeat_at"], row["lease_expires_at"],
+                 row["started_at"], row["updated_at"]),
+            )
+            if changed.rowcount:
+                recovered.append(row)
+    for row in recovered:
         append_lab_job_event(
             str(row["id"]),
             "requeued_stale",
@@ -2466,7 +2477,7 @@ def recover_stale_lab_jobs(*, worker_timeout_seconds: int = 90) -> int:
                 "recovered_at": now_iso,
             },
         )
-    return len(job_ids)
+    return len(recovered)
 
 
 _CLAIM_MAX_RETRIES = 5
@@ -2573,43 +2584,55 @@ def _claim_next_lab_job_inner(
     return _row_to_job_model(updated)
 
 
+def _lab_claim_guard(job_id: str, claim: LabJobQueueRow | None) -> tuple[str, tuple[Any, ...]]:
+    """Fence updates from a previous attempt, even when a worker ID is reused."""
+    if claim is None:
+        return "", ()
+    if claim.id != job_id:
+        raise ValueError("Lab job claim does not match the requested job")
+    return (
+        " AND state=? AND claimed_by IS ? AND attempts=? AND started_at IS ?",
+        (claim.state.value, claim.claimed_by, claim.attempts, claim.started_at),
+    )
+
+
 def heartbeat_lab_job(
     job_id: str,
     *,
     worker_id: str,
     lease_seconds: int = 90,
     progress_json: dict[str, Any] | None = None,
+    expected_claim: LabJobQueueRow | None = None,
 ) -> LabJobQueueRow | None:
     _ensure_lab_db_initialized()
     now_iso = _now_iso()
     lease_expires_at = _lease_expires_iso(lease_seconds)
+    guard, identity = _lab_claim_guard(job_id, expected_claim)
     with get_lab_db() as conn:
-        row = conn.execute("SELECT * FROM lab_job_queue WHERE id = ?", (job_id,)).fetchone()
-        if row is None:
-            return None
-        if str(row["claimed_by"] or "") != str(worker_id):
-            raise RuntimeError(f"Lab job {job_id} is not claimed by worker {worker_id}")
-        if progress_json is None:
-            _execute_lab_write(
-                conn,
-                """
-                UPDATE lab_job_queue
-                SET heartbeat_at = ?, lease_expires_at = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (now_iso, lease_expires_at, now_iso, job_id),
-            )
-        else:
-            _execute_lab_write(
-                conn,
-                """
-                UPDATE lab_job_queue
-                SET heartbeat_at = ?, lease_expires_at = ?, updated_at = ?, progress_json = ?
-                WHERE id = ?
-                """,
-                (now_iso, lease_expires_at, now_iso, json.dumps(progress_json), job_id),
-            )
+        changed = _execute_lab_write(
+            conn,
+            f"""UPDATE lab_job_queue
+                SET heartbeat_at=?, lease_expires_at=?, updated_at=?, progress_json=COALESCE(?, progress_json)
+                WHERE id=? AND state='running' AND claimed_by=?{guard}""",
+            (now_iso, lease_expires_at, now_iso, json.dumps(progress_json) if progress_json is not None else None,
+             job_id, worker_id, *identity),
+        )
         updated = conn.execute("SELECT * FROM lab_job_queue WHERE id = ?", (job_id,)).fetchone()
+        if updated is not None and not changed.rowcount:
+            raise RuntimeError(f"Lab job {job_id} is not claimed by worker {worker_id}")
+        if changed.rowcount:
+            # Matrix work posts progress directly, without a separate worker
+            # pulse. Health recovery must see the same live lease as the queue.
+            _execute_lab_write(
+                conn,
+                """UPDATE lab_meta SET value=json_set(value,'$.heartbeat_at',?), updated_at=?
+                   WHERE key=? AND CASE WHEN json_valid(value) THEN
+                     json_extract(value,'$.state')='running'
+                     AND json_extract(value,'$.worker_id')=?
+                     AND json_extract(value,'$.current_job_id')=?
+                   END""",
+                (datetime.now(timezone.utc).timestamp(), now_iso, WORKER_STATUS_META_KEY, worker_id, job_id),
+            )
     return _row_to_job_model(updated)
 
 
@@ -2620,20 +2643,22 @@ def set_lab_job_state(
     error_json: dict[str, Any] | None = None,
     deadletter_reason: str | None = None,
     progress_json: dict[str, Any] | None = None,
+    expected_claim: LabJobQueueRow | None = None,
 ) -> LabJobQueueRow | None:
     _ensure_lab_db_initialized()
     now_iso = _now_iso()
     completed_at = now_iso if state in {LabJobState.SUCCEEDED, LabJobState.FAILED, LabJobState.DEADLETTER} else None
+    guard, identity = _lab_claim_guard(job_id, expected_claim)
     with get_lab_db() as conn:
-        _execute_lab_write(
+        changed = _execute_lab_write(
             conn,
-            """
+            f"""
             UPDATE lab_job_queue
             SET state = ?, updated_at = ?, completed_at = COALESCE(?, completed_at),
                 error_json = ?, deadletter_reason = ?, claimed_by = NULL,
                 heartbeat_at = NULL, lease_expires_at = NULL,
                 progress_json = COALESCE(?, progress_json)
-            WHERE id = ?
+            WHERE id = ?{guard}
             """,
             (
                 state.value,
@@ -2643,8 +2668,11 @@ def set_lab_job_state(
                 deadletter_reason,
                 (json.dumps(progress_json) if progress_json is not None else None),
                 job_id,
+                *identity,
             ),
         )
+        if not changed.rowcount:
+            return None
         row = conn.execute("SELECT * FROM lab_job_queue WHERE id = ?", (job_id,)).fetchone()
     if row is None:
         return None

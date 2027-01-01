@@ -29,7 +29,7 @@ export function runStatusLabel(status: string): string {
 export const label = (name: string) => name.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase());
 export const sourceLabel = (source: MissionSource) => source === 'synthetic' ? 'Synthetic demo' : source === 'local' ? 'Local data' : 'Unknown data';
 export const subjectLabel = (mission: ResearchMission) =>
-	mission.subject === 'setting' ? 'Settings replay' : sourceLabel(mission.source);
+	mission.subject === 'portfolio' ? 'Paper portfolio' : mission.subject === 'setting' ? 'Settings replay' : sourceLabel(mission.source);
 
 /** Each verified FIFO pair replays the same jobs in order. Compare the time
  * from the start of the replay, since the admission clock can move. */

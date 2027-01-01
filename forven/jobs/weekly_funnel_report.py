@@ -16,6 +16,8 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from forven.evidence_quality import paper_exit_ok_sql
+
 log = logging.getLogger("forven.jobs.weekly_funnel_report")
 
 DEFAULT_DAYS = 7
@@ -63,10 +65,11 @@ def build_funnel_report(conn: Any, days: int = DEFAULT_DAYS) -> dict[str, Any]:
     reached_live = _reached(_LIVE_STAGES)
     paper_now = _count(conn, f"SELECT COUNT(*) FROM strategies WHERE stage IN ({paper_marks})", _PAPER_STAGES)
     live_now = _count(conn, f"SELECT COUNT(*) FROM strategies WHERE stage IN ({live_marks})", _LIVE_STAGES)
+    valid_exit = paper_exit_ok_sql(joined=True)
     forward_trades = _count(
         conn,
         f"SELECT COUNT(*) FROM trades t JOIN strategies s ON s.id = t.strategy_id "
-        f"WHERE t.status = 'CLOSED' AND t.closed_at >= ? AND s.stage IN ({paper_marks})",
+        f"WHERE t.status = 'CLOSED' AND t.closed_at >= ? AND ({valid_exit}) AND s.stage IN ({paper_marks})",
         (since, *_PAPER_STAGES),
     )
     oldest_entry = (now - timedelta(days=LIVE_READY_MIN_DAYS)).isoformat()
@@ -74,7 +77,7 @@ def build_funnel_report(conn: Any, days: int = DEFAULT_DAYS) -> dict[str, Any]:
         f"""
         SELECT s.id, COUNT(t.id) AS trades
         FROM strategies s JOIN trades t ON t.strategy_id = s.id AND t.status = 'CLOSED'
-        WHERE s.stage IN ({paper_marks})
+        WHERE s.stage IN ({paper_marks}) AND ({valid_exit})
           AND COALESCE(s.stage_changed_at, s.created_at) <= ?
         GROUP BY s.id
         HAVING COUNT(t.id) >= ?

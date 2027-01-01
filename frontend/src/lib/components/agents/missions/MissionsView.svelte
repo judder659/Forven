@@ -3,11 +3,15 @@
 	import { listResearchMissions, MISSION_STATES, type MissionPage, type MissionState, type ResearchMission } from '$lib/api/researchMissions';
 	import { createPoller } from '$lib/utils/polling';
 	import MissionWorkspace from './MissionWorkspace.svelte';
+	import ResearchCoordination from './ResearchCoordination.svelte';
+	import ShadowCoordination from './ShadowCoordination.svelte';
 	import { accessDenied, label, missionHref, readError, stateStyle, subjectLabel } from './display';
 
 	export let missionId: string | null;
 
 	let workspace: MissionWorkspace | undefined;
+	let shadow: ShadowCoordination | undefined;
+	let pilot: ResearchCoordination | undefined;
 	let page: MissionPage | null = null;
 	let state: MissionState | '' = '';
 	let cursors: (string | null)[] = [null];
@@ -86,11 +90,11 @@
 	}
 
 	export async function refresh() {
-		await Promise.all([load(), workspace?.refresh()]);
+		await Promise.all([load(), workspace?.refresh(), shadow?.refresh(), pilot?.refresh()]);
 	}
 
 	export function hasChanges() {
-		return workspace?.hasChanges() ?? false;
+		return !!workspace?.hasChanges() || !!pilot?.hasChanges();
 	}
 
 	onMount(() => {
@@ -110,6 +114,11 @@
 <svelte:document on:visibilitychange={refocus} />
 
 <section class="grid min-w-0 gap-3 text-[13px] leading-relaxed text-sc-ink2 [overflow-wrap:anywhere]" aria-label="Research missions" data-testid="research-missions">
+	{#if missionId === null}
+		<slot canCreate={!!page?.enabled && !issue} hasHistory={!!page?.items.length || !!state || cursors.length > 1} />
+	{:else}
+		<a class="w-fit text-[13px] text-[#8dbfff] hover:underline" href={missionHref()}>← Mission control</a>
+	{/if}
 	{#if issue}
 		<div class="flex flex-wrap items-baseline gap-2 rounded-md border border-[#e7b24a]/40 px-4 py-3 text-[#e7b24a]" role="alert">
 			<p>{issue}{page ? ' Showing the last saved view.' : ''}</p>
@@ -117,61 +126,60 @@
 		</div>
 	{/if}
 	{#if page}
-		{#if !page.enabled}
-			<div class="rounded-md border border-sc-line2 bg-sc-panel px-4 py-3" role="status">
-				<h2 class="font-semibold text-sc-ink">New work is unavailable</h2>
-				<p>{page.disabled_reason || 'New missions cannot start on this profile.'} Saved history remains available.</p>
-			</div>
+		{@const historyOnly = !page.enabled && missionId === null}
+		{#if page.enabled && page.capability.coordination_policy === true && !issue}
+			<ResearchCoordination bind:this={pilot} onDenied={rejectAccess} onChanged={() => void load()} />
 		{/if}
-
-		<div class="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(15rem,28%)_minmax(0,1fr)]">
-			<aside class="terminal-card min-w-0 {missionId !== null ? 'hidden lg:block' : ''}" aria-label="Mission history">
-				<header class="grid gap-3 p-3">
-					<div class="flex flex-wrap items-center justify-between gap-2">
-						<h2 class="text-[15px] font-semibold text-sc-ink">Missions</h2>
-						{#if page.enabled && missionId !== null}<a class="terminal-button" href={missionHref()}>New mission</a>{/if}
-					</div>
-					<select class="terminal-select" aria-label="Filter missions by state" disabled={loading} value={state}
-						on:change={event => {
-							const next = event.currentTarget.value as MissionState | '';
-							event.currentTarget.value = state;
-							void load([null], next);
-						}}>
-						<option value="">All states</option>
-						{#each MISSION_STATES as item}<option value={item}>{label(item)}</option>{/each}
-					</select>
-				</header>
-				<nav class="max-h-52 overflow-y-auto border-y border-sc-line lg:max-h-[65vh]" aria-label="Saved missions" aria-busy={loading}>
-					{#each page.items as item (item.id)}
-						{@const marker = reviewMarker(item)}
-						<a class="grid gap-1.5 border-b border-sc-line p-3 last:border-b-0 hover:bg-sc-hover focus-visible:-outline-offset-2 {item.id === missionId ? 'bg-sc-raise' : ''}"
-							href={missionHref(item.id)} aria-current={item.id === missionId ? 'page' : undefined}>
-							<span class="line-clamp-2 font-medium text-sc-ink">{item.objective}</span>
-							<span class="flex flex-wrap items-center gap-1.5 text-xs text-sc-ink3">
-								<span class="rounded-full border px-2 py-px {stateStyle(item.state)}">{label(item.state)}</span>
-								{subjectLabel(item)} · v{item.version}
-							</span>
-							{#if marker}
-								<span class="min-w-0 text-xs {marker.attention ? 'text-[#e7b24a]' : 'text-sc-ink3'}">{marker.text}</span>
-							{/if}
-							<span class="font-plex-mono text-[11px] text-sc-ink3">{item.id}</span>
-						</a>
-					{:else}
-						<p class="px-3 py-4">{state ? 'No missions in this state.' : 'No saved missions yet.'}</p>
-					{/each}
-				</nav>
-				{#if cursors.length > 1 || page.next_cursor}
-					<div class="flex flex-wrap items-center justify-between gap-2 p-3">
-						<button class="terminal-button" type="button" disabled={loading || cursors.length < 2} on:click={() => void load(cursors.slice(0, -1))}>Previous</button>
-						<button class="terminal-button" type="button" disabled={loading || !page.next_cursor} on:click={() => page?.next_cursor && void load([...cursors, page.next_cursor])}>Next</button>
-					</div>
-				{/if}
-			</aside>
-
-			<div class="grid min-w-0 gap-3">
-				{#if missionId !== null}
-					<a class="min-h-9 justify-self-start text-sc-accent hover:underline lg:hidden" href={missionHref()}>← All missions</a>
-				{/if}
+		{#if page.enabled && page.capability.coordination_shadow === true && !issue}
+			<ShadowCoordination bind:this={shadow} onDenied={rejectAccess} />
+		{/if}
+		<div id="paper-workspace" tabindex="-1" class="grid min-w-0 scroll-mt-24 items-start gap-4 focus:outline-none"
+			class:split={!historyOnly}>
+			{#if !historyOnly || page.items.length || state || cursors.length > 1}
+				<aside class="terminal-card min-w-0 {missionId !== null ? 'hidden lg:block' : ''}" aria-label="Mission history">
+					<header class="grid gap-3 p-3">
+						<div class="flex flex-wrap items-center justify-between gap-2">
+							<h2 class="text-[15px] font-semibold text-sc-ink">{historyOnly ? 'Saved paper missions' : 'Paper missions'}</h2>
+							{#if page.enabled && missionId !== null}<a class="terminal-button" href={missionHref() + '#mission-form-title'}>New mission</a>{/if}
+						</div>
+						<select class="terminal-select" aria-label="Filter missions by state" disabled={loading} value={state}
+							on:change={event => {
+								const next = event.currentTarget.value as MissionState | '';
+								event.currentTarget.value = state;
+								void load([null], next);
+							}}>
+							<option value="">All states</option>
+							{#each MISSION_STATES as item}<option value={item}>{label(item)}</option>{/each}
+						</select>
+					</header>
+					<nav class="max-h-52 overflow-y-auto border-y border-sc-line lg:max-h-[65vh]" aria-label="Saved missions" aria-busy={loading}>
+						{#each page.items as item (item.id)}
+							{@const marker = reviewMarker(item)}
+							<a class="grid gap-1.5 border-b border-sc-line p-3 last:border-b-0 hover:bg-sc-hover focus-visible:-outline-offset-2 {item.id === missionId ? 'bg-sc-raise' : ''}"
+								href={missionHref(item.id)} aria-current={item.id === missionId ? 'page' : undefined}>
+								<span class="line-clamp-2 font-medium text-sc-ink">{item.objective}</span>
+								<span class="flex flex-wrap items-center gap-1.5 text-xs text-sc-ink3">
+									<span class="rounded-full border px-2 py-px {stateStyle(item.state)}">{label(item.state)}</span>
+									{subjectLabel(item)} · v{item.version}{#if item.initiator} · {label(item.initiator)}{/if}
+								</span>
+								{#if marker}
+									<span class="min-w-0 text-xs {marker.attention ? 'text-[#e7b24a]' : 'text-sc-ink3'}">{marker.text}</span>
+								{/if}
+								<span class="font-plex-mono text-[11px] text-sc-ink3">{item.id}</span>
+							</a>
+						{:else}
+							<p class="px-3 py-4">{state ? 'No missions in this state.' : 'No saved missions yet.'}</p>
+						{/each}
+					</nav>
+					{#if cursors.length > 1 || page.next_cursor}
+						<div class="flex flex-wrap items-center justify-between gap-2 p-3">
+							<button class="terminal-button" type="button" disabled={loading || cursors.length < 2} on:click={() => void load(cursors.slice(0, -1))}>Previous</button>
+							<button class="terminal-button" type="button" disabled={loading || !page.next_cursor} on:click={() => page?.next_cursor && void load([...cursors, page.next_cursor])}>Next</button>
+						</div>
+					{/if}
+				</aside>
+			{/if}
+			<div class="grid min-w-0 gap-3 empty:hidden">
 				{#key missionId}
 					<MissionWorkspace bind:this={workspace} {missionId} enabled={page.enabled} capability={page.capability}
 						stale={!!issue} onDenied={rejectAccess} onChanged={() => void load()} />
@@ -182,3 +190,9 @@
 		<p role="status">Reading missions…</p>
 	{/if}
 </section>
+
+<style>
+	@media (min-width: 1024px) {
+		.split { grid-template-columns: minmax(15rem,28%) minmax(0,1fr); }
+	}
+</style>

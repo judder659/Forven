@@ -60,12 +60,12 @@ export const metrics = {
 export type Metric = keyof typeof metrics;
 
 export function strategyValue(row: DeskRow, metric: Metric): number | null {
-	const { perf, stats } = row;
+	const { perf, stats } = row.display ?? row;
 	const uncertain = row.openPnl === null || incompletePosition(row);
 	if (metric === 'open') return !row.legs.length || uncertain ? null : row.openPnl;
-	if (stats.historyGap) return null;
-	if (metric === 'trades') return perf.trades;
-	if (stats.coverage) return null;
+	if (row.stats.historyGap) return null;
+	if (metric === 'trades') return row.stats.n;
+	if (row.stats.coverage && !row.display) return null;
 	switch (metric) {
 		case 'total': return uncertain ? null : perf.total;
 		case 'win': return perf.winRate;
@@ -74,7 +74,9 @@ export function strategyValue(row: DeskRow, metric: Metric): number | null {
 	}
 }
 
-export function rankedRows(rows: DeskRow[], metric: Metric | '', descending: boolean): DeskRow[] {
+export function rankedRows(
+	rows: DeskRow[], metric: Metric | '', descending: boolean,
+): DeskRow[] {
 	if (!metric) return rows;
 	return [...rows].sort((a, b) => {
 		const left = strategyValue(a, metric);

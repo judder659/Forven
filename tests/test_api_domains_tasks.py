@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 import pytest
@@ -47,6 +49,47 @@ def test_get_agent_tasks_merges_agent_and_global_rows(forven_db):
     assert len(payload) == 2
     assert payload[0]["source"] == "agent_tasks"
     assert payload[1]["source"] == "tasks"
+
+
+def test_queue_metadata_matches_the_public_fields_without_reading_agent_payloads(forven_db, monkeypatch):
+    now = datetime.now(timezone.utc).isoformat()
+    payload = json.dumps({"agent_name": "worker", "details": [{"private": "large task input"}] * 500})
+    with get_db() as conn:
+        conn.execute(
+            """INSERT INTO agent_tasks(agent_id,type,status,priority,created_at,retry_count,input_data)
+               VALUES ('worker','review','failed',8,?,4,?)""",
+            (now, payload),
+        )
+        conn.executemany(
+            """INSERT INTO tasks(type,status,priority,created_at,payload) VALUES (?,?,?,?,?)""",
+            [
+                ("review", "running", 9, now, payload),
+                ("brain_invoke", "done", 10, now, '{"source":"agent_callback"}'),
+                ("brain_invoke", "pending", 7, now, "invalid json"),
+            ],
+        )
+
+    from forven.control_plane.status import _HEARTBEAT_TASK_FIELDS
+
+    expected = [
+        {field: row[field] for field in _HEARTBEAT_TASK_FIELDS if field in row}
+        for row in tasks_domain.get_agent_tasks()
+    ]
+
+    def only_queue_fields(action, table, column, *_):
+        private_agent_columns = {"input_data", "output_data", "audit_log", "title", "description", "error"}
+        if action == sqlite3.SQLITE_READ and table == "agent_tasks" and column in private_agent_columns:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    @contextmanager
+    def metadata_connection():
+        with get_db() as conn:
+            conn.set_authorizer(only_queue_fields)
+            yield conn
+
+    monkeypatch.setattr(tasks_domain, "get_db", metadata_connection)
+    assert tasks_domain.get_agent_tasks(include_details=False) == expected
 
 
 def test_get_agent_tasks_filters_stale_brain_callback_history(forven_db):

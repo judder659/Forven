@@ -1,4 +1,5 @@
 <script lang="ts">
+	import BotWorkspace from '$lib/components/BotWorkspace.svelte';
 	import { onDestroy, onMount } from 'svelte';
 	import { watchReplay } from '$lib/api/botReplayWatch';
 	import {
@@ -33,7 +34,8 @@
 		arena = result;
 		reading = false;
 		if (result.running > 0) return true;
-		if (!arenas.some(a => a.id === result.id)) void load(false);
+		const listed = arenas.find(a => a.id === result.id);
+		if (!listed || listed.running > 0) void load(false);
 		return false;
 	}, message => {
 		reading = false;
@@ -45,7 +47,9 @@
 	$: signalBots = chosen.filter(b => b.bot_type === 'signal');
 	$: unapproved = signalBots.some(b => b.signal_ai_approval ?? b.rule_params?.ai_approval);
 	$: unknownApproval = signalBots.some(b => b.signal_ai_approval == null && !b.rule_params);
-	$: blocked = loading || starting || reading || !!arena?.running || !!readError || !!loadError
+	$: active = !!arena?.running || arenas.some(a => a.running > 0);
+	$: historyLocked = starting || reading || active;
+	$: blocked = loading || starting || reading || active || !!readError || !!loadError
 		|| chosen.length < 2 || chosen.length > 12;
 
 	function fmtPct(v: number | null | undefined): string {
@@ -104,7 +108,9 @@
 			if (disposed || request !== revision) return;
 			bots = fleet;
 			arenas = history;
-			if (arenas.length && selectLatest) open(arenas[0].id);
+			const pending = arenas.find(a => a.running > 0);
+			const next = pending ?? (selectLatest ? arenas[0] : undefined);
+			if (next && (selectLatest || next.id !== selected)) open(next.id);
 		} catch (e) {
 			if (request === revision) loadError = e instanceof Error ? e.message : 'Could not load bots.';
 		} finally {
@@ -123,69 +129,79 @@
 	<title>Bot Arena | Forven</title>
 </svelte:head>
 
-<div class="mx-auto min-w-0 max-w-7xl space-y-5 px-4 py-6 [overflow-wrap:anywhere]">
-	<div class="border-b border-sc-line pb-4">
-		<a href="/bot-factory" class="text-[12px] text-sc-ink3 hover:text-sc-ink">&larr; Bot Factory</a>
-		<h1 class="mt-1 text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Arena</h1>
-		<p class="mt-1 text-xs text-sc-ink3">
-			Replays the bots you pick over the same dates, each on its own coins, and ranks them by return. Nothing is traded. Replays stop where your research holdout begins.
-		</p>
-	</div>
-
-	<div class="rounded-md border border-sc-line bg-sc-panel p-4">
-		<div class="mb-2 font-plex-cond text-[11px] uppercase tracking-[0.08em] text-sc-ink3">Bots</div>
-		{#if loading}
-			<p role="status" class="text-xs text-sc-ink3">Loading bots and comparisons…</p>
-		{:else if loadError}
-			<p role="alert" class="text-xs text-red-400">{loadError} <button class="underline" on:click={() => load()}>Retry</button></p>
-		{:else}
-			<p class="mb-2 text-xs text-sc-ink2">
-				Choose 2 to 12 bots. Each uses its saved costs and daily funding rate. AI provider charges are excluded.
-				{#if bots.length < 2}<a class="underline" href="/bot-factory/editor">Create a bot</a>{/if}
+<BotWorkspace page="bot-arena">
+	<header class="factory-heading">
+		<div>
+			<a href="/bot-factory" class="return-link">&larr; Bot Factory</a>
+			<div class="flex items-center gap-3"><h1>Arena</h1><span class="mode">Replay only</span></div>
+			<p class="mt-1 text-xs text-sc-ink3">
+				Replays the bots you pick over the same dates, each on its own coins, and ranks them by return. Nothing is traded. Replays stop where your research holdout begins.
 			</p>
-			<div class="grid grid-cols-1 gap-1 sm:grid-cols-2 lg:grid-cols-3">
-				{#each bots as b}
-					<label class="flex items-center gap-2 rounded px-2 py-1 text-[12px] text-sc-ink2 hover:bg-sc-raise/50">
-						<input type="checkbox" disabled={starting || (!picked[b.id] && chosen.length >= 12)} bind:checked={picked[b.id]} />
-						<span class="min-w-0 text-sc-ink">{b.name}</span>
-						<span class="text-sc-ink3">{TYPE_LABELS[b.bot_type || 'ai'] ?? b.bot_type} · {b.timeframe}</span>
-					</label>
-				{/each}
-			</div>
-		{/if}
-		<div class="mt-3 flex flex-wrap items-end gap-3">
-			<label class="text-[12px] text-sc-ink2">
-				<span class="mb-1 block font-plex-cond text-[11px] uppercase tracking-[0.08em] text-sc-ink3">Window</span>
-				<select bind:value={days} class="terminal-input w-auto text-[12px]">
-					{#each DAY_CHOICES as d}<option value={d}>Last {d} days</option>{/each}
-				</select>
-			</label>
-			<button
-				class="rounded bg-sc-ink px-3 py-1.5 text-[12px] font-semibold text-sc-panel disabled:opacity-50"
-				on:click={run}
-				disabled={blocked}
-			>
-				{starting ? 'Starting…' : `Run arena (${chosen.length} bot${chosen.length === 1 ? "" : "s"})`}
-			</button>
 		</div>
-		{#if paid}
-			<p class="mt-2 text-xs text-amber-400">{paid} AI bot{paid === 1 ? '' : 's'} selected. Each may make up to 1,000 paid calls per replay.</p>
-		{/if}
-		{#if unapproved}
-			<p class="mt-2 text-xs text-amber-400">Signal replays omit AI approval. Bots that require it will be unranked.</p>
-		{:else if unknownApproval}
-			<p class="mt-2 text-xs text-amber-400">Check the saved signal rules. If a bot requires AI approval, its replay cannot be ranked.</p>
-		{/if}
-		{#if readError}
-			<p role="alert" class="mt-2 text-xs text-red-400">{readError} <button class="underline" on:click={() => open(selected)}>Retry status</button></p>
-		{/if}
-		{#if error}<p role="alert" class="mt-2 text-[12px] text-red-400">{error} Check the run history before retrying.</p>{/if}
-		{#if shiftedNote}<p class="mt-2 text-[12px] text-amber-400">{shiftedNote}</p>{/if}
+	</header>
+
+	<div class="terminal-card setup">
+		<div class="picker">
+			<div class="flex flex-wrap items-center gap-3 mb-2">
+				<h2>Choose bots</h2>
+				{#if !loading && !loadError}<span class="count" role="status">{chosen.length} / 12 selected</span>{/if}
+			</div>
+			{#if loading}
+				<p role="status" class="text-xs text-sc-ink3">Loading bots and comparisons…</p>
+			{:else if loadError}
+				<p role="alert" class="text-xs text-red-400">{loadError} <button class="underline" on:click={() => load()}>Retry</button></p>
+			{:else}
+				<p class="mb-2 text-xs text-sc-ink2">
+					Choose 2 to 12 bots. Each uses its saved costs and daily funding rate. AI provider charges are excluded.
+					{#if bots.length < 2}<a class="underline" href="/bot-factory/editor">Create a bot</a>{/if}
+				</p>
+				<div class="choices">
+					{#each bots as b}
+						<label class:chosen={picked[b.id]}>
+							<input type="checkbox" disabled={starting || (!picked[b.id] && chosen.length >= 12)} bind:checked={picked[b.id]} />
+							<span>{b.name}<small>{TYPE_LABELS[b.bot_type || 'ai'] ?? b.bot_type} · {b.timeframe ?? '—'}</small></span>
+						</label>
+					{/each}
+				</div>
+			{/if}
+		</div>
+		<div class="run">
+			<h2>Replay window</h2>
+			<div class="flex flex-wrap items-end gap-3">
+				<label class="grow">
+					<select bind:value={days} class="terminal-select" aria-label="Window">
+						{#each DAY_CHOICES as d}<option value={d}>Last {d} days</option>{/each}
+					</select>
+				</label>
+				<button
+					class="terminal-button-primary grow"
+					on:click={run}
+					disabled={blocked}
+				>
+					{starting ? 'Starting…' : `Run arena (${chosen.length} bot${chosen.length === 1 ? "" : "s"})`}
+				</button>
+			</div>
+			{#if paid}
+				<p class="mt-2 text-xs text-amber-400">{paid} AI bot{paid === 1 ? '' : 's'} selected. Each may make up to 1,000 paid calls per replay.</p>
+			{/if}
+			{#if unapproved}
+				<p class="mt-2 text-xs text-amber-400">Signal replays omit AI approval. Bots that require it will be unranked.</p>
+			{:else if unknownApproval}
+				<p class="mt-2 text-xs text-amber-400">Check the saved signal rules. If a bot requires AI approval, its replay cannot be ranked.</p>
+			{/if}
+			{#if readError}
+				<p role="alert" class="mt-2 text-xs text-red-400">{readError} <button class="underline" on:click={() => open(selected)}>Retry status</button></p>
+			{/if}
+			{#if error}<p role="alert" class="mt-2 text-[12px] text-red-400">{error} Check the run history before retrying.</p>{/if}
+			{#if shiftedNote}<p class="mt-2 text-[12px] text-amber-400">{shiftedNote}</p>{/if}
+		</div>
 	</div>
 
 	{#if arena}
-		<div class="rounded-md border border-sc-line bg-sc-panel">
-			<div class="flex flex-wrap items-center justify-between gap-2 border-b border-sc-line px-4 py-2 text-[12px] text-sc-ink3">
+		{@const scale = Math.max(0, ...arena.rows.map(row => Math.abs(row.return_pct ?? 0)))}
+		<div class="terminal-card results">
+			<div class="flex flex-wrap items-center gap-3 border-b border-sc-line px-4 py-3 text-[13px] text-sc-ink3">
+				<h2 class="text-sc-ink">Results</h2>
 				<span>{day(arena.window_start)} to {day(arena.window_end)}</span>
 				{#if arena.running}<span>{arena.running} still replaying…</span>{/if}
 			</div>
@@ -213,7 +229,12 @@
 								{#if r.status === 'running'}
 									<td colspan="6" class="text-sc-ink3 max-md:col-span-2">Replaying…</td>
 								{:else}
-									<td data-label="Return" class="font-bold {tone(r.return_pct)}">{fmtPct(r.return_pct)}</td>
+									<td data-label="Return" class="font-bold {tone(r.return_pct)}">
+										{fmtPct(r.return_pct)}
+										{#if r.return_pct != null && scale > 0}
+											<div class="meter" aria-hidden="true"><i class:loss={r.return_pct < 0} style:width={Math.abs(r.return_pct) / scale * 50 + '%'}></i></div>
+										{/if}
+									</td>
 									<td data-label="vs BTC hold" class={tone(r.excess_return_pct)}>{fmtPct(r.excess_return_pct)}</td>
 									<td data-label="BTC hold" class="text-sc-ink3">{fmtPct(r.benchmark_return_pct)}</td>
 									<td data-label="Max drawdown">{r.max_drawdown_pct != null ? `${r.max_drawdown_pct.toFixed(2)}%` : '—'}</td>
@@ -226,14 +247,16 @@
 				</table>
 			</div>
 		</div>
+	{:else if reading}
+		<div class="terminal-card results p-5" role="status">Loading comparison…</div>
 	{/if}
 
 	{#if arenas.length > 1}
 		<div>
-			<div class="mb-1 font-plex-cond text-[11px] uppercase tracking-[0.08em] text-sc-ink3">Arena history</div>
-			<div class="divide-y divide-sc-line rounded-md border border-sc-line">
+			<h2 class="mt-5 mb-3">Arena history</h2>
+			<div class="terminal-card divide-y divide-sc-line overflow-hidden">
 				{#each arenas as a}
-					<button class="flex w-full flex-wrap justify-between gap-x-3 px-3 py-2 text-left text-[12px] hover:bg-sc-raise/50 aria-pressed:bg-sc-raise" disabled={starting || !!arena?.running} aria-pressed={selected === a.id} on:click={() => open(a.id)}>
+					<button class="flex w-full flex-wrap justify-between gap-x-3 px-3 py-2 text-left text-[12px] hover:bg-sc-raise/50 aria-pressed:bg-sc-raise" disabled={historyLocked} aria-pressed={selected === a.id} on:click={() => { if (!historyLocked) open(a.id); }}>
 						<span class="text-sc-ink2">{day(a.window_start)} to {day(a.window_end)}</span>
 						<span class="text-sc-ink3">{a.bots} bots · {day(a.created_at)} {a.created_at?.slice(11, 16)} UTC</span>
 					</button>
@@ -241,9 +264,34 @@
 			</div>
 		</div>
 	{/if}
-</div>
+</BotWorkspace>
 
 <style>
+	.mode, .count { background: #192a42; padding: 3px 8px; border-radius: 6px; font-size: 13px; color: var(--accent); }
+	.setup { display: grid; grid-template-columns: minmax(0,1.8fr) minmax(340px,1fr); }
+	.picker, .run { min-width: 0; padding: 18px; }
+	.picker p, .run p { font-size: 13px; line-height: 1.5; }
+	.picker a { color: var(--accent); }
+	.choices { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,190px),1fr)); gap: 8px; max-height: 325px; overflow-y: auto; }
+	.choices label { display: flex; align-items: center; gap: 10px; padding: 10px; background: #0e1622; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+	.choices .chosen { border-color: var(--accent); background: #182b44; }
+	.choices input { flex: none; width: 16px; height: 16px; }
+	.choices small { display: block; color: var(--muted); margin-top: 2px; font-size: 12px; }
+	.run { border-left: 1px solid var(--line); }
+	.run h2 { margin-bottom: 14px; }
+	.run button { min-height: 37px; }
+	.results { margin-top: 16px; }
+	.results table, .results th { font-size: 13px; }
+	.results td, .results th { padding: 12px; }
+	.meter { width: min(90%,76px); position: relative; background: #26354b; margin-block: 6px; border-radius: 3px; height: 4px; }
+	.meter::after { content: ''; position: absolute; width: 1px; height: 8px; left: 50%; top: -2px; background: #8194ad; }
+	.meter i { display: block; height: 100%; position: absolute; left: 50%; border-radius: 3px; background: currentColor; }
+	.meter i.loss { left: auto; right: 50%; }
+	@container factory (max-width: 795px) {
+		.setup { grid-template-columns: minmax(0,1fr); }
+		.run { border-top: 1px solid var(--line); border-left: 0; }
+		.results td { padding: 4px; }
+	}
 	/* Keep the column headers for assistive technology. Repeat them visually
 	   when each result stacks on a small screen. */
 	@media (max-width: 767px) {

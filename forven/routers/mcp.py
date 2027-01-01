@@ -212,11 +212,18 @@ def delete_server(name: str, expected_updated_at: str | None = None) -> None:
 # Server probes
 # ---------------------------------------------------------------------------
 
-@router.post("/api/mcp/servers/{name}/test")
-async def test_server(name: str) -> dict:
+def _probe_config(name: str, expected_updated_at: str | None) -> mcp_client.MCPServerConfig:
     config = mcp_client.load_server_config(name)
     if config is None:
         raise HTTPException(404, f"server {name!r} not found")
+    if expected_updated_at is not None and expected_updated_at != (config.updated_at or ""):
+        raise HTTPException(409, "This server changed. Review its current settings before connecting.")
+    return config
+
+
+@router.post("/api/mcp/servers/{name}/test")
+async def test_server(name: str, expected_updated_at: str | None = None) -> dict:
+    config = await asyncio.to_thread(_probe_config, name, expected_updated_at)
     try:
         session = await mcp_connect(config)
     except Exception:
@@ -232,10 +239,8 @@ async def test_server(name: str) -> dict:
 
 
 @router.get("/api/mcp/servers/{name}/tools")
-async def list_server_tools(name: str) -> dict:
-    config = mcp_client.load_server_config(name)
-    if config is None:
-        raise HTTPException(404, f"server {name!r} not found")
+async def list_server_tools(name: str, expected_updated_at: str | None = None) -> dict:
+    config = await asyncio.to_thread(_probe_config, name, expected_updated_at)
     try:
         session = await mcp_connect(config)
     except Exception as exc:

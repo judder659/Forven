@@ -19,7 +19,7 @@
   {/each}
   <option value="changed">Only what I changed</option>
 </select>
-<nav aria-label="Settings areas" class="hidden lg:flex overflow-auto lg:w-56 lg:shrink-0 lg:flex-col gap-px p-2 lg:border-r border-sc-line lg:sticky top-6 self-start max-h-[calc(100vh-3rem)]">
+<nav aria-label="Settings areas" class="hidden lg:flex overflow-auto lg:w-52 lg:shrink-0 lg:flex-col gap-1 p-2 lg:sticky top-4 self-start max-h-[calc(100dvh-8rem)]">
   <button
     type="button"
     aria-current={active === 'changed' ? 'page' : undefined}
@@ -48,3 +48,13 @@
     </button>
   {/each}
 </nav>
+
+<style>
+  nav { border: 1px solid #253146; background: #101824; border-radius: 14px; }
+  nav button { border-radius: 8px; padding: 9px 11px; font-size: 13.5px; font-weight: 500; border: none; }
+  nav button:not([aria-current]):hover { background: #192536; }
+  nav button[aria-current] { color: #9ccaff; background: #1d334e; }
+  nav button[data-area=danger] { color: #ff94a1; margin-top: 4px; }
+  nav button[data-area=danger][aria-current] { background: #3b1f2e; }
+  nav button:first-child { display: flex; align-items: center; justify-content: space-between; }
+</style>

@@ -2,6 +2,8 @@
 
 import sqlite3
 
+from forven.research_missions.coordination_schema import install_initiator
+
 
 def install_schema(conn: sqlite3.Connection) -> None:
     # Execute separately. executescript commits any surrounding migration transaction.
@@ -31,6 +33,7 @@ def install_schema(conn: sqlite3.Connection) -> None:
                    AND source='local'))
         )
     """)
+    install_initiator(conn)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mission_deadline ON research_missions(state,deadline)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mission_history ON research_missions(owner,state,sequence)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_mission_candidate ON research_missions(strategy_id,candidate_task_key)")

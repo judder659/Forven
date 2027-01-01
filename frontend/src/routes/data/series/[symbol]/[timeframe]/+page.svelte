@@ -65,6 +65,7 @@
 	let loadedKey = '';
 	const guard = createRequestGuard();
 	const rowsGuard = createRequestGuard();
+	const sparksGuard = createRequestGuard();
 
 	let rows: Loadable<RowsResponse> = loading();
 	let rowsWindow: { start: string; end: string; label: string } | null = null;
@@ -87,19 +88,24 @@
 	onDestroy(() => {
 		guard.cancel();
 		rowsGuard.cancel();
+		sparksGuard.cancel();
 	});
 
 	async function loadDetail(keep: boolean) {
 		const { signal, current } = guard.next();
 		if (!keep) {
+			rowsGuard.cancel();
+			sparksGuard.cancel();
 			detail = loading();
 			rows = loading();
 			notFound = '';
 			sparks = {};
 			month = null;
+			focus = null;
 			rowsWindow = null;
 			rowsOffset = 0;
 			gapsShown = 10;
+			showAllRestatements = false;
 			deleting = false;
 		}
 		try {
@@ -116,7 +122,8 @@
 				notFound = error.message;
 				detail = { status: 'error', data: null, error: error.message, at: Date.now() };
 			} else {
-				detail = await settle(Promise.reject(error), keep ? detail : null);
+				const next = await settle<SeriesDetail>(Promise.reject(error), keep ? detail : null);
+				if (current()) detail = next;
 			}
 		}
 	}
@@ -149,6 +156,7 @@
 
 	// Takes the series explicitly: right after a load, `d` has not caught up yet.
 	async function loadRows(series: SeriesDetail | null = d) {
+		const { signal, current } = rowsGuard.next();
 		if (!series?.last_ts) {
 			rows = { status: 'ready', data: { total: 0, columns: [], rows: [] }, error: '', at: Date.now() };
 			return;
@@ -158,7 +166,6 @@
 			end: series.last_ts,
 			label: 'latest bars',
 		};
-		const { signal, current } = rowsGuard.next();
 		const order = rowsWindow ? 'asc' : 'desc';
 		const next = await settle(getSeriesRows(ref, { start: window.start, end: window.end, limit: ROWS_PAGE, offset: rowsOffset, order }, signal), rows);
 		if (current()) rows = next;
@@ -180,19 +187,20 @@
 	}
 
 	async function loadSparks(series: SeriesDetail) {
+		const { signal, current } = sparksGuard.next();
 		await Promise.all(
 			series.streams.map(async (s) => {
 				try {
 					let values: number[];
 					if (s.stream === 'ohlcv') {
-						const bars = await getSeriesBars({ symbol: series.symbol, timeframe: s.timeframe, venue: s.venue }, { max_points: 80 });
+						const bars = await getSeriesBars({ symbol: series.symbol, timeframe: s.timeframe, venue: s.venue }, { max_points: 80 }, signal);
 						values = bars.bars.map((b) => b.c);
 					} else {
-						const points = await getStreamPoints(s.symbol ?? series.symbol, s.stream, { timeframe: s.timeframe, venue: s.venue, max_points: 80 });
+						const points = await getStreamPoints(s.symbol ?? series.symbol, s.stream, { timeframe: s.timeframe, venue: s.venue, max_points: 80 }, signal);
 						const column = points.columns.find((c) => c !== 'timestamp' && c !== 't') ?? '';
 						values = points.points.map((p) => Number(p[column]));
 					}
-					sparks = { ...sparks, [streamKey(s)]: values };
+					if (current()) sparks = { ...sparks, [streamKey(s)]: values };
 				} catch {
 					// A missing sparkline is not worth an error; the row still shows its state.
 				}
@@ -228,32 +236,41 @@
 
 	// ---- actions
 	async function refresh(mode: 'refresh' | 'repair') {
+		const series = d;
+		if (!series) return;
 		busy = mode;
-		await runAction(mode === 'repair' ? 'Repairing gaps' : 'Refreshing', () => refreshSeries({ series: [keyOf(d!)], mode }), {
-			success: () => `${mode === 'repair' ? 'Repairing gaps in' : 'Refreshing'} ${d!.display_symbol} ${d!.timeframe}. Progress is in Jobs.`,
+		await runAction(mode === 'repair' ? 'Repairing gaps' : 'Refreshing', () => refreshSeries({ series: [keyOf(series)], mode }), {
+			success: () => `${mode === 'repair' ? 'Repairing gaps in' : 'Refreshing'} ${series.display_symbol} ${series.timeframe}. Progress is in Jobs.`,
 		});
 		busy = '';
 	}
 	async function extend() {
+		const series = d;
+		if (!series) return;
 		busy = 'extend';
-		await runAction('Extending history', () => extendHistory({ series: [keyOf(d!)] }), {
-			success: () => `Extending ${d!.display_symbol} ${d!.timeframe} from Binance Vision. Progress is in Jobs.`,
+		await runAction('Extending history', () => extendHistory({ series: [keyOf(series)] }), {
+			success: () => `Extending ${series.display_symbol} ${series.timeframe} from Binance Vision. Progress is in Jobs.`,
 		});
 		busy = '';
 	}
 	async function exportCsv() {
+		const series = d;
+		if (!series) return;
 		busy = 'export';
-		await runAction('Exporting', () => exportSeriesCsv(d!), { success: () => `Exported ${d!.symbol}_${d!.timeframe}.csv`, poke: false });
+		await runAction('Exporting', () => exportSeriesCsv(series), { success: () => `Exported ${series.symbol}_${series.timeframe}.csv`, poke: false });
 		busy = '';
 	}
 	async function setFrozen(frozen: boolean) {
+		const series = d;
+		if (!series) return;
+		const key = refKey;
 		busy = 'freeze';
-		const result = await runAction(frozen ? 'Freezing' : 'Unfreezing', () => freezeSeries({ series: [keyOf(d!)], frozen, reason: frozen ? 'Frozen from the series page' : undefined }), {
-			success: () => (frozen ? `Froze ${d!.display_symbol} ${d!.timeframe}. The collector skips it until you unfreeze it.` : `Unfroze ${d!.display_symbol} ${d!.timeframe}.`),
+		const result = await runAction(frozen ? 'Freezing' : 'Unfreezing', () => freezeSeries({ series: [keyOf(series)], frozen, reason: frozen ? 'Frozen from the series page' : undefined }), {
+			success: () => (frozen ? `Froze ${series.display_symbol} ${series.timeframe}. The collector skips it until you unfreeze it.` : `Unfroze ${series.display_symbol} ${series.timeframe}.`),
 			poke: false,
 		});
 		busy = '';
-		if (result) void loadDetail(true);
+		if (result && key === refKey) void loadDetail(true);
 	}
 	function onDeleted() {
 		void goto(catalogHref());
@@ -269,7 +286,7 @@
 
 <svelte:head><title>{symbol} {timeframe} · Data | Forven</title></svelte:head>
 
-<div class="space-y-3 p-4 pb-24">
+<div class="data-flow space-y-4" data-testid="data-series">
 	<nav aria-label="Breadcrumb" class="flex items-center gap-1.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
 		<a href={catalogHref()} class="hover:text-sc-ink">Catalog</a>
 		<span aria-hidden="true">/</span>
@@ -299,7 +316,7 @@
 				<span class="font-mono text-[15px] text-sc-ink">{d.timeframe}</span>
 				<span class="text-[12px] text-sc-ink2">{streamLabel(d.stream).toLowerCase()}</span>
 				<span class="border px-1.5 py-0.5 text-[10px] {d.venue === 'canonical' ? 'border-sc-line2 text-sc-ink2' : 'border-sky-900 text-sky-300'}" title={VENUE_HELP}>{venueLabel(d.venue, d.source, d.market)}</span>
-				{#if d.venues_available.length > 1}
+				{#if d.venues_available.length > 0}
 					<span class="flex items-center gap-1 text-[10px] text-sc-ink3">also on
 						{#each d.venues_available.filter((v) => v !== d?.venue) as other (other)}
 							<a href={seriesHref({ symbol: d.symbol, timeframe: d.timeframe, stream: d.stream, venue: other })} class="border border-sc-line2 px-1 text-sc-ink2 hover:border-sc-ink hover:text-sc-ink">{venueShort(other)}</a>

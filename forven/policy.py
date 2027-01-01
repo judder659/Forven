@@ -34,6 +34,7 @@ from forven.gauntlet.legitimacy import (
     walk_forward_measurements,
     walk_forward_sample,
 )
+from forven.evidence_quality import PAPER_EXIT_OK_SQL
 from forven.gauntlet.models import REPAIRABLE_VALIDATION_STEPS, ROBUSTNESS_STEP_KEYS, normalize_step_key
 from forven.gauntlet.settings import (
     PARAM_JITTER_DEFAULT_ITERATIONS,
@@ -2161,10 +2162,14 @@ def _check_paper_duration(strategy_id: str) -> tuple:
 # gate from compounding mixed units or promoting on non-parity legacy fills. Requires
 # a paper re-baseline (reset + re-open) so books are kernel-managed; on a non-rebased
 # book this fails CLOSED (too few parity rows -> no promotion), the safe direction.
-_PARITY_PNL_FILTER = f"""
+_OBSERVED_PNL_FILTER = f"""
     AND {PAPER_FORWARD_SQL}
     AND CASE WHEN json_valid(signal_data) THEN json_extract(signal_data, '$.pnl_is_equity_fraction') = 1 ELSE 0 END
 """
+
+# Recency and count projections should skip disputed prices. The risk reader
+# needs to see them so it can distinguish an incomplete stay from a clean one.
+_PARITY_PNL_FILTER = _OBSERVED_PNL_FILTER + f" AND ({PAPER_EXIT_OK_SQL})"
 
 
 def _check_paper_trades(strategy_id: str) -> tuple:
@@ -4998,11 +5003,16 @@ def _forward_ledger(strategy_id: str, rows: list) -> tuple[list[float], bool]:
     A removed basket still traded fractional legs. Count correlated closes
     together even if the operator has since selected just the home market.
     """
+    from forven.evidence_quality import stop_issue
+
     pooled = bool(strategy_container_coins(strategy_id))
     complete = True
     legs = []
     for row in rows:
         sd = result_object(row["signal_data"]) or {}
+        if stop_issue(dict(row), sd):
+            complete = False
+            continue
         weight = multi_coin.recorded_weight(sd, row["asset"] if "asset" in row.keys() else None)
         if weight is None:
             complete = False
@@ -5033,6 +5043,7 @@ def _observed_forward_rows(strategy_id: str, since: str | None) -> list[sqlite3.
     with kv_read_scope() as conn:
         return conn.execute(
             "SELECT id, asset, direction, timeframe, opened_at, closed_at, signal_data, "
+            "entry_price, exit_price, fill_entry_price, fill_exit_price, "
             "COALESCE(net_pnl_pct, pnl_pct) AS pnl_pct FROM trades "
             # Match legacy NULL and empty IDs through both strategy indexes.
             # Keep the planner off the broad status index and preserve the
@@ -5040,7 +5051,7 @@ def _observed_forward_rows(strategy_id: str, since: str | None) -> list[sqlite3.
             "WHERE (strategy_id = ? OR (NULLIF(strategy_id, '') IS NULL AND strategy = ?)) "
             "AND +status = 'CLOSED' "
             "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%'"
-            + _PARITY_PNL_FILTER
+            + _OBSERVED_PNL_FILTER
             + where_since
             + " ORDER BY datetime(closed_at), rowid",
             tuple(params),
@@ -5109,7 +5120,7 @@ def paper_forward_record(
     if observed is None:
         observed, complete = _forward_ledger(strategy_id, _observed_forward_rows(strategy_id, since))
         if not complete:
-            return PaperForwardRecord([], observed, error="Verify paper allocation weights and close times",
+            return PaperForwardRecord([], observed, error="Verify paper allocation weights, close times and exit prices",
                                       unresolved_trades=True)
     if not since:
         # Historical reports explicitly ask for all paper stays.
@@ -5156,8 +5167,7 @@ def paper_forward_record(
             [], observed, confirmation, "Reconcile incomplete or duplicate paper trades", unresolved_trades=True,
         )
     matched = _forward_pnls(strategy_id, [
-        {"asset": trade["asset"], "closed_at": trade["closed_at"], "pnl_pct": trade["net"],
-         "signal_data": trade["signal_data"]}
+        {**trade, "pnl_pct": trade["net"]}
         for trade in sample["rows"]
     ])
     home = tuple(trade for trade in sample["rows"] if str(trade["asset"]).upper() == coins[0])

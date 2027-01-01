@@ -13,9 +13,13 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from filelock import FileLock, Timeout
+
 from forven import netted_costs as netted
 from forven import probation_costs as costs
+from forven import receipt_estimates
 from forven.receipt_archive import NAME, identity, open_archive
+from forven.receipt_recovery import manual_close, recover, split_entry
 
 _HOUR = 3_600_000
 _OVERLAP = 6 * _HOUR
@@ -100,9 +104,9 @@ def _capture(db: sqlite3.Connection, ledger: sqlite3.Connection, since: int | No
     return account
 
 
-def _history(db: sqlite3.Connection, account: str) -> tuple[Rows, Rows, int]:
+def _history(db: sqlite3.Connection, account: str) -> tuple[Rows, Rows, Rows]:
     fills, funding = [], []
-    aggregates = 0
+    aggregates = []
     for kind, raw, checksum in db.execute("SELECT kind,payload,checksum FROM events WHERE account=?", (account,)):
         row = json.loads(raw)
         if checksum != costs._digest([account, kind, row]):
@@ -112,7 +116,7 @@ def _history(db: sqlite3.Connection, account: str) -> tuple[Rows, Rows, int]:
         elif int(row["delta"].get("nSamples") or 1) > 1:
             # Never spread an aggregate across hours. The reconciler independently
             # requires every hourly payment or proof of a flat settlement interval.
-            aggregates += 1
+            aggregates.append(row)
         else:
             funding.append(row)
     return fills, funding, aggregates
@@ -135,7 +139,7 @@ def _leg_fee(trade: dict, leg: str, oid: object, orders: dict[int, Rows]) -> str
 
 
 def _project(ledger: sqlite3.Connection, account: str, fills: Rows, funding: Rows,
-             first: int, last: int) -> list[tuple]:
+             first: int, last: int, aggregates: Rows | None = None) -> tuple[list[tuple], list[tuple]]:
     orders: dict[int, Rows] = defaultdict(list)
     fills_by_asset: dict[str, Rows] = defaultdict(list)
     funding_by_asset: dict[str, Rows] = defaultdict(list)
@@ -147,6 +151,10 @@ def _project(ledger: sqlite3.Connection, account: str, fills: Rows, funding: Row
         fills_by_asset[row["coin"].upper()].append(row)
     for row in funding:
         funding_by_asset[row["delta"]["coin"].upper()].append(row)
+
+    daily_by_asset: dict[str, Rows] = defaultdict(list)
+    for row in aggregates or []:
+        daily_by_asset[row["delta"]["coin"].upper()].append(row)
 
     # Use the same overlap and refusal rules as the regular cost verifier.
     with ledger:
@@ -168,6 +176,7 @@ def _project(ledger: sqlite3.Connection, account: str, fills: Rows, funding: Row
 
     matches = []
     suggestions: Counter[str] = Counter()
+    candidates: dict[str, tuple[str, dict]] = {}
     for asset, book in books.items():
         for trade in book.rows:
             sd = costs._meta(trade)
@@ -185,48 +194,129 @@ def _project(ledger: sqlite3.Connection, account: str, fills: Rows, funding: Row
             candidate = None
             receipt = None
             reason = "missing_account" if not sd.get("netting_account") else "unresolved_order"
-            if costs._reviewable(sd, account):
+            legacy = (entry_fee is not None and exit_fee is not None
+                      and costs.legacy_report_entry(sd, account))
+            if costs._reviewable(sd, account) or legacy:
                 source = costs._cost_source(trade, book, account)
                 peers = costs._overlap(trade, book.candidates(trade), account)
+                if legacy and source:
+                    # Both exact, uniquely claimed order IDs matched the closing
+                    # wallet. Only the in-memory projection gets the proven tag.
+                    source = costs._digest(["archived_entry_orders", source])
+                    trade = {**trade, "signal_data": {**sd, "netting_account": account}}
+                    peers = [trade if p["id"] == trade["id"] else p for p in peers]
                 result = netted.reconcile(trade, peers, fills_by_asset[asset], funding_by_asset[asset])
+                if result.get("reason") == "price_mismatch" and source and not legacy:
+                    projected = [split_entry(peer, orders) for peer in peers]
+                    result = netted.reconcile(split_entry(trade, orders), projected,
+                                              fills_by_asset[asset], funding_by_asset[asset])
+                    if result["ok"]:
+                        result["proof"] = "split_entry_v1"
+                        source = costs.split_source(source, peers)
                 reason = result.get("reason", "missing_source")
                 if source and result["ok"] is True:
                     receipt = json.dumps({"source": source, "costs": result,
                                           "checksum": costs._digest([source, result])})
                     reason = "verified"
             elif (entry_fee is not None and not exit_id and not sd.get("exit_exchange_order_ids")
-                  and not sd.get("netting_account") and trade.get("fill_exit_price")):
+                  and ((not sd.get("netting_account") and trade.get("fill_exit_price"))
+                       or manual_close(sd, account))):
+                if manual_close(sd, account) and trade.get("fill_exit_price") is None:
+                    trade = {**trade, "fill_exit_price": trade.get("exit_price")}
                 # No inference is fed back into the book, even for a unique candidate.
                 possible = {str(r["oid"]) for r in fills_by_asset[asset] if str(r["oid"]) not in claimed
                             and _leg_fee(trade, "exit", r["oid"], orders) is not None}
                 if len(possible) == 1:
                     candidate = possible.pop()
                     suggestions[candidate] += 1
+                    candidates[trade["id"]] = (asset, trade)
             matches.append((account, trade["id"], reason, entry_fee, exit_fee, candidate, receipt))
-    return [(*m[:5], m[5] if suggestions[m[5]] == 1 else None, m[6]) for m in matches]
+    for index, match in enumerate(matches):
+        _, tid, _, entry_fee, _, candidate, _ = match
+        if candidate is None:
+            continue
+        if suggestions[candidate] != 1:
+            matches[index] = (*match[:5], None, None)
+            continue
+        asset, trade = candidates[tid]
+        book = books[asset]
+        peers = costs._overlap(trade, book.candidates(trade), account)
+        result = recover(trade, costs._meta(trade), account, candidate, peers, orders,
+                         fills_by_asset[asset], funding_by_asset[asset] + daily_by_asset[asset], first, last)
+        if result and (source := costs.recovered_source(book.by_id[tid], book, account, candidate)):
+            receipt = json.dumps({"source": source, "costs": result, "checksum": costs._digest([source, result])})
+            fee = _leg_fee(trade, "exit", candidate, orders)
+            matches[index] = (account, tid, "verified_round_trip", entry_fee, fee, None, receipt)
+    estimates = receipt_estimates.project(
+        books, account, orders, funding_by_asset, daily_by_asset, matches, first, last,
+    )
+    return matches, estimates
 
 
 def sync(profile: Path, *, since: int | None = None) -> dict[str, Any]:
     """Capture a complete interval, then rebuild the disposable report index."""
     path = profile.resolve()
+    with FileLock(str(path / NAME) + ".lock", timeout=15):
+        return _sync(path, since)
+
+
+def sync_due() -> dict[str, Any] | None:
+    """One background collector per active profile, shared by all API workers."""
+    from forven.config import FORVEN_HOME
+
+    path = FORVEN_HOME.resolve()
+    if not (path / "forven.db").is_file():
+        return None
+    try:
+        with FileLock(str(path / NAME) + ".lock", timeout=0):
+            return _sync(path, None, automatic=True) or None
+    except Timeout:
+        return None
+
+
+def _sync(path: Path, since: int | None, *, automatic: bool = False) -> dict[str, Any]:
     with closing(sqlite3.connect((path / "forven.db").as_uri() + "?mode=ro", uri=True, timeout=2)) as ledger:
         ledger.execute("PRAGMA query_only=ON")
         ledger.row_factory = sqlite3.Row
+        now = int(time.time() * 1000)
+        if automatic:
+            try:
+                account = identity(ledger)[2]
+            except ValueError:
+                return {}
+            oldest = ledger.execute("""
+                SELECT MIN(unixepoch(opened_at)) FROM trades
+                WHERE execution_type='live' AND status IN ('OPEN','CLOSED')
+                AND json_valid(signal_data) AND json_extract(signal_data,'$.netting')=1
+                AND COALESCE(json_extract(signal_data,'$.netting_account'), ?) = ?
+                AND COALESCE(json_extract(signal_data,'$.paper_test_simulation'),0)=0
+                AND COALESCE(json_extract(signal_data,'$.forced_test_signal'),0)=0
+            """, (account, account)).fetchone()[0]
+            if not oldest or oldest * 1000 > now:
+                return {}
         with closing(open_archive(path / NAME)) as archive:
-            account = _capture(archive, ledger, since, int(time.time() * 1000))
+            if automatic:
+                cursor = archive.execute("SELECT account,until_ms FROM capture").fetchone()
+                if not cursor:
+                    since = (oldest // 86400) * 86400000
+                elif cursor[0] == account and 0 <= now - cursor[1] < 600_000:
+                    return {}
+            account = _capture(archive, ledger, since, now)
             first, last = archive.execute("SELECT since_ms,until_ms FROM capture WHERE account=?", (account,)).fetchone()
             fills, funding, aggregates = _history(archive, account)
-            matches = _project(ledger, account, fills, funding, first, last)
+            matches, estimates = _project(ledger, account, fills, funding, first, last, aggregates)
             if identity(ledger)[2] != account:
                 raise ValueError("Wallet changed during reconciliation.")
             with archive:
                 archive.execute("BEGIN IMMEDIATE")
                 if archive.execute("SELECT until_ms FROM capture WHERE account=?", (account,)).fetchone()[0] != last:
                     raise ValueError("Concurrent capture. Retry reconciliation.")
+                archive.execute("DELETE FROM desk_estimates WHERE account=?", (account,))
+                archive.executemany("INSERT INTO desk_estimates VALUES (?,?,?,?,?)", estimates)
                 archive.execute("DELETE FROM matches WHERE account=?", (account,))
                 archive.executemany("INSERT INTO matches VALUES (?,?,?,?,?,?,?)", matches)
             return {"through": datetime.fromtimestamp(last / 1000, timezone.utc).isoformat(),
-                    "fills": len(fills), "hourly_funding": len(funding), "aggregates_held": aggregates,
+                    "fills": len(fills), "hourly_funding": len(funding), "aggregates_held": len(aggregates),
                     "entry_fees": sum(m[3] is not None for m in matches),
                     "exit_fees": sum(m[4] is not None for m in matches),
                     "candidate_exits": sum(m[5] is not None for m in matches),

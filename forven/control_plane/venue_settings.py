@@ -4,10 +4,44 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from fastapi import HTTPException
+from filelock import FileLock, Timeout
+
+from forven.venue_activity import parse_testnet_choice
+
+
+@contextmanager
+def wallet_route_lock(home: Path, *, section: str = "", payload: dict | None = None) -> Iterator[None]:
+    """Exclude route changes during a reviewed wallet action across API workers.
+
+    Never keep a SQLite writer open over an exchange request. Unrelated risk
+    edits, reconciliation, exits and the kill switch remain available.
+    """
+    if section and section not in ("hyperliquid", "trading-mode") and not (
+        section == "risk" and isinstance(payload, dict) and any(
+            key in payload for key in (
+                "live_books_enabled", "live_equity_include_master",
+                "hyperliquid_long_book_address", "hyperliquid_short_book_address",
+            )
+        )
+    ):
+        yield
+        return
+    lock = FileLock(home / ".wallet-route.lock", timeout=0, mode=0o600)
+    try:
+        lock.acquire()
+    except Timeout as exc:
+        raise HTTPException(409, "Another wallet action is in progress. Refresh and review the account when it finishes.") from exc
+    except OSError as exc:
+        raise HTTPException(503, "Cannot lock the wallet settings. Check the profile permissions.") from exc
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def effective_mode(read_mode: Callable[[], str]) -> str:
@@ -31,6 +65,21 @@ def check_mode_override(requested: str, *, beta: bool) -> None:
 
 def _address(value: object) -> str:
     return str(value or "").strip().lower()
+
+
+def selected_testnet(payload: dict) -> bool | None:
+    """A missing selection must not persist the display default as a routing decision."""
+    selected = None
+    for key in ("use_testnet", "hyperliquid_testnet"):
+        if payload.get(key) is None:
+            continue
+        value = parse_testnet_choice(payload[key])
+        if value is None:
+            raise HTTPException(422, "Select Testnet or Mainnet explicitly. Nothing changed.")
+        if selected is not None and selected != value:
+            raise HTTPException(422, "Conflicting Hyperliquid network selections. Nothing changed.")
+        selected = value
+    return selected
 
 
 def _unconfigured_testnet(
@@ -71,46 +120,50 @@ def _unconfigured_testnet(
 
 def require_clear_route(
     conn: sqlite3.Connection, *, books_only: bool = False,
-    allow_initial_testnet: Callable[[dict], bool] | None = None,
+    allow_setup: Callable[[dict, bool], bool] | None = None,
 ) -> None:
     """Called under the same SQLite writer lock as the subsequent settings change.
 
     A live reservation may have neither a fill nor an order ID. An unrecognised
     execution type must not make a legacy or recovering position disappear.
     """
+    from forven.venue_activity import has_unsettled_exchange_activity
+
     try:
         row = conn.execute("SELECT value FROM kv WHERE key = ?", ("daemon_state",)).fetchone()
         state = json.loads(row[0]) if row is not None else {}
         if not isinstance(state, dict):
             raise ValueError("Invalid daemon recovery state")
-        recovering = state.get("recovery_active") or state.get("recovery_requires_operator")
-        busy = conn.execute(
-            """SELECT 1 FROM (
-                   SELECT execution_type, book FROM trades
-                    WHERE status IN ('OPEN', 'PENDING', 'PENDING_OPEN', 'OPENING', 'SUBMITTED', 'CLOSING')
-                   UNION ALL
-                   SELECT execution_type, book FROM portfolio_positions
-               )
-               WHERE LOWER(TRIM(COALESCE(execution_type, ''))) NOT IN ('paper', 'paper_challenger', 'replay')
-                 AND (? = 0 OR LOWER(TRIM(COALESCE(book, ''))) NOT IN ('', 'main'))
-               LIMIT 1""",
-            (int(books_only),),
-        ).fetchone()
+        recovering = (
+            state.get("recovery_active") or state.get("recovery_requires_operator")
+            or state.get("recovery_discrepancy_count") or state.get("recovery_status") in ("blocked", "checking", "error")
+        )
+        busy = has_unsettled_exchange_activity(conn, books_only=books_only)
     except (sqlite3.Error, ValueError, TypeError, OSError) as exc:
         raise HTTPException(
             503, "Cannot verify open positions. Check database health in Diagnostics and retry. Nothing changed."
         ) from exc
-    if busy or (recovering and not (allow_initial_testnet and allow_initial_testnet(state))):
+    exposed = bool(busy or state.get("recovery_position_count") or state.get("recovery_open_order_count"))
+    if not (recovering or exposed):
+        return
+    if allow_setup and allow_setup(state, exposed):
+        return
+    if state.get("recovery_open_order_count"):
         raise HTTPException(
-            409, "Keep the current account and network while live positions or pending orders need them. "
-            "Review Live Trades and finish reconciliation before changing routing. Nothing changed.",
+            409, "Startup recorded open orders. Verify them on the original account in Live Trades. "
+            "After they clear, restart on that account to recheck orders before changing routing. Nothing changed.",
         )
+    raise HTTPException(
+        409, "Keep the current account and network while live positions or pending orders need them. "
+        "Review Live Trades and finish reconciliation before changing routing. Nothing changed.",
+    )
 
 
 def guard_account_change(
     conn: sqlite3.Connection, before: dict, after: dict, *, key_changed: bool, removing_key: bool,
     derived_signer: bool = False, read_credentials: Callable[[], dict] | None = None,
-    legacy_path: Callable[[], str] | None = None,
+    legacy_path: Callable[[], str] | None = None, selecting_network: bool = False,
+    read_account_scope: Callable[[bool], str | None] | None = None,
 ) -> None:
     # Allow a missing credential to be restored and a signing agent to rotate for
     # the same owner. When the owner is implicit, the signer can be the account.
@@ -118,10 +171,29 @@ def guard_account_change(
     owner_changed = owner != _address(after.get("hyperliquid_wallet"))
     signer_changed = _address(before.get("hyperliquid_api_address")) != _address(after.get("hyperliquid_api_address"))
     network_changed = before.get("hyperliquid_testnet") != after.get("hyperliquid_testnet")
-    if network_changed or owner_changed or removing_key or (not owner and (key_changed or signer_changed)):
-        def first_testnet_key(state: dict) -> bool:
+    if selecting_network or network_changed or owner_changed or removing_key or (not owner and (key_changed or signer_changed)):
+        def setup_preserves_account(state: dict, exposed: bool) -> bool:
+            # An existing Settings wallet takes precedence over the environment.
+            # Let its operator supply only the missing network. This never clears
+            # the hold or permits replacing the wallet, signer or previous route.
+            if (
+                selecting_network and state.get("recovery_network_unconfirmed") is True
+                and state.get("recovery_active") is True and state.get("recovery_requires_operator") is True
+                and (owner or before.get("hyperliquid_has_key") or before.get("hyperliquid_api_address"))
+                and not (owner_changed or signer_changed or key_changed or removing_key)
+            ):
+                testnet = after.get("hyperliquid_testnet") is True
+                network = "testnet" if testnet else "mainnet"
+                prior = state.get("recovery_network")
+                expected = state.get("recovery_account_scope") or state.get("last_reconcile_scope")
+                if exposed or expected:
+                    # A network choice with outstanding orders can only restore
+                    # the independently verified wallet and network together.
+                    return bool(prior == network and expected and read_account_scope
+                                and read_account_scope(testnet) == expected)
+                return prior in (None, network)
             return (
-                key_changed and not removing_key and derived_signer and not owner and not owner_changed
+                not exposed and key_changed and not removing_key and derived_signer and not owner and not owner_changed
                 and not network_changed and after.get("hyperliquid_testnet") is True
                 and not any(before.get(k) for k in (
                     "hyperliquid_has_key", "hyperliquid_api_address", "live_books_enabled",
@@ -131,11 +203,13 @@ def guard_account_change(
                 and _unconfigured_testnet(state, read_credentials, legacy_path)
             )
 
-        require_clear_route(conn, allow_initial_testnet=first_testnet_key)
+        require_clear_route(conn, allow_setup=setup_preserves_account)
 
 
 def guard_book_change(conn: sqlite3.Connection, before: dict, after: dict) -> None:
-    disabled = bool(before.get("live_books_enabled")) and not after.get("live_books_enabled")
+    enabled = bool(after.get("live_books_enabled"))
+    toggled = bool(before.get("live_books_enabled")) != enabled
+    basis_changed = enabled and bool(before.get("live_equity_include_master")) != bool(after.get("live_equity_include_master"))
     addresses = ("hyperliquid_long_book_address", "hyperliquid_short_book_address")
-    if disabled or any(_address(before.get(key)) != _address(after.get(key)) for key in addresses):
+    if toggled or basis_changed or any(_address(before.get(key)) != _address(after.get(key)) for key in addresses):
         require_clear_route(conn, books_only=True)

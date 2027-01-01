@@ -29,6 +29,10 @@ _RESERVE = "Remote backup stopped to preserve free space for the working databas
 
 # Never concatenate a filename, passphrase, configuration value or database
 # content into the SQL. Plaintext pages go only to the anonymous pipe.
+# Read in page order first so the OS can read ahead on a cold database.
+# quick_check walks B-trees in logical order and can otherwise spend most of
+# the backup deadline waiting for random reads. Require its result before
+# completing the encrypted stream, still inside the same read transaction.
 _QUERY = """
 PRAGMA trusted_schema=OFF;
 PRAGMA query_only=ON;
@@ -36,8 +40,8 @@ BEGIN;
 SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table');
 PRAGMA page_size;
 PRAGMA page_count;
-PRAGMA quick_check(1);
 SELECT pgno,hex(data) FROM sqlite_dbpage('main');
+PRAGMA quick_check(1);
 COMMIT;
 """
 
@@ -87,7 +91,6 @@ def _dimensions(stream: BinaryIO) -> tuple[int, int]:
             not 512 <= width <= 65536
             or width & (width - 1)
             or not 0 < count <= 0xFFFFFFFE
-            or stream.readline(64).strip() != b"ok"
         ):
             raise ArchiveError(_INVALID)
         return width, count
@@ -116,7 +119,7 @@ def _blocks(stream: BinaryIO, width: int, count: int) -> Iterator[bytes]:
             block.clear()
     if block:
         yield bytes(block)
-    if stream.read(1):
+    if stream.readline(64).rstrip(b"\r\n") != b"ok" or stream.read(1):
         raise ArchiveError(_INVALID)
 
 

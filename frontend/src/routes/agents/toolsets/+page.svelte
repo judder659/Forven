@@ -35,11 +35,14 @@
 	let loading = false;
 	let clearing = false;
 	let error: string | null = null;
+	let actionError: string | null = null;
 	let actionMessage: string | null = null;
 	let nameFilter = '';
+	let selectedContext = '';
 
 	$: rows = toolsets ? buildRows(toolsets) : [];
 	$: filteredRows = rows.filter((row) => {
+		if (selectedContext && !row.jobs[selectedContext]) return false;
 		const needle = nameFilter.trim().toLowerCase();
 		return !needle || row.tool.name.toLowerCase().includes(needle) || row.summary.toLowerCase().includes(needle);
 	});
@@ -131,26 +134,28 @@
 	async function handleSelectAgent(id: string) {
 		if (id === selectedAgentId) return;
 		selectedAgentId = id;
+		actionError = null;
 		actionMessage = null;
 		await loadToolsets(id);
 	}
 
 	async function clearOverrides() {
-		if (!selectedAgentId || savedOverrides.length === 0) return;
+		if (!selectedAgentId || loading || clearing || savedOverrides.length === 0) return;
+		const agentId = selectedAgentId;
+		const contexts = [...new Set(savedOverrides.map((rule) => rule.context))];
 		clearing = true;
-		error = null;
+		actionError = null;
 		actionMessage = null;
 		try {
-			const contexts = [...new Set(savedOverrides.map((rule) => rule.context))];
 			let deleted = 0;
 			for (const context of contexts) {
-				deleted += (await deleteAgentToolsetOverrides(selectedAgentId, context)).deleted;
+				deleted += (await deleteAgentToolsetOverrides(agentId, context)).deleted;
 			}
-			actionMessage = `Removed ${deleted} saved exception${deleted === 1 ? '' : 's'}. This agent now uses the standard rules.`;
-			await loadToolsets(selectedAgentId);
+			actionMessage = `Removed ${deleted} saved exception${deleted === 1 ? '' : 's'}.`;
 		} catch (err) {
-			error = err instanceof Error ? err.message : String(err);
+			actionError = err instanceof Error ? err.message : String(err);
 		} finally {
+			await loadToolsets(agentId);
 			clearing = false;
 		}
 	}
@@ -160,114 +165,193 @@
 
 <svelte:head><title>What agents can use | Forven</title></svelte:head>
 
-<div class="flex h-full min-h-0 overflow-hidden">
-	<aside class="w-64 border-r border-sc-line bg-sc-panel overflow-y-auto">
-		<header class="px-4 py-4 border-b border-sc-line">
-			<a href={selectedAgentId ? `/agents?agent=${encodeURIComponent(selectedAgentId)}` : '/agents'} class="text-[12px] text-sc-ink3 hover:text-sc-ink">← Agents</a>
-			<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink mt-1">What agents can use</h1>
-		</header>
-		{#if agentsLoading}
-			<div class="px-4 py-3 text-xs text-sc-ink3">Loading agents...</div>
-		{:else if agentsError}
-			<div class="px-4 py-3 text-xs text-red-400">{agentsError}</div>
-		{:else if agents.length === 0}
-			<div class="px-4 py-3 text-xs text-sc-ink3">No agents.</div>
-		{:else}
-			<ul class="divide-y divide-sc-line">
+<div class="toolsets" data-testid="agent-toolsets">
+	<a class="back" href={selectedAgentId ? `/agents?agent=${encodeURIComponent(selectedAgentId)}` : '/agents'}>← Agents</a>
+	<h1>What agents can use</h1>
+	<p>Forven applies safety rules to each job. Nothing that runs on its own can wipe your data.</p>
+
+	{#if agentsLoading}
+		<div role="status">Loading agents…</div>
+	{:else if agentsError}
+		<div role="alert">{agentsError} <button type="button" class="back" on:click={loadAgents}>Retry agents</button></div>
+	{:else if agents.length === 0}
+		<div role="status">No agents.</div>
+	{:else}
+		<div class="layout">
+			<aside>
+				<h2>Agents <span>{agents.length}</span></h2>
 				{#each agents as agent}
-					<li>
-						<button
-							type="button"
-							disabled={loading || clearing}
-							class="w-full text-left px-4 py-2 hover:bg-sc-panel2 transition-colors disabled:opacity-50 disabled:cursor-not-allowed {selectedAgentId === agent.id ? 'bg-sc-panel2 text-sc-ink border-l-2 border-l-sc-ink pl-[14px]' : 'text-sc-ink2'}"
-							on:click={() => void handleSelectAgent(String(agent.id))}
-						>
-							<div class="text-sm">{agent.name || agent.id}</div>
-							<div class="text-[11px] text-sc-ink3 font-mono">{agent.id}</div>
-						</button>
-					</li>
+					<button
+						type="button"
+						disabled={loading || clearing}
+						aria-pressed={selectedAgentId === String(agent.id)}
+						on:click={() => void handleSelectAgent(String(agent.id))}
+					>
+						{agent.name || agent.id}
+						<small>{agent.id}</small>
+					</button>
 				{/each}
-			</ul>
-		{/if}
-	</aside>
-
-	<section class="flex-1 overflow-y-auto p-6 space-y-4">
-		{#if !selectedAgentId}
-			<div class="text-sc-ink3">Select an agent to see its tools.</div>
-		{:else if loading}
-			<div class="text-sc-ink3">Loading tools for {selectedAgent?.name || selectedAgentId}...</div>
-		{:else if error}
-			<div class="border border-red-900 bg-red-500/5 text-red-400 text-xs px-3 py-2">{error}</div>
-		{:else if !toolsets}
-			<div class="text-sc-ink3">No tool data.</div>
-		{:else}
-			<header class="space-y-2">
-				<h2 class="text-[16px] font-semibold text-sc-ink">{selectedAgent?.name || toolsets.agent_id}</h2>
-				<p class="text-xs text-sc-ink3 max-w-3xl">
-					{rows.length} tools. Forven's safety rules decide which ones this agent can use, based on the job it is
-					doing. Nothing that runs on its own can wipe your data.
-				</p>
-				<dl class="grid gap-x-6 gap-y-1 text-[11px] text-sc-ink3 sm:grid-cols-2 max-w-3xl">
-					{#each JOBS as job}
-						<div><dt class="inline text-sc-ink2">{job.label}:</dt> <dd class="inline">{job.help}</dd></div>
-					{/each}
-				</dl>
-			</header>
-
-			{#if actionMessage}<div class="border border-emerald-900 bg-emerald-500/5 text-emerald-400 text-xs px-3 py-2">{actionMessage}</div>{/if}
-
-			{#if savedOverrides.length > 0}
-				<div class="border border-yellow-900 bg-yellow-500/5 px-3 py-2 text-xs text-sc-ink2 space-y-1.5">
-					<div class="flex flex-wrap items-center justify-between gap-2">
-						<span class="text-yellow-400">This agent has {savedOverrides.length} saved exception{savedOverrides.length === 1 ? '' : 's'} to the standard rules. They still apply.</span>
-						<button type="button" class="terminal-button text-[12px] disabled:opacity-40" disabled={clearing} on:click={() => void clearOverrides()}>
-							{clearing ? 'Removing...' : 'Remove exceptions'}
-						</button>
-					</div>
-					<ul class="space-y-0.5">
-						{#each savedOverrides as rule}
-							<li><span class="font-mono">{rule.tool_name}</span>: {rule.enabled ? 'allowed' : 'blocked'} in {jobLabel(rule.context)}</li>
-						{/each}
-					</ul>
-				</div>
-			{/if}
-
-			<div class="flex items-center gap-2 text-xs">
-				<input type="text" id="tool-filter" bind:value={nameFilter} placeholder="Filter tools..." class="terminal-input w-56 !py-1" />
-				<span class="text-sc-ink3">{filteredRows.length} shown</span>
-			</div>
-
-			<div class="overflow-x-auto">
-				<table class="w-full text-xs">
-					<thead class="text-[10px] text-sc-ink3 uppercase tracking-wider">
-						<tr>
-							<th class="text-left px-3 py-2">Tool</th>
+			</aside>
+			<select class="terminal-input" aria-label="Choose agent" value={selectedAgentId} disabled={loading || clearing}
+				on:change={e => void handleSelectAgent(e.currentTarget.value)}>
+				{#each agents as agent}
+					<option value={agent.id}>{agent.name || agent.id}</option>
+				{/each}
+			</select>
+			<section>
+				{#if actionError}<div role="alert">Could not remove every exception. {actionError}</div>{/if}
+				{#if actionMessage}<div role="status" class="border border-emerald-900 bg-emerald-500/5 text-emerald-400 text-xs px-3 py-2">{actionMessage}</div>{/if}
+				{#if !selectedAgentId}
+					<div role="status">Select an agent to see its tools.</div>
+				{:else if loading}
+					<div role="status">Loading tools for {selectedAgent?.name || selectedAgentId}…</div>
+				{:else if error}
+					<div role="alert">{error} <button type="button" class="back" on:click={() => void loadToolsets(selectedAgentId)}>Retry tools</button></div>
+				{:else if !toolsets}
+					<div role="status">No tool data.</div>
+				{:else}
+					<header>
+						<h2>{selectedAgent?.name || toolsets.agent_id} <span>{rows.length} tools</span></h2>
+						<p>Choose a job to show only the tools available for that work.</p>
+						<div class="jobs">
 							{#each JOBS as job}
-								<th class="text-center px-2 py-2 whitespace-nowrap" title={job.help}>{job.label}</th>
+								<button type="button" aria-pressed={selectedContext === job.context}
+									on:click={() => selectedContext = job.context === selectedContext ? '' : job.context}>
+									{job.label}
+									<strong>{rows.filter(row => row.jobs[job.context]).length}</strong>
+									<small>{job.help}</small>
+								</button>
 							{/each}
-						</tr>
-					</thead>
-					<tbody>
-						{#each filteredRows as row}
-							<tr class="border-t border-sc-line">
-								<td class="px-3 py-1.5">
-									<div class="font-mono text-sc-ink">{row.tool.name}</div>
-									{#if row.summary}<div class="text-[11px] text-sc-ink3">{row.summary}</div>{/if}
-								</td>
-								{#each JOBS as job}
-									<td class="px-2 py-1.5 text-center">
-										{#if row.jobs[job.context]}
-											<span class="text-emerald-400" aria-label="Can use">✓</span>
-										{:else}
-											<span class="text-sc-ink4" aria-label="Can't use">–</span>
-										{/if}
-									</td>
+						</div>
+					</header>
+
+					{#if savedOverrides.length > 0}
+						<div class="border border-yellow-900 bg-yellow-500/5 px-3 py-2 text-xs text-sc-ink2 space-y-1.5">
+							<div class="flex flex-wrap items-center justify-between gap-2">
+								<span class="text-yellow-400">This agent has {savedOverrides.length} saved exception{savedOverrides.length === 1 ? '' : 's'} to the standard rules. They still apply.</span>
+								<button type="button" class="terminal-button text-[12px] disabled:opacity-40" disabled={clearing} on:click={() => void clearOverrides()}>
+									{clearing ? 'Removing...' : 'Remove exceptions'}
+								</button>
+							</div>
+							<ul class="space-y-0.5">
+								{#each savedOverrides as rule}
+									<li><span class="font-mono">{rule.tool_name}</span>: {rule.enabled ? 'allowed' : 'blocked'} in {jobLabel(rule.context)}</li>
 								{/each}
-							</tr>
-						{/each}
-					</tbody>
-				</table>
-			</div>
-		{/if}
-	</section>
+							</ul>
+						</div>
+					{/if}
+
+					<div class="matrix">
+						<div class="filters">
+							<input type="search" id="tool-filter" aria-label="Filter tools" bind:value={nameFilter} placeholder="Filter tools..." class="terminal-input" />
+							<span aria-live="polite">{filteredRows.length} shown</span>
+							{#if nameFilter || selectedContext}
+								<button type="button" on:click={() => { nameFilter = ''; selectedContext = ''; }}>Clear filters</button>
+							{/if}
+						</div>
+						{#if filteredRows.length}
+							<table aria-label="Tool availability by job">
+								<thead>
+									<tr>
+										<th>Tool</th>
+										{#each JOBS as job}
+											<th title={job.help}>{job.label}</th>
+										{/each}
+									</tr>
+								</thead>
+								<tbody>
+									{#each filteredRows as row}
+										<tr>
+											<td>
+												<code>{row.tool.name}</code>
+												{#if row.summary}<small>{row.summary}</small>{/if}
+											</td>
+											{#each JOBS as job}
+												<td data-label={job.label}>
+													{#if row.jobs[job.context]}
+														<span class="yes" aria-label="Can use">✓</span>
+													{:else}
+														<span aria-label="Can't use">–</span>
+													{/if}
+												</td>
+											{/each}
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						{:else}
+							<div role="status">{rows.length ? 'No tools match these filters.' : 'No tools available for this agent.'}</div>
+						{/if}
+					</div>
+				{/if}
+			</section>
+		</div>
+	{/if}
 </div>
+
+<style>
+	.toolsets {
+		container: tools / inline-size;
+		--line: #253146;
+		--muted: #a4b5cc;
+		--accent: #8dbfff;
+		max-width: 1440px;
+		margin: auto;
+		padding: clamp(12px,1.65vw,26px) clamp(12px,1.65vw,26px) 36px;
+		color: #e9f1fe;
+		font-size: 14px;
+		font-variant-numeric: tabular-nums;
+		overflow-wrap: anywhere;
+	}
+	.back, .filters button { color: var(--accent); font-size: 13px; }
+	.back:hover, .filters button:hover { text-decoration: underline; }
+	h1 { font-weight: 600; font-size: 24px; letter-spacing: -.65px; margin-top: 7px; }
+	h2 { font-weight: 600; font-size: 17px; }
+	h2 span { display: inline-block; margin-left: 6px; font-weight: 400; }
+	p, h2 span, small, .filters span, [role=status] { font-size: 13px; color: var(--muted); }
+	small { display: block; font-weight: 400; margin-top: 3px; }
+	[role=status], [role=alert] { padding: 18px; }
+	[role=alert] { color: #ff939f; }
+	.layout { display: grid; grid-template-columns: 238px minmax(0,1fr); align-items: start; gap: 16px; margin-top: 18px; }
+	aside, header, .matrix { background: #101824; border-radius: 14px; border: 1px solid var(--line); }
+	aside { padding: 8px; position: sticky; top: 12px; max-height: calc(100dvh - 120px); overflow: auto; }
+	aside h2 { padding: 8px 10px 12px; font-size: 15px; }
+	aside button, .jobs button { display: block; width: 100%; border-radius: 9px; text-align: left; padding: 10px; border: 1px solid transparent; font-weight: 500; }
+	aside small { font-family: monospace; font-size: 12px; }
+	select { display: none; }
+	button:disabled { cursor: wait; opacity: .65; }
+	button[aria-pressed]:hover:not(:disabled) { background: #1b283b; }
+	button[aria-pressed=true] { background: #162b44; border-color: #355a84; color: var(--accent); }
+	section { display: grid; gap: 14px; grid-template-columns: minmax(0,1fr); }
+	header { padding: 16px; }
+	.jobs { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 9px; margin-top: 14px; }
+	.jobs button { display: flex; flex-direction: column; padding: 12px; }
+	.jobs button[aria-pressed=false] { background: #0d1520; border-color: var(--line); }
+	.jobs strong { font-size: 23px; font-weight: 550; margin-top: 4px; }
+	.filters { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 14px; }
+	.terminal-input { font-size: 14px; border-radius: 8px; padding: 8px 10px; min-width: 0; width: min(320px,100%); }
+	table { width: 100%; table-layout: fixed; }
+	th, td { text-align: center; padding: 10px 6px; border-top: 1px solid var(--line); }
+	th { background: #152031; color: #c2cfe2; font-weight: 500; font-size: 13px; }
+	th:first-child, td:first-child { width: 44%; text-align: left; padding-inline: 14px; }
+	code { font-size: 13px; }
+	tbody tr:hover { background: #152031; }
+	td span { display: inline-block; width: 23px; color: var(--muted); }
+	.yes { background: #12312e; border-radius: 6px; color: #5fe3b9; }
+	@container tools (max-width: 965px) {
+		.layout { grid-template-columns: minmax(0,1fr); }
+		aside { display: none; }
+		select.terminal-input { display: block; width: 100%; }
+	}
+	@container tools (max-width: 710px) {
+		.jobs { grid-template-columns: repeat(2,minmax(0,1fr)); }
+		thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+		table, tbody { display: block; }
+		tbody tr { display: grid; padding: 12px; gap: 7px 14px; grid-template-columns: repeat(2,minmax(0,1fr)); border-top: 1px solid var(--line); }
+		td:first-child { grid-column: 1 / -1; width: auto; padding: 0; }
+		td { border: none; padding: 0; }
+		td[data-label] { display: flex; align-items: center; justify-content: space-between; }
+		td[data-label]::before { content: attr(data-label); font-size: 12px; color: var(--muted); }
+		td span { flex-shrink: 0; }
+	}
+</style>

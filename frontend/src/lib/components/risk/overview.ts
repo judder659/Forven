@@ -1,4 +1,4 @@
-import type { ForvenDashboardResponse, ForvenRiskStatus, ForvenTrade } from '$lib/api';
+import type { ForvenDashboardResponse, ForvenRiskStatus, ForvenTrade, ForvenTradesPage } from '$lib/api';
 import type { PilotView } from '$lib/api/pool';
 
 export type Scope = 'paper' | 'live';
@@ -124,6 +124,12 @@ export interface Position {
 	size?: number;
 	stop?: number | null;
 	book?: string;
+}
+
+export function paperPositionRows(result: Pick<ForvenTradesPage, 'trades' | 'total'>): ForvenTrade[] | null {
+	return result.total === result.trades.length && result.trades.every(trade =>
+		['paper', 'paper_challenger'].includes(String(trade.execution_type).toLowerCase())
+	) ? result.trades : null;
 }
 
 export function scopedPositions(scope: Scope, budget: Budget | null, paper: ForvenTrade[] | null): Position[] | null {

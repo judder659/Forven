@@ -2,7 +2,7 @@
 
 USD per 1M tokens, broken into ``in`` (prompt) and ``out`` (completion) rates.
 Numbers are best-effort snapshots of public list prices (last refreshed
-November 2026) — they are *not* guaranteed accurate for billing, only good
+December 2026) — they are *not* guaranteed accurate for billing, only good
 enough for in-app cost surfacing on the diagnostics + task-detail UIs.
 
 Update path: bump entries here and add a fallback for new IDs. Pricing is
@@ -151,6 +151,7 @@ _PRICING: dict[tuple[str, str], tuple[float, float]] = {
     ("anthropic", "claude-3-opus"): (15.00, 75.00),
     ("anthropic", "claude-3-haiku"): (0.25, 1.25),
     # ---- Google Gemini ----
+    ("gemini", "gemini-4-argon"): (2.00, 10.00),
     ("gemini", "gemini-3.7-flash"): (0.75, 3.75),
     ("gemini", "gemini-3.5-flash"): (1.50, 9.00),
     ("gemini", "gemini-3.1-flash-lite"): (0.25, 1.50),
@@ -197,11 +198,16 @@ _PRICING: dict[tuple[str, str], tuple[float, float]] = {
     ("xai", "grok-4.3"): (1.25, 2.50),
     ("xai", "grok-build-0.1"): (1.00, 2.00),
     # ---- Cerebras (hosted open-weights) ----
+    ("cerebras", "inkling-2-small"): (0.19, 1.50),
     ("cerebras", "gpt-oss-120b"): (0.35, 0.75),
     ("cerebras", "qwen-3.8-27b"): (0.99, 1.49),
     ("cerebras", "llama-3.3-70b"): (0.85, 1.20),
     ("cerebras", "llama3.1-8b"): (0.10, 0.10),
     # ---- Together ----
+    ("together", "deepseek-ai/DeepSeek-V4.1-Flash-1214"): (0.24, 0.96),
+    ("together", "stepfun-ai/Step-5"): (1.00, 2.70),
+    ("together", "thinkingmachines/Inkling-2-Small"): (0.30, 1.00),
+    ("together", "meta-models/Muse-Spark-Open-816B-A42B"): (1.25, 4.25),
     ("together", "Qwen/Qwen4-Max"): (1.50, 4.50),
     ("together", "Qwen/Qwen3.8-Flash"): (0.15, 0.47),
     ("together", "moonshotai/Kimi-K3.1-Pro"): (2.00, 10.00),

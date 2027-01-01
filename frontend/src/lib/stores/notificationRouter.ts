@@ -34,6 +34,8 @@ interface TradeSummary {
 
 interface BackendNotification {
 	id?: number;
+	ack_token?: string;
+	notification_scope?: string;
 	event_type?: string;
 	category?: string | null;
 	severity?: string;
@@ -213,6 +215,8 @@ function handleBackendNotification(data: BackendNotification): void {
 		// A critical alert in a safety category gets through a snooze.
 		critical: severity === 'critical' && (category === 'live_order_failure' || category === 'risk_alerts' || category === 'system_critical'),
 		backendId: typeof data.id === 'number' ? data.id : undefined,
+		ackToken: typeof data.ack_token === 'string' ? data.ack_token : undefined,
+		backendScope: typeof data.notification_scope === 'string' ? data.notification_scope : undefined,
 	});
 }
 

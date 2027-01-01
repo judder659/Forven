@@ -3,11 +3,11 @@ import type { LiveFleet, LiveFleetStrategy, LiveStrategyState } from '$lib/api/d
 import type { DeskFill, DeskMode } from '$lib/api/desk';
 import type { PaperTradingSession } from '$lib/api/paper';
 import { humanFamily } from './describe';
-import { num } from './format';
+import { num, parseTs } from './format';
 import { assetOf } from './market';
 import { strategyPerformance, type StrategyPerformance } from './performance';
 import { legMath, legsOf, type Leg, type LegMath } from './position';
-import { checkHistory, expectation, statsFor, type Expectation, type FillHistory, type TradeStats } from './stats';
+import { checkHistory, expectation, reconstructedStats, statsFor, type Expectation, type FillHistory, type TradeStats } from './stats';
 
 export interface DeskRow {
 	session: PaperTradingSession;
@@ -24,6 +24,8 @@ export interface DeskRow {
 	stats: TradeStats;
 	/** Everything since inception: realized plus open, the return, the paper book and the curve. */
 	perf: StrategyPerformance;
+	/** Live display only. Account totals and comparisons use the verified fields above. */
+	display?: NonNullable<ReturnType<typeof reconstructedStats>> & { perf: StrategyPerformance };
 	expectation: Expectation | null;
 }
 
@@ -44,6 +46,22 @@ export const STATE_LABEL: Record<LiveStrategyState, string> = {
 	blocked: 'Blocked',
 	watching: 'Watching',
 };
+
+/** A newer paper wait is evidence for scanner freshness, separate from evaluation time. */
+export function paperSameBarWaitAt(mode: DeskMode, row: DeskRow, fleet: LiveFleet | null, now: number): number | null {
+	const strategy = row.fleet;
+	const session = row.session;
+	if (mode !== 'paper' || fleet?.mode !== 'paper' || (strategy?.state !== 'watching' && strategy?.state !== 'blocked') || row.state !== strategy.state
+		|| session.status !== 'watching' || session.blocked_reason || !Array.isArray(strategy.open_trade_ids)
+		|| strategy.open_trade_ids.length || row.legs.length || session.position || session.positions?.length
+		|| session.pending_open_reconcile || session.pending_close_reconcile) return null;
+	const scan = strategy.last_scan;
+	const checked = typeof scan?.same_bar_wait_checked_at === 'string' ? parseTs(scan.same_bar_wait_checked_at) : null;
+	const evaluated = parseTs(scan?.at);
+	const threshold = num(fleet.stale_after_seconds);
+	return checked !== null && evaluated !== null && checked > evaluated && checked <= now
+		&& threshold !== null && threshold > 0 && now - checked <= threshold * 1000 ? checked : null;
+}
 
 /** A price from the live stream for a symbol, matching "ETH", "ETH/USDT", "ETH-USD"… */
 export function livePrice(prices: Record<string, number>, symbol: string | null | undefined): number | null {
@@ -93,13 +111,13 @@ export function buildRows(input: {
 	return input.sessions.map((session) => {
 		const sid = strategyIdOf(session);
 		const fleet = fleetById.get(sid) ?? null;
-		const legs = legsOf(session);
-		const mark = livePrice(input.prices, session.symbol) ?? (num(session.current_price) || null);
+		const legs = legsOf(session, input.mode);
+		const mark = session.mode === 'replay' ? num(session.current_price) || null : livePrice(input.prices, session.symbol);
 		const leverage = num(session.leverage) ?? 1;
 		// A multi-coin container's other coins are marked on their own price, never the home coin's.
 		const legMarks = legs.map((leg) =>
 			leg.symbol && assetOf(leg.symbol) !== assetOf(session.symbol)
-				? livePrice(input.prices, leg.symbol) ?? leg.serverMark
+				? (session.mode === 'replay' ? leg.serverMark : livePrice(input.prices, leg.symbol))
 				: mark,
 		);
 		const maths = legs.map((leg, index) => {
@@ -114,16 +132,17 @@ export function buildRows(input: {
 		if (!legs.length && (state === 'in_position' || state === 'exit_blocked')) state = 'watching';
 		// The scanner's current block outranks a quiet refusal history.
 		if (state === 'watching' && session.status === 'blocked' && session.blocked_reason) state = 'blocked';
-		const perf = strategyPerformance({
+		const performanceInput = {
 			mode: input.mode,
 			session,
-			stats,
 			legs,
 			legMath: maths,
 			stageSince: fleet?.live_since ?? null,
 			sliceUsd: input.sliceUsd,
 			now: input.now,
-		});
+		};
+		const perf = strategyPerformance({ ...performanceInput, stats });
+		const sample = input.mode === 'live' ? reconstructedStats(stats) : null;
 		return {
 			session,
 			sid,
@@ -138,6 +157,7 @@ export function buildRows(input: {
 			openPnl: maths.every(math => math !== null) ? maths.reduce((sum, math) => sum + math.pnl, 0) : null,
 			stats,
 			perf,
+			display: sample ? { ...sample, perf: strategyPerformance({ ...performanceInput, stats: sample.stats }) } : undefined,
 			expectation: expectation({
 				backtest: fleet?.backtest_oos,
 				stats,

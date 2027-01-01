@@ -22,8 +22,8 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 DYNAMIC = ("/tasks/123", "/bot-factory/bot-12", "/lab/strategy/S00001", "/integrations/mcp/sample",
-           "/data/series/BTC-USDT/1h?venue=demo")
-UNKNOWN = ("/api/missing", "/_app/missing.js", "/unknown")
+           "/data/series/BTC-USDT/1h?venue=demo", "/brain/decisions/7", "/brain/tasks/32")
+UNKNOWN = ("/api/missing", "/_app/missing.js", "/unknown", "/brain/tasks/0", "/brain/unknown/7")
 
 
 def require(condition: bool, reason: str) -> None:

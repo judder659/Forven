@@ -245,6 +245,23 @@ def test_copy_only_is_idempotent_and_a_job_lock_prevents_overlap(drive: Path, mo
     assert jobs.status(saved["revision"])["state"] == "error"
 
 
+@pytest.mark.parametrize("revision", ["current", "reconfigured"])
+def test_archive_status_returns_the_current_receipt_after_lock_acquisition(
+    drive: Path, monkeypatch: pytest.MonkeyPatch, revision: str,
+) -> None:
+    state.save_json("job.json", {"revision": "current", "state": "running", "verified_files": 0})
+    terminal = {"state": "complete", "verified_files": 2}
+    original_lock = jobs._lock
+
+    def finish_before_lock():
+        state.save_json("job.json", {"revision": revision, **terminal})
+        return original_lock()
+
+    monkeypatch.setattr(jobs, "_lock", finish_before_lock)
+    assert jobs.status("current") == (terminal if revision == "current" else None)
+    assert state.read_json("job.json") == {"revision": revision, **terminal}
+
+
 def test_api_does_not_echo_passphrases_or_touch_remote_on_get(
     drive: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

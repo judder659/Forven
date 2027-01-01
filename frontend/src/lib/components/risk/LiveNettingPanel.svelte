@@ -22,6 +22,9 @@
 	let confirmText = '';
 	let asking = false;
 	let slotsInput = '';
+	let slotsEdited = false;
+	let request = 0;
+	let reading = false;
 	let timer: ReturnType<typeof setInterval> | null = null;
 
 	function message(err: unknown, fallback: string): string {
@@ -30,24 +33,47 @@
 		return fallback;
 	}
 
+	function invalidate(reason: string) {
+		status = null;
+		asking = false;
+		confirmText = '';
+		slotsEdited = false;
+		slotsInput = '';
+		loadError = reason;
+	}
+
 	async function load() {
+		if (busy || reading) return;
+		reading = true;
+		const id = ++request;
 		try {
-			status = await getLiveNetting();
+			const next = await getLiveNetting();
+			if (id !== request) return;
+			status = next;
 			loadError = '';
-			if (!slotsInput) slotsInput = String(status.settings.live_netting_slots_override || '');
+			if (!slotsEdited) slotsInput = String(status.settings.live_netting_slots_override || '');
+			if (!status.enabled) {
+				asking = false;
+				confirmText = '';
+			}
 		} catch (err) {
-			loadError = message(err, 'Could not read the netting engine status.');
+			if (id !== request) return;
+			invalidate(message(err, 'Could not read the netting engine status.'));
+		} finally {
+			reading = false;
 		}
 	}
 
 	async function run(action: () => Promise<NettingStatus>, fallback: string) {
-		if (busy) return;
+		if (busy || !status) return;
+		request++;
 		busy = true;
 		actionError = '';
 		try {
 			status = await action();
 		} catch (err) {
 			actionError = message(err, fallback);
+			invalidate(actionError);
 		} finally {
 			busy = false;
 		}
@@ -67,13 +93,14 @@
 	const resolve = (coin: string, action: NettingResolveAction) =>
 		run(() => resolveLiveNetting(coin, action), 'Could not resolve the difference.');
 
-	function saveSlots() {
+	async function saveSlots() {
 		const value = slotsInput.trim() === '' ? 0 : Number(slotsInput);
 		if (!Number.isInteger(value) || value < 0) {
 			actionError = 'Slots must be a whole number, or empty to let Forven calculate it.';
 			return;
 		}
-		return run(() => updateLiveNettingSettings({ slots_override: value }), 'Could not save the slot count.');
+		await run(() => updateLiveNettingSettings({ slots_override: value }), 'Could not save the slot count.');
+		if (!actionError) slotsEdited = false;
 	}
 
 	function num(value: number | null | undefined, digits = 4): string {
@@ -92,7 +119,7 @@
 	}
 
 	function matches(coin: NettingCoin): boolean {
-		return !coin.mismatch;
+		return Number.isFinite(coin.exchange_units) && !coin.mismatch;
 	}
 
 	onMount(() => {
@@ -100,6 +127,7 @@
 		timer = setInterval(() => void load(), 20000);
 	});
 	onDestroy(() => {
+		request++;
 		if (timer) clearInterval(timer);
 	});
 
@@ -129,7 +157,7 @@
 					? 'border-emerald-900 text-emerald-400'
 					: 'border-sc-line2 text-sc-ink3'}"
 			>
-				{status?.active ? 'ON' : 'OFF'}
+				{!status ? 'Unknown' : status.active ? 'ON' : 'OFF'}
 			</span>
 		</h2>
 		{#if status}
@@ -153,7 +181,7 @@
 	</div>
 
 	{#if loadError}
-		<p class="text-[11px] text-red-400">{loadError}</p>
+		<p class="text-[11px] text-red-400" role="alert">{loadError} <button class="underline" on:click={load}>Retry</button></p>
 	{:else if !status}
 		<p class="text-[11px] text-sc-ink3">Loading…</p>
 	{:else}
@@ -275,6 +303,8 @@
 							class="w-24 border border-sc-line2 bg-transparent px-2 py-1 text-[12px] text-sc-ink"
 							placeholder="auto"
 							inputmode="numeric"
+							disabled={busy}
+							on:input={() => slotsEdited = true}
 							bind:value={slotsInput}
 						/>
 					</label>

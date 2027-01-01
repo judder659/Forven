@@ -71,6 +71,10 @@ def paper_costs_complete(signal: dict, *, trade: dict | None = None) -> bool:
     Historical return studies may have only fractions. A new live review
     also needs the recorded dollars and filled position behind that return.
     """
+    from forven.evidence_quality import stop_issue
+
+    if trade is not None and stop_issue(trade, signal):
+        return False
     source = str(signal.get("source") or "").strip().lower()
     if (any(signal.get(flag) for flag in UNRESOLVED_COST_FLAGS)
             or any(signal.get(flag) for flag in ("partial_of", "partial_closes", "partial_fill",

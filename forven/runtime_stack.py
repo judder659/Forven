@@ -165,15 +165,25 @@ def spawn_supervised_runtime_thread(
 
 def configure_scheduler() -> None:
     """Register application handlers for the API worker and Discord gateway."""
+    from forven import config
     from forven.live_attribution import refresh_daily_summary
     from forven.portfolio.engine_replay import run_pass
-    from forven.runtime_worker import on_research_missions
+    from forven.research_missions import commission_record
+    from forven.research_missions.availability import mainnet_requested
+    from forven.runtime_worker import on_mainnet_brief, on_research_missions
     from forven.scheduler import on_live_attribution, on_live_engine_replay, on_scheduled_backup
     from forven.storage_archive.jobs import after_backup
 
     on_scheduled_backup(after_backup)
     on_live_attribution(refresh_daily_summary)
     on_live_engine_replay(run_pass)
+
+    def verify_mainnet_commission(conn, task, record) -> None:
+        from forven.research_missions.mainnet_creation import verify_active
+
+        verify_active(conn, task, record)
+
+    commission_record.register_mainnet_verifier(verify_mainnet_commission)
 
     def comparison_ready() -> bool:
         # Keep the comparison engine off the API and gateway startup paths.
@@ -186,7 +196,15 @@ def configure_scheduler() -> None:
 
         return not STOPPING.is_set() and process_one()
 
+    def read_brief() -> str:
+        if STOPPING.is_set():
+            return ""
+        from forven.research_missions import mainnet_brief
+
+        return mainnet_brief.current()
+
     on_research_missions(comparison_ready, run_comparison)
+    on_mainnet_brief(read_brief if mainnet_requested(config.FORVEN_HOME) else None)
 
 
 def prepare_runtime() -> None:
@@ -275,6 +293,108 @@ def finish_runtime_shutdown(
         _handoff()
 
 
+def start_research_coordinator(
+    threads: list[threading.Thread], *, start_barrier: threading.Event | None = None, delay: float = 0,
+) -> None:
+    """Optional paper research loop under the existing runtime owner and shutdown drain."""
+    if os.getenv("FORVEN_RESEARCH_RUNTIME") != "1":
+        return
+    try:
+        from forven import config, daemon, db, runtime_worker
+        from forven.research_missions import policy, research_policy, research_runner
+
+        owns_lock = runtime_worker.runtime_lock_guard(config.FORVEN_HOME)
+        if not owns_lock() or not policy.runtime_requested() or not research_policy.enabled():
+            log.warning("Paper research coordinator disabled. Check the profile, launch flags and runtime ownership.")
+            return
+
+        def current() -> bool:
+            return owns_lock() and not STOPPING.is_set()
+
+        async def coordinate() -> None:
+            while current():
+                # Startup recovery owns the first turn. Never clear a hold here.
+                wait = 30
+                try:
+                    state = db.kv_get("daemon_state")
+                    if (isinstance(state, dict) and state.get("recovery_active") is False
+                            and state.get("recovery_status") in ("ok", "resolved", "skipped_no_credentials")
+                            and not daemon._recovery_hold(state)):
+                        # Synchronous on this dedicated thread. No executor work can
+                        # outlive its join and release the lock before the final write.
+                        result = research_runner.runtime_tick(current)
+                        wait = research_runner.INTERVAL
+                        if result == "failed":
+                            log.warning("Paper research check interrupted. Inspect the saved decisions.")
+                except Exception:
+                    # Do not log exception text from records or providers.
+                    log.warning("Paper research check unavailable. Retrying after the ownership check.")
+                await asyncio.sleep(wait)
+
+        threads.append(spawn_supervised_runtime_thread(
+            "research-coordinator", coordinate, initial_delay_seconds=delay, cpu_tier="agents",
+            start_barrier=start_barrier,
+        ))
+    except Exception:
+        # Optional coordination must not stop the scanner or protection loops.
+        log.warning("Could not start the paper research coordinator. Check the runtime and restart.")
+
+
+def start_mainnet_research(
+    threads: list[threading.Thread], *, start_barrier: threading.Event | None = None, delay: float = 0,
+) -> None:
+    """Poll the opt-in mainnet service on a low-priority thread owned by this runtime."""
+    from forven import config
+    from forven.research_missions.availability import mainnet_requested
+
+    def requested() -> bool:
+        return (mainnet_requested(config.FORVEN_HOME)
+                and os.getenv("FORVEN_API_CONTROL_PLANE_ONLY", "0") == "0")
+
+    if not requested():
+        return
+    try:
+        from forven import daemon, runtime_worker
+        from forven.research_missions.mainnet_recovery import mainnet_recovery_ready
+
+        owns_lock = runtime_worker.runtime_lock_guard(config.FORVEN_HOME)
+
+        def owns_runtime() -> bool:
+            return not STOPPING.is_set() and owns_lock() and requested()
+
+        def current() -> bool:
+            return owns_runtime() and mainnet_recovery_ready() and owns_runtime()
+
+        if not owns_runtime():
+            return
+
+        async def coordinate() -> daemon.DaemonLoopDeclined:
+            while owns_runtime():
+                try:
+                    if current():
+                        from forven.research_missions import mainnet
+
+                        # Keep the tick on this thread so handoff waits for its last write.
+                        result = mainnet.tick(current)
+                        if result == "failed":
+                            log.warning("Mainnet research check failed. See Agents → Overview.")
+                        elif result in ("completed", "waiting") and current():
+                            from forven.research_missions import mainnet_discovery
+
+                            await mainnet_discovery.tick(current)
+                except Exception:
+                    log.warning("Mainnet research check unavailable. Retrying after the ownership check.")
+                await asyncio.sleep(60)
+            return daemon.DaemonLoopDeclined("mainnet research ownership or launch settings changed")
+
+        threads.append(spawn_supervised_runtime_thread(
+            "mainnet-research", coordinate, initial_delay_seconds=delay, cpu_tier="agents",
+            start_barrier=start_barrier,
+        ))
+    except Exception:
+        log.warning("Could not start mainnet research. Check the runtime and restart.")
+
+
 def start_runtime_threads(*, where: str = "API") -> list[threading.Thread]:
     """Start scheduler, agent loop, brain loop and data/risk daemon on threads.
 
@@ -321,6 +441,8 @@ def start_runtime_threads(*, where: str = "API") -> list[threading.Thread]:
                 clear_boot_recovery_pending("daemon_unavailable")
             except Exception:
                 log.warning("Could not release boot recovery gate after daemon-start failure", exc_info=True)
+        start_research_coordinator(threads, start_barrier=ready, delay=start_delay)
+        start_mainnet_research(threads, start_barrier=ready, delay=start_delay)
     except BaseException:
         STOPPING.set()
         ready.set()
