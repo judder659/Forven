@@ -53,6 +53,11 @@ def _version(info: os.stat_result) -> tuple:
 
 
 def file_version(path: Path) -> tuple:
+    # Windows can report creation time through lstat and change time through
+    # fstat after a rename. Compare handle metadata on both sides of readback
+    # so we retain both timestamp checks as well as the file identity.
+    if sys.platform == "win32":
+        return readback_version(path)
     return _version(path.lstat())
 
 

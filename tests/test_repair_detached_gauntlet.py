@@ -52,6 +52,7 @@ def snapshot(forven_db: Path, tmp_path: Path) -> Path:
         conn.execute("UPDATE gauntlet_artifacts SET payload_json=? WHERE workflow_id=?", (b"\x00\xff\x80", detached))
         conn.execute("CREATE TABLE unrelated(k TEXT PRIMARY KEY, value BLOB) WITHOUT ROWID")
         conn.execute("INSERT INTO unrelated VALUES('Other ledger', x'0001FF')")
+        conn.execute("CREATE VIEW unrelated_projection AS SELECT value FROM unrelated")
         conn.execute("INSERT INTO kv(key, value) VALUES('secret-field', 'synthetic-private-value')")
     return path
 
@@ -62,7 +63,9 @@ def _tables(path: Path) -> dict[str, list[tuple]]:
         for _, name, kind, _, without_rowid, _ in conn.execute("PRAGMA table_list"):
             if name.startswith("sqlite_") and name != "sqlite_sequence" or kind == "virtual":
                 continue
-            columns = "*" if without_rowid else "rowid,*"
+            # Views expose only their projected columns. Older SQLite versions
+            # can return a synthetic NULL for rowid while newer builds reject it.
+            columns = "*" if kind == "view" or without_rowid else "rowid,*"
             tables[name] = conn.execute(f'SELECT {columns} FROM "{name}" ORDER BY 1').fetchall()
         return tables
 
@@ -70,6 +73,7 @@ def _tables(path: Path) -> dict[str, list[tuple]]:
 def test_cli_roundtrip_preserves_all_rows_and_recovers_the_original_bytes(snapshot: Path) -> None:
     original = _hash(snapshot)
     before = _tables(snapshot)
+    assert before["unrelated_projection"] == [(b"\x00\x01\xff",)]
     inspection = _run("inspect", snapshot)
     assert inspection["detached"]["gauntlet_steps"] >= 1
     assert inspection["detached"]["gauntlet_events"] >= 1

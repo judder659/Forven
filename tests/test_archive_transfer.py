@@ -88,6 +88,18 @@ def _run(saved: dict) -> dict:
     return _wait(revision)
 
 
+def test_file_version_matches_readback_after_rename_and_detects_later_changes(tmp_path: Path) -> None:
+    pending = tmp_path / ".pending"
+    pending.write_bytes(b"archive")
+    published = pending.rename(tmp_path / "result.fva")
+    # Give the file a write time distinct from its creation time on Windows.
+    os.utime(published, (1_700_000_000, 1_700_000_000))
+    baseline = store.readback_version(published)
+    assert store.file_version(published) == baseline
+    os.utime(published, (1_700_000_000, 1_700_000_005))
+    assert store.file_version(published) != baseline
+
+
 def test_only_cold_completed_owned_results_and_closed_scheduled_snapshots(
     drive: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
