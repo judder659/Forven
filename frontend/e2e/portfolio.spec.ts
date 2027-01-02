@@ -390,7 +390,16 @@ test('explains below-minimum signals and keeps the selected cause when opening a
 			incomplete_observations: filtered ? 0 : 1, reasons:{below_minimum:1}, next_cursor:null
 		}});
 	});
-	await page.goto('/risk?scope=live&portfolio=decisions#portfolio');
+	const [decisions] = await Promise.all([
+		page.waitForResponse(response => {
+			const url = new URL(response.url());
+			return url.pathname === '/api/portfolio/decisions'
+				&& url.searchParams.get('mode') === 'observe'
+				&& url.searchParams.get('scope_id') === initial.scope_id;
+		}, { timeout: 15_000 }),
+		page.goto('/risk?scope=live&portfolio=decisions#portfolio')
+	]);
+	expect(decisions.ok()).toBe(true);
 	const checks = page.getByRole('region', {name:'Order minimum checks'});
 	await expect(checks).toContainText('1 of 2 measured requests');
 	await expect(checks).toContainText('No size evidence');
