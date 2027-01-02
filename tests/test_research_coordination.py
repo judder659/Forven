@@ -1,8 +1,11 @@
 """Phase 4 shadow rehearsal through the existing command, ledger and HTTP paths."""
 
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 import sqlite3
+from threading import Event
 
 from fastapi.testclient import TestClient
 import pytest
@@ -97,6 +100,53 @@ def test_worker_completion_replay_and_restart_have_one_stop_and_no_other_writes(
     assert record["spent_microusd"] == record["reserved_microusd"] == record["unresolved_count"] == 0
     assert client.post(REPLAY).json() == client.get(ROOT).json() == result
     assert _snapshot() == before
+
+
+def test_transient_writer_after_claim_does_not_strand_or_repeat_delivery(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    create()
+    claimed, writer_ready = Event(), Event()
+
+    @contextmanager
+    def contend_after_claim(*, timeout_seconds: float) -> Iterator[sqlite3.Connection]:
+        if scalar("SELECT state FROM research_outbox") == "leased":
+            claimed.set()
+            assert writer_ready.wait(3)
+        with db.get_db_immediate(timeout_seconds=timeout_seconds) as conn:
+            yield conn
+
+    monkeypatch.setattr(coordination, "get_db_immediate", contend_after_claim)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        replay = pool.submit(coordination.replay)
+        try:
+            assert claimed.wait(3)
+            with db.get_db_immediate() as writer:
+                assert writer.execute("SELECT attempts FROM research_outbox").fetchone()[0] == 1
+                writer_ready.set()
+                # Hold a real SQLite writer past the old half-second wait.
+                with pytest.raises(TimeoutError):
+                    replay.result(timeout=0.7)
+        finally:
+            writer_ready.set()
+        page = replay.result(timeout=4)
+    assert page["delivered"] == 1 and page["leased"] == page["pending"] == 0
+    assert coordination.replay() == page
+    assert scalar("SELECT attempts FROM research_outbox") == 1
+    assert scalar("SELECT COUNT(*) FROM research_delivery_receipts") == 1
+
+
+def test_writer_outlasting_replay_budget_still_reports_busy_without_claiming(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    create()
+    with monkeypatch.context() as brief, db.get_db_immediate(), pytest.raises(MissionError, match="Profile busy") as busy:
+        brief.setattr(coordination, "_DRAIN_SECONDS", 0.15)
+        coordination.replay()
+    assert busy.value.status == 423
+    assert scalar("SELECT attempts FROM research_outbox") == 0
+    assert scalar("SELECT COUNT(*) FROM research_delivery_receipts") == 0
+    assert coordination.replay()["delivered"] == 1
 
 
 def test_producer_rollback_loses_neither_half(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
