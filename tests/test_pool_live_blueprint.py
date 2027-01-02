@@ -19,6 +19,7 @@ from forven.portfolio.models import identity
 from forven.portfolio.ledger import Conflict
 from tests.pool_private import BUILD
 from tests.pool_pilot import Pilot
+from tests.pool_service import posix_custody
 from tests.test_pool_live_forward import DECLARED, study
 
 
@@ -77,6 +78,7 @@ def inputs(l: Pilot) -> bp.Blueprint:
     )
 
 
+@posix_custody
 def test_offline_derive_scope_and_inputs(
     lab: Pilot, tmp_path: Path, capsys: pytest.CaptureFixture
 ) -> None:
@@ -175,6 +177,7 @@ def test_impossible_scopes_are_rejected_before_registration(lab: Pilot) -> None:
         bp.compile_design(b.model_copy(update={"leverage": 2}), l.trust, BUILD, l.now)
 
 
+@posix_custody
 def test_screen_discloses_only_the_typed_verdict(
     lab: Pilot,
     tmp_path: Path,

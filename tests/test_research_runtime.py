@@ -17,6 +17,7 @@ import pytest
 from forven import api, config, daemon, db, runtime_stack as stack, runtime_worker as pool, scheduler, system_pause
 from forven.research_missions import policy, portfolio, research_pilot as pilot, research_policy as grants, research_runner as runner
 from tests.mission_helpers import scalar
+from tests.socketpair_support import allow_socketpair_connect
 from tests.test_research_policy import FLAGS
 from tests.test_runtime_owner_lifecycle import sterile_boot as sterile_boot
 
@@ -266,6 +267,7 @@ def test_api_fallback_waits_for_recovery_and_releases_owner(
     assert not scalar("SELECT count(*) FROM research_runner_slots")
 
 
+@allow_socketpair_connect()
 def _interrupt_after_dispatch() -> None:
     """Subprocess only. The decision and task commit before the runner can report success."""
     import socket

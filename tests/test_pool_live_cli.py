@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -18,7 +19,7 @@ from forven.exchange.pool_live import (
     supervisor,
 )
 from forven.portfolio.ledger import Conflict
-from tests.pool_private import BUILD
+from tests.pool_private import BUILD, Lab
 from tests.pool_service import Service, copy
 
 
@@ -37,8 +38,12 @@ def sample(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Service:
 
 
 def test_default_and_truncated_command_never_connect(
-    sample: Service, capsys: pytest.CaptureFixture, tmp_path: Path
+    capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(authority, "build_id", lambda: BUILD)
+    monkeypatch.setattr(
+        cli, "tls_client", lambda: pytest.fail("unrequested network access")
+    )
     assert cli.main([]) == 2
     report = json.loads(capsys.readouterr().out)
     assert (
@@ -46,11 +51,49 @@ def test_default_and_truncated_command_never_connect(
         and not report["activation_allowed"]
         and not report["venue_contacted"]
     )
+    with pytest.raises(SystemExit) as error:
+        cli.main(["supervise", "--network", "mainnet"])
+    assert error.value.code == 2
+
+
+def test_check_with_trust_requires_reviewed_packet(
+    sample: Service, capsys: pytest.CaptureFixture, tmp_path: Path
+) -> None:
     assert cli.main(["check", "--trust", str(tmp_path / "trust")]) == 2
     assert json.loads(capsys.readouterr().out)["reason"] == "reviewed_packet_required"
-    with pytest.raises(SystemExit):
-        cli.main(["supervise", "--network", "mainnet"])
     assert not sample.v.posts
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows custody refusal")
+def test_windows_cli_refuses_service_initialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    monkeypatch.setenv("FORVEN_ALLOCATION_MODE", "pool")
+    monkeypatch.setattr(
+        cli, "tls_client", lambda: pytest.fail("unrequested network access")
+    )
+    lab = Lab()
+    trust = tmp_path / "trust.json"
+    trust.write_text(lab.trust.model_dump_json(), encoding="utf-8")
+    root = tmp_path / "signer"
+    anchor = tmp_path / "anchor"
+    args = [
+        "init",
+        "--role",
+        "signer",
+        "--root",
+        str(root),
+        "--anchor",
+        str(anchor),
+        "--trust",
+        str(trust),
+    ]
+    assert cli.main(args) == 2
+    result = capsys.readouterr()
+    assert not result.out
+    report = json.loads(result.err)
+    assert report["status"] == "blocked" and report["activation_allowed"] is False
+    assert not root.exists() and not anchor.exists()
 
 
 def test_public_only_bootstrap_and_irreversible_init(
@@ -191,15 +234,19 @@ def test_bound_command_via_local_operator(sample: Service, tmp_path: Path) -> No
     assert not l.v.posts
 
 
-def test_no_credential_echo_and_new_public_record(
-    tmp_path: Path, sample: Service, capsys: pytest.CaptureFixture
+def test_no_credential_echo(
+    tmp_path: Path, capsys: pytest.CaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(authority, "build_id", lambda: BUILD)
     path = tmp_path / "malformed"
     path.write_text('{"unknown":"restricted-value"}')
     assert cli.main(["check", "--trust", str(path)]) == 2
     result = capsys.readouterr()
     assert "restricted-value" not in result.out + result.err
-    assert "unverified_input" in result.out
+    assert "unverified_input" in result.out + result.err
+
+
+def test_local_interlock_prefers_halt(sample: Service) -> None:
     assert supervisor.interlock(sample.vault.root) == "running"
     (sample.vault.root / "REDUCE_ONLY").touch()
     assert supervisor.interlock(sample.vault.root) == "reduce_only"

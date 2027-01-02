@@ -1,11 +1,15 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { snapshot } from './pilotFixture';
 import { validPilot, watchPilot, type PilotState } from '$lib/stores/pilot';
-import { nextAction, position, protection } from '$lib/components/portfolio/pilotDisplay';
+import { explain, nextAction, position, protection } from '$lib/components/portfolio/pilotDisplay';
 
 afterEach(()=>vi.useRealTimers());
 
 describe('Authenticated portfolio status',()=>{
+	it('explains why the signed report is unavailable on an unsupported host',()=>{
+		expect(explain('unsupported_service_host')).toContain('POSIX host');
+	});
+
 	it('exposes only verified balances within a bounded interval',()=>{
 		const s=snapshot(Date.now());
 		expect(validPilot(s)).toBe(true);

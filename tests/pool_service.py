@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from pathlib import Path
+import os
 import sqlite3
 import shutil
 import json
@@ -18,6 +19,9 @@ from forven.exchange.pool_live import (
 )
 from tests.pool_pilot import Pilot
 from tests.test_pool_live_stream import hello, send, price
+
+_CUSTODY_REASON = "isolated pool services require POSIX file custody"
+posix_custody = pytest.mark.skipif(os.name != "posix", reason=_CUSTODY_REASON)
 
 
 def create_box(root: Path) -> relay.Spool:
@@ -36,6 +40,8 @@ class Service(Pilot):
         pass
 
     def __init__(self, root: Path, mp: pytest.MonkeyPatch) -> None:
+        if os.name != "posix":
+            pytest.skip(_CUSTODY_REASON)
         for k, v in {
             "FORVEN_EXECUTION_MODE": "live",
             "FORVEN_POOL_NETWORK": "testnet",

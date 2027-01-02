@@ -123,9 +123,18 @@ def test_missing_db_or_corrupt_flags(example: tuple) -> None:
     with pytest.raises(OSError):
         profile.observe(fn, l.approved, l.session.id, l.now)
     assert not fn.exists()
+
+
+def test_linked_control_database_is_rejected(example: tuple) -> None:
+    l, p = example
     link = p.with_suffix(".link")
-    link.symlink_to(p)
-    with pytest.raises(Conflict):
+    try:
+        link.symlink_to(p)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        pytest.skip("Windows did not grant symbolic link creation privilege")
+    with pytest.raises(Conflict, match="unverified_control_database"):
         profile.observe(link, l.approved, l.session.id, l.now)
 
 

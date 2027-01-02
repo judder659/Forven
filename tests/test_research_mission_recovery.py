@@ -9,7 +9,10 @@ import sqlite3
 import subprocess
 import sys
 
+from tests.socketpair_support import allow_socketpair_connect
 
+
+@allow_socketpair_connect()
 def _child(action: str, clock: str) -> None:
     import socket
 

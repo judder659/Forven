@@ -13,9 +13,10 @@ import time
 from forven.db import get_db, get_db_best_effort, get_db_immediate, kv_read_scope
 from forven.research_missions import events, policy, shadow_decisions, shadow_signals
 from forven.research_missions.models import MissionError, OPERATOR
-from forven.work_budget import WorkDeadlineExceeded, check_work_budget, work_budget
+from forven.work_budget import WorkDeadlineExceeded, check_work_budget, remaining_time, work_budget
 
 BATCH = 16
+_DRAIN_SECONDS = 3.0
 _LABELS = {
     "create": "Mission created", "start": "Start decision", "pause": "Pause decision", "resume": "Resume decision",
     "edit": "Draft edited", "cancel": "Cancellation", "amend": "Scope amended", "reconcile": "Reconciliation",
@@ -188,25 +189,29 @@ def _sample(token: str | None) -> None:
         _check(conn, token)
 
 
+@contextmanager
+def _drain_write(token: str | None, deadline: float) -> Iterator[sqlite3.Connection]:
+    # A competing replay may hold the writer after our claim commits. Wait only
+    # for the remaining batch budget, without retrying an already-started write.
+    with work_budget(deadline), get_db_immediate(timeout_seconds=remaining_time(_DRAIN_SECONDS)) as conn:
+        _check(conn, token)
+        yield conn
+        _check(conn, token)
+
+
 def _drain(token: str | None) -> None:
-    deadline = time.monotonic() + 3
-    with get_db_immediate(timeout_seconds=0.5) as conn:
-        _check(conn, token)
+    deadline = time.monotonic() + _DRAIN_SECONDS
+    with _drain_write(token, deadline) as conn:
         _reconcile(conn)
-        _check(conn, token)
     for _ in range(BATCH):
         if time.monotonic() >= deadline:
             break
-        with get_db_immediate(timeout_seconds=0.5) as conn:
-            _check(conn, token)
+        with _drain_write(token, deadline) as conn:
             lease = events.claim(conn, policy.now())
-            _check(conn, token)
         if not lease:
             break
-        with get_db_immediate(timeout_seconds=0.5) as conn:
-            _check(conn, token)
+        with _drain_write(token, deadline) as conn:
             events.deliver(conn, lease, policy.now(), _decide)
-            _check(conn, token)
 
 
 def _run(token: str | None) -> None:

@@ -9,6 +9,7 @@ const messages: Record<string,string> = {
 	display_scope_mismatch: 'The account, network or approved release changed. Verify the current deployment before reloading.',
 	display_expired: 'The signed account report expired. Verify positions and stops directly at the exchange.',
 	status_unverified: 'Current status could not be verified. Check the operator connection and observer.',
+	unsupported_service_host: 'Signed account reports require a POSIX host. Check the report on the operator host.',
 	invalid_allocation_mode: 'The configured execution mode is unknown. Check the operator settings.',
 	watchdog_required:'The independent watchdog has no current all-clear. Check the signed alert on the monitoring host.',
 	lease_required: 'The signer has no current exclusive lease.',

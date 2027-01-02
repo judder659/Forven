@@ -7,6 +7,7 @@ import os
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from forven.propr_accounts import matches_account, matches_attempt
@@ -16,7 +17,6 @@ Identity = tuple[bytes, str, str]
 
 _Snapshot = tuple[Identity, float, float, str]
 _VERIFIED: _Snapshot | None = None
-_STATUS_JOB: tuple[bytes, Future, float] | None = None
 
 
 _SECTIONS = ("positions", "orders", "trades", "attempts", "challenges")
@@ -32,6 +32,37 @@ _TIMEOUT = "Propr took too long to respond. Refresh to retry."
 _BUSY = "A previous Propr read is still running. Refresh shortly."
 _CHANGED = "The Propr connection or account changed. Refresh to load the current account."
 _LIMITED = "Propr is limiting requests. Wait a moment before refreshing."
+
+
+@dataclass
+class _StatusJob:
+    scope: bytes
+    deadline: float
+    future: Future = field(init=False)
+    stopped: threading.Event = field(default_factory=threading.Event)
+
+    def expired(self) -> bool:
+        return self.stopped.is_set() or time.monotonic() >= self.deadline
+
+    def stop(self, caller_deadline: float) -> None:
+        # A slower caller can join a newer read with more time remaining.
+        if caller_deadline < self.deadline:
+            return
+        # The wait can end before the worker's clock reaches the deadline.
+        # Retain the worker's slot until it actually returns.
+        with _LOCK:
+            self.stopped.set()
+
+    def result(self, caller_deadline: float) -> tuple[dict | None, str | None]:
+        until = min(caller_deadline, self.deadline)
+        try:
+            return self.future.result(timeout=max(0, until - time.monotonic()))
+        except TimeoutError:
+            self.stop(caller_deadline)
+            raise
+
+
+_STATUS_JOB: _StatusJob | None = None
 
 
 def _snapshot(propr: Any) -> _Snapshot | None:
@@ -71,18 +102,20 @@ def overview_identity(propr: Any) -> Identity | None:
         return current[0] if current == _VERIFIED else (current[0][0], "", "")
 
 
-def _current(propr: Any, start: Identity, deadline: float) -> _Snapshot:
-    if time.monotonic() >= deadline:
+def _current(propr: Any, start: Identity, job: _StatusJob) -> _Snapshot:
+    if job.expired():
         raise TimeoutError
     current = _snapshot(propr)
+    if job.expired():
+        raise TimeoutError
     if not current or current[0][0] != start[0]:
         raise ValueError(_CHANGED)
     return current
 
 
-def _verified_status(propr: Any, start: Identity, deadline: float) -> dict:
+def _verified_status(propr: Any, start: Identity, job: _StatusJob) -> dict:
     global _VERIFIED
-    before = _current(propr, start, deadline)
+    before = _current(propr, start, job)
     # Other workers can replace a key while this process still has the previous
     # account and paper verdict. Refresh through the adapter, never mutate its
     # trading caches or hold a lock over I/O. A genuinely cold adapter already
@@ -93,65 +126,67 @@ def _verified_status(propr: Any, start: Identity, deadline: float) -> dict:
     account_type = None
     if unbound and (before[0][1] or before[3]):
         resolved = propr.resolve_account(force_refresh=True)
-        if _current(propr, start, deadline)[0][1:] != (resolved[0], resolved[1] or ""):
+        if _current(propr, start, job)[0][1:] != (resolved[0], resolved[1] or ""):
             raise ValueError(_CHANGED)
         if before[3]:
             account_type = propr.get_account_type(force_refresh=True)
-            _current(propr, start, deadline)
+            _current(propr, start, job)
     status = propr.get_status()
     account = status.get("account_id")
     attempt = status.get("attempt_id")
     if not account and status.get("connection_error") and not start[1]:
         # The user profile can fail independently of challenge/account reads.
-        _current(propr, start, deadline)
+        _current(propr, start, job)
         account, attempt = resolved or propr.resolve_account(force_refresh=True)
-    if time.monotonic() >= deadline:
+    if job.expired():
         raise TimeoutError
     if account:
         if resolved and resolved != (account, attempt):
             raise ValueError(_CHANGED)
         if account_type and status.get("account_type") and status["account_type"] != account_type:
             raise ValueError(_CHANGED)
-        after = _current(propr, start, deadline)
+        after = _current(propr, start, job)
         if after[0] != (start[0], str(account), str(attempt or "")):
             raise ValueError(_CHANGED)
         if status.get("account_type") and status["account_type"] != after[3]:
             raise ValueError(_CHANGED)
         with _LOCK:
+            if job.expired():
+                raise TimeoutError
             _VERIFIED = after
     return status
 
 
-def _status_job(propr: Any, start: Identity) -> Future | None:
+def _status_job(propr: Any, start: Identity, deadline: float) -> _StatusJob | None:
     """Coalesce the first authenticated status read with standalone scorecards."""
     global _STATUS_JOB
     with _LOCK:
         if _STATUS_JOB:
-            key, future, expires = _STATUS_JOB
-            return future if key == start[0] and time.monotonic() < expires else None
+            return _STATUS_JOB if _STATUS_JOB.scope == start[0] and not _STATUS_JOB.expired() else None
         if len(_RUNNING) >= _WORKERS or (not start[1] and _ACCOUNT_READS.intersection(_RUNNING)):
             return None
+        job = _StatusJob(start[0], deadline)
         _RUNNING.add("status")
         try:
-            deadline = time.monotonic() + _TIMEOUT_S
-            future = _POOL.submit(_read, "status", lambda: _verified_status(propr, start, deadline))
+            job.future = _POOL.submit(_read, "status", lambda: _verified_status(propr, start, job))
         except RuntimeError:
             _RUNNING.remove("status")
             return None
-        _STATUS_JOB = start[0], future, deadline
-        return future
+        _STATUS_JOB = job
+        return job
 
 
 def ensure_overview_identity(propr: Any) -> Identity | None:
     """Return a verified account for the scorecard, without waiting for the page."""
+    deadline = time.monotonic() + _TIMEOUT_S
     start = overview_identity(propr)
     if not start or start[1]:
         return start
-    job = _status_job(propr, start)
+    job = _status_job(propr, start, deadline)
     if not job:
         return None
     try:
-        job.result(timeout=_TIMEOUT_S)
+        job.result(deadline)
     except TimeoutError:
         return None
     current = overview_identity(propr)
@@ -216,8 +251,8 @@ def _collect(propr: Any, local: dict, start: Identity, deadline: float) -> tuple
     if start[1]:
         # Warm account: prioritize open exposure ahead of the challenge catalogue.
         todo.append(todo.pop(todo.index("challenges")))
-    status = _status_job(propr, start)
-    running: dict[Future, str] = {status: "status"} if status else {}
+    status = _status_job(propr, start, deadline)
+    running: dict[Future, str] = {status.future: "status"} if status else {}
     if not status:
         errors["status"] = _BUSY
     scope = start
@@ -272,6 +307,8 @@ def _collect(propr: Any, local: dict, start: Identity, deadline: float) -> tuple
             else:
                 result[name] = data
                 errors.pop(name, None)
+    if status and status.future in running:
+        status.stop(deadline)
     if "status" in errors:
         result["status"]["connection_error"] = errors["status"]
     if not errors:
@@ -332,10 +369,10 @@ def load_status(propr: Any) -> dict:
         start = overview_identity(propr)
         if not start:
             return _empty(local, _UNAVAILABLE)["status"]
-        job = _status_job(propr, start)
+        job = _status_job(propr, start, deadline)
         if not job:
             return _empty(local, _BUSY)["status"]
-        data, error = job.result(timeout=max(0, deadline - time.monotonic()))
+        data, error = job.result(deadline)
         if error:
             return _empty(local, error)["status"]
         if not _confirmed(propr, start, overview_identity(propr), _empty(data)):

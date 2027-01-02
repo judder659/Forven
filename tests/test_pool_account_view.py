@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -15,7 +17,7 @@ from forven import db
 from forven.exchange import hyperliquid as hl
 from forven.portfolio import pool_account as view, pool_status
 from forven.portfolio.ledger import Conflict
-from forven.routers.portfolio import pool_account_readback
+from forven.routers.portfolio import pool_account_readback, pool_status_readback
 
 OWNER = "0x" + "1" * 40
 AGENT = "0x" + "2" * 40
@@ -95,6 +97,24 @@ def account(forven_db: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         hl, "_get_creds", lambda: pytest.fail("no private credentials on a public read")
     )
     return state
+
+
+def test_signed_status_requires_posix_without_local_fallback(
+    account: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("FORVEN_POOL_STATUS_DIR", str(tmp_path))
+    monkeypatch.setenv("FORVEN_POOL_TRUST_ID", "trust")
+    monkeypatch.setenv("FORVEN_POOL_PACKET_ID", "packet")
+    monkeypatch.setenv("FORVEN_API_KEY", "sample-reader")
+    monkeypatch.setenv("FORVEN_OPERATOR_KEY", "sample-operator")
+    monkeypatch.setattr(pool_status, "os", SimpleNamespace(name="nt", environ=os.environ, getenv=os.getenv))
+    response = Response()
+    result = pool_status_readback(response)
+    assert response.headers["Cache-Control"] == "no-store, private"
+    assert result["reason"] == "unsupported_service_host"
+    assert not result["verified"] and not result["activation_allowed"]
+    assert result["current"] is None and result["valid_ms"] == 0
+    assert "read_only_network" not in result and account["calls"] == []
 
 
 def test_redacted_readback_no_activation_or_signer(account: dict[str, Any]) -> None:

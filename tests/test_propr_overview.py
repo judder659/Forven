@@ -6,6 +6,7 @@ import threading
 import time
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -414,7 +415,7 @@ def test_standalone_scorecard_and_overview_share_a_cold_resolution(venue: Venue)
     assert sum(path == _USER for _, path, _ in venue.calls) == 1
 
 
-@pytest.mark.parametrize("outcome", ["revision", "timeout"])
+@pytest.mark.parametrize("outcome", ["revision", "timeout", "early_timeout"])
 def test_late_discovery_cannot_bind_or_continue_reading_an_obsolete_attempt(
     venue: Venue, monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
@@ -427,8 +428,11 @@ def test_late_discovery_cannot_bind_or_continue_reading_an_obsolete_attempt(
         return [{"id": "challenge-late", "accountId": "acct-late", "status": "active"}]
 
     venue.rows[_ATTEMPTS] = delayed
-    if outcome == "timeout":
+    if outcome != "revision":
         monkeypatch.setattr(overview, "_TIMEOUT_S", 0.2)
+    if outcome == "early_timeout":
+        # A timed wait can expire before the next monotonic clock tick on Windows.
+        monkeypatch.setattr(overview, "time", SimpleNamespace(time=time.time, monotonic=lambda: 100.0))
     with ThreadPoolExecutor(max_workers=1) as caller:
         resolution = caller.submit(overview.ensure_overview_identity, propr)
         try:
@@ -442,6 +446,56 @@ def test_late_discovery_cannot_bind_or_continue_reading_an_obsolete_attempt(
             _drain()
     assert [path for _, path, _ in venue.calls] == [_ATTEMPTS]
     assert overview.overview_identity(propr)[1:] == ("", "")
+
+
+@pytest.mark.parametrize("view", ["status", "overview"])
+def test_timed_out_status_keeps_its_slot_but_cannot_verify_an_account(
+    venue: Venue, monkeypatch: pytest.MonkeyPatch, view: str,
+) -> None:
+    venue.warm()
+    venue.revision = "new-revision"
+    release = threading.Event()
+
+    def delayed() -> list:
+        assert release.wait(3)
+        return [_ATTEMPT]
+
+    venue.rows[_ATTEMPTS] = delayed
+    monkeypatch.setattr(overview, "_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(overview, "time", SimpleNamespace(time=time.time, monotonic=lambda: 100.0))
+    try:
+        status = overview.load_status(propr) if view == "status" else overview.load_overview(propr)["status"]
+        assert not status["connected"] and status["connection_error"] == overview._TIMEOUT
+        assert overview.load_status(propr)["connection_error"] == overview._BUSY
+    finally:
+        release.set()
+        _drain()
+    assert all(path in {_ATTEMPTS, "/challenges"} for _, path, _ in venue.calls)
+    assert overview.overview_identity(propr)[1:] == ("", "")
+    assert overview.ensure_overview_identity(propr)[1:] == ("acct-A", "challenge-A")
+
+
+def test_shorter_wait_cannot_cancel_another_readers_valid_discovery(
+    venue: Venue, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    waiting, release = threading.Event(), threading.Event()
+
+    def delayed() -> list:
+        waiting.set()
+        assert release.wait(3)
+        return [_ATTEMPT]
+
+    venue.rows[_ATTEMPTS] = delayed
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        first = caller.submit(overview.ensure_overview_identity, propr)
+        try:
+            assert waiting.wait(2)
+            monkeypatch.setattr(overview, "_TIMEOUT_S", 0.0)
+            assert overview.load_status(propr)["connection_error"] == overview._TIMEOUT
+        finally:
+            release.set()
+        assert first.result(timeout=2)[1:] == ("acct-A", "challenge-A")
+    assert sum(path == _ATTEMPTS for _, path, _ in venue.calls) == 1
 
 
 def test_account_override_does_not_inherit_old_paper_type(venue: Venue, monkeypatch: pytest.MonkeyPatch) -> None:

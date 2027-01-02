@@ -11,7 +11,7 @@ from forven.portfolio import pool_ledger as ledger, pool_lifecycle as life
 from forven.portfolio.models import identity
 from forven.portfolio.sizing import fmt
 from forven.portfolio.ledger import Conflict
-from tests.pool_service import create_box, copy
+from tests.pool_service import create_box, copy, posix_custody
 from tests.test_pool_live_offsets import Pair
 
 
@@ -104,6 +104,7 @@ def point(l: Pair, hour: int) -> settlement.Point:
     )
 
 
+@posix_custody
 def test_equal_offsets_use_certified_oracle_instead_of_mark(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
