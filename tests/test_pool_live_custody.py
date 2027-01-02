@@ -15,6 +15,7 @@ from forven.portfolio import ownership, pool_commands
 from forven.portfolio.ledger import Conflict
 from forven.portfolio.models import identity
 from tests.pool_private import BUILD, Lab
+from tests.pool_service import posix_custody
 
 
 @pytest.fixture
@@ -223,6 +224,7 @@ def test_anchor_replay_and_rollback(lab: Lab) -> None:
         )
 
 
+@posix_custody
 def test_key_file_permissions_and_exclusion(tmp_path: Path) -> None:
     tmp_path.chmod(0o700)
     key = tmp_path / "example"

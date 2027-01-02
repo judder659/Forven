@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from forven.exchange.pool_live import (
     authority as auth,
     cli,
+    controls,
     custody,
     display,
     relay,
+    stream,
     watchdog,
 )
 from forven.portfolio.ledger import Conflict
+from tests.pool_pilot import Pilot
 from tests.pool_private import BUILD
 from tests.pool_service import Service, copy
+from tests.test_pool_live_stream import hello
 
 
 @pytest.fixture
@@ -103,11 +108,44 @@ def test_heartbeat_can_be_established_before_arming(
 
 
 def test_stop_silence_net_zero_and_gaps_alert_immediately(
-    pair: tuple[Service, watchdog.Watchdog],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    l, d = pair
-    l.ready()
-    orig = l.projection().view
+    monkeypatch.setenv("FORVEN_ALLOCATION_MODE", "pool")
+    l = Pilot()
+    l.resume()
+    l.runner.once(l.scan())
+    l.tick()
+    l.runner.once(urgent=True)
+    l.tick()
+    wire = stream.Stream(l.target, ("BTC",), 1000, l.v.clock)
+    hello(l, wire)
+    latest = l.runner.once(urgent=True)
+    assert wire.reconciled(wire.status(l.now)["revision"], l.now)
+    s = l.session
+    card = display.Card(
+        **controls.state(l.c, s.p.account),
+        packet=s.key,
+        release=s.release,
+        session=s.id,
+        at_ms=l.now,
+        first_observation_ms=None,
+        previous_request=None,
+        previous_result=None,
+        exceptional_risk={},
+    )
+    orig = display.snapshot(
+        s,
+        wire,
+        latest,
+        card=card,
+        blockers=(),
+        choices=(),
+        result=None,
+        room=l.v.budget.room(),
+    )
+    d = watchdog.Watchdog(
+        Mock(spec=relay.Spool), l.trust, l.approved, l.principals["watchdog"], l.v.clock
+    )
     v = orig.model_copy(
         update={
             "connected": False,
@@ -119,7 +157,7 @@ def test_stop_silence_net_zero_and_gaps_alert_immediately(
             ),
         }
     )
-    d.assess(orig, l.now)
+    assert d.assess(orig, l.now) == ((), ())
     bad, _ = d.assess(v, l.now)
     assert {
         "market_stream_gap",

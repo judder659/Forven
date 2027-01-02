@@ -19,6 +19,7 @@ from forven.exchange.pool_live import (
 from forven.portfolio.ledger import Conflict
 from tests.pool_pilot import Pilot
 from tests.pool_private import BUILD
+from tests.pool_service import posix_custody
 from tests.test_pool_live_consent import Small
 from tests.test_pool_live_offsets import Pair
 
@@ -99,6 +100,7 @@ def test_approval_cannot_arm_a_cohort_too_small_to_trade() -> None:
     assert not l.v.posts and controls.state(l.c, s.p.account)["prior_state"] == "paused"
 
 
+@posix_custody
 def test_inspect_exports_scoped_redacted_observation_and_replays_offline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:

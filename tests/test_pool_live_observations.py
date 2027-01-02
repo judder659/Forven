@@ -11,6 +11,7 @@ import pytest
 from forven.exchange.pool_live import facts
 from forven.exchange.pool_live.transport import Budget, Target, decode
 from forven.portfolio.ledger import Conflict
+from tests.pool_service import posix_custody
 from tests.pool_venue import NOW, TARGET, Venue
 
 
@@ -211,6 +212,7 @@ def test_rate_pressure_and_bad_json() -> None:
             decode(value)
 
 
+@posix_custody
 def test_restart_does_not_restore_venue_capacity(tmp_path: Path) -> None:
     from forven.exchange.pool_live import custody, transport
 

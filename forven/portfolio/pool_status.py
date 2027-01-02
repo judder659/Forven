@@ -67,6 +67,10 @@ def snapshot() -> dict[str, Any]:
     operator = os.getenv("FORVEN_OPERATOR_KEY", "").strip()
     if not api or not operator or api == operator:
         return empty(mode, "access_controls_missing")
+    # Reading the signed mirror requires POSIX ownership and no-follow file
+    # checks. A configured mirror must never fall back to local observations.
+    if os.name != "posix":
+        return empty(mode, "unsupported_service_host")
     try:
         from forven.exchange.pool_live import authority, custody, display
 
