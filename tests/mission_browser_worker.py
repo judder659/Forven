@@ -11,7 +11,10 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+from tests.socketpair_support import allow_socketpair_connect
 
+
+@allow_socketpair_connect()
 def run(home: Path, mission_id: str, step: str) -> None:
     home = home.resolve(strict=True)
     if (home.parent != Path(tempfile.gettempdir()).resolve() or not home.name.startswith("forven-e2e-home-")

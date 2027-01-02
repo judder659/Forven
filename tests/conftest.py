@@ -41,6 +41,14 @@ _DEFAULT_EVENT_LOOP_POLICY = asyncio.get_event_loop_policy()
 
 import pytest
 
+from tests.socketpair_support import allow_socketpair_connect
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _allow_test_socketpairs() -> Iterator[None]:
+    with allow_socketpair_connect():
+        yield
+
 
 @pytest.fixture(autouse=True)
 def _restore_event_loop_policy():
