@@ -27,9 +27,10 @@ def test_soak_reference_matches_the_real_execution_fixture(forven_db: Path) -> N
     """Check the actual trade shape before launching a 24-hour rehearsal."""
     from tests import test_per_bar_kernel_adapter as fixture
 
-    frame = fixture._frame()
+    frame = fixture._soak_frame()
     trades = fixture._closed(fixture._run(fixture._VecSMA("VEC", {}), frame), frame)
     assert len(trades) == 23
+    assert trades == fixture._closed(fixture._run(fixture._PerBarSMA("PB", {}), frame), frame)
     payload = json.dumps(trades, sort_keys=True, default=str, allow_nan=False).encode()
     assert hashlib.sha256(payload).hexdigest() == EXPECTED_DIGEST
     # The new entry cost is the only addition to the original reference.

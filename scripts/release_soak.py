@@ -72,7 +72,7 @@ def run(home, seconds, interval):
     cycle = 0
     while True:
         cycle += 1
-        frame = fixture._frame()
+        frame = fixture._soak_frame()
         reference = fixture._closed(fixture._run(fixture._VecSMA("VEC", {}), frame), frame)
         check(reference and reference == fixture._closed(fixture._run(fixture._PerBarSMA("PB", {}), frame), frame),
               "execution parity failure")
