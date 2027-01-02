@@ -3,7 +3,7 @@
 
 import type { ForvenSchedulerJob } from '$lib/api';
 import type { Tone } from '$lib/utils/forge/status';
-import { formatIntervalMs } from '$lib/utils/schedule';
+import { formatIntervalMs, schedulerStatusFailed } from '$lib/utils/schedule';
 
 export type JobGroup = 'trading' | 'pipeline' | 'agents' | 'data' | 'maintenance';
 
@@ -96,15 +96,13 @@ export function jobHealth(
 ): JobHealth {
 	if (!job.enabled) return { key: 'off', label: 'Off', tone: 'idle' };
 	if (job.running_since) return { key: 'running', label: 'Running', tone: 'info' };
-	const status = String(job.last_status ?? '').toLowerCase();
-	if (status === 'error' || status === 'failed') return { key: 'failing', label: 'Failing', tone: 'fail' };
+	if (schedulerStatusFailed(job.last_status)) return { key: 'failing', label: 'Failing', tone: 'fail' };
 	if (!job.last_run_at) return { key: 'never', label: 'Not run yet', tone: 'wait' };
 	return { key: 'ok', label: 'OK', tone: 'ok' };
 }
 
 /** A job that finished OK can still leave a note in last_error ("0 eligible of 18 scanned"). */
 export function jobNote(job: Pick<ForvenSchedulerJob, 'last_status' | 'last_error'>): string {
-	const status = String(job.last_status ?? '').toLowerCase();
-	if (status === 'error' || status === 'failed') return '';
+	if (schedulerStatusFailed(job.last_status)) return '';
 	return String(job.last_error ?? '').trim();
 }

@@ -97,11 +97,19 @@ def manual_live_env(forven_db, monkeypatch):
     import forven.exchange.hyperliquid as hl
 
     _insert_live_strategy()
+    from forven.db import kv_set
+    from tests.portfolio_fixtures import verified_mainnet
+    import time
+
+    account = verified_mainnet(time.time(), 1000)
+    kv_set("daemon_state", account)
+    monkeypatch.setattr("forven.daemon.account_scope", lambda testnet: "verified")
+    monkeypatch.setattr("forven.exchange.hyperliquid._configured_main_wallet", lambda: "fake-wallet")
+    monkeypatch.setattr("forven.exchange.hyperliquid._get_sz_decimals", lambda url: {"BTC": 5, "ETH": 4})
     monkeypatch.setattr(pc, "_session_is_live", lambda session: True)
     monkeypatch.setattr(pc, "_live_testnet", lambda: False)  # REAL capital
     monkeypatch.setattr(pc, "_fresh_manual_mark", lambda *a, **k: 100.0)
     monkeypatch.setattr(pc.risk_mod, "can_open", lambda *a, **k: (True, 0.01, "ok"))
-    monkeypatch.setattr(pc.risk_mod, "register", lambda *a, **k: None)
     monkeypatch.setattr(pc.risk_mod, "is_trading_allowed", lambda: (True, "OK"))
     monkeypatch.setattr("forven.scanner._get_real_account_equity", lambda: 1000.0)
 
@@ -206,13 +214,24 @@ class TestManualLiveOpenIsBounded:
         monkeypatch.setattr(
             hl, "market_order",
             lambda *a, **k: calls.append("market_order")
-            or {"entry_price": 100.0, "filled_size": 0.05, "entry_order_id": "OID-OK"},
+            or {"entry_price": 100.0, "filled_size": 0.2, "entry_order_id": "OID-OK"},
         )
-        # 0.05 units x $2 = $0.10 at risk vs the $20 cap.
+        # 0.2 units x $4 at the adverse limit stays inside the $20 cap and meets the minimum.
         pc.open_manual_position(
-            STRATEGY_ID, direction="long", size=0.05, stop_loss_price=98.0
+            STRATEGY_ID, direction="long", size=0.2, stop_loss_price=98.0, idempotency_key="ticket-1",
         )
         assert calls == ["set_leverage", "market_order"]
+
+    def test_mainnet_manual_open_requires_request_id_before_side_effects(self, manual_live_env, monkeypatch):
+        from fastapi import HTTPException
+
+        pc, calls = manual_live_env
+        monkeypatch.setattr(
+            pc.risk_mod, "get_risk_status", lambda: {"limits": {"max_risk_per_trade": 0.02}}
+        )
+        with pytest.raises(HTTPException, match="Idempotency-Key") as err:
+            pc.open_manual_position(STRATEGY_ID, direction="long", size=0.2, stop_loss_price=98.0)
+        assert err.value.status_code == 422 and not calls
 
     def test_testnet_manual_open_is_exempt(self, manual_live_env, monkeypatch):
         """Testnet risks no real capital — identical scoping to the automated
@@ -259,6 +278,15 @@ def live_flip_env(forven_db, monkeypatch):
 
     _insert_live_strategy()
     _insert_open_live_trade()
+    from forven.db import kv_set
+    from tests.portfolio_fixtures import verified_mainnet
+    import time
+
+    snapshot = verified_mainnet(time.time(), 1000)
+    kv_set("daemon_state", snapshot)
+    monkeypatch.setattr("forven.daemon.account_scope", lambda testnet: "verified")
+    monkeypatch.setattr("forven.exchange.hyperliquid._configured_main_wallet", lambda: "fake-wallet")
+    monkeypatch.setattr("forven.exchange.hyperliquid._get_sz_decimals", lambda url: {"BTC": 5})
     monkeypatch.setattr(pc, "_live_testnet", lambda: False)  # REAL capital
     monkeypatch.setattr(pc, "_fresh_manual_mark", lambda *a, **k: 100.0)
     monkeypatch.setattr(pc.risk_mod, "can_open", lambda *a, **k: (True, 0.01, "ok"))
@@ -314,6 +342,19 @@ class TestLiveFlipPreflightsTheBounds:
             pc.flip_position(STRATEGY_ID)
         assert legs == []
 
+    def test_stale_wallet_does_not_flatten_a_flip(self, live_flip_env):
+        from fastapi import HTTPException
+
+        from forven.db import kv_get, kv_set
+        pc, legs = live_flip_env
+        snapshot = kv_get("daemon_state")
+        snapshot["exchange_account"]["synced_at"] = 1
+        kv_set("daemon_state", snapshot)
+        with pytest.raises(HTTPException) as error:
+            pc.flip_position(STRATEGY_ID)
+        assert "account_stale" in error.value.detail
+        assert legs == []
+
     def test_an_admitted_flip_still_closes_then_reopens(self, live_flip_env):
         pc, legs = live_flip_env
         pc.flip_position(STRATEGY_ID)
@@ -344,6 +385,11 @@ def _legacy_open(monkeypatch, *, size=1.0, price=100.0, stop=98.0, cap=0.9,
     means every pre-order guard passed."""
     import forven.scanner as scanner
 
+    # This isolated clamp fixture has no trade. Registration is exercised by
+    # the real SQLite order-bound and bot-open integrity suites.
+    monkeypatch.setattr("forven.exchange.risk.recheck_entry", lambda bound, key: None)
+    monkeypatch.setattr("forven.exchange.hyperliquid._configured_main_wallet", lambda: "fake-wallet")
+    monkeypatch.setattr("forven.exchange.hyperliquid._get_sz_decimals", lambda url: {"BTC": 5, "ETH": 4})
     monkeypatch.setattr("forven.sim.clock.is_sim_active", lambda: False)
     monkeypatch.setattr(scanner, "_resolve_hyperliquid_testnet", lambda: False)
     monkeypatch.setattr(scanner, "_resolve_trade_vault_address", lambda tid, strict=True: None)
@@ -487,9 +533,10 @@ class TestHaltStreakSurvivesContention:
         dropped: list[str] = []
         _drop_best_effort_writes(monkeypatch, risk, dropped)
 
-        assert risk.update_equity(8_900.0)["kill_switch"] is False   # breach 1/3
-        assert risk.update_equity(8_900.0)["kill_switch"] is False   # breach 2/3
-        result = risk.update_equity(8_900.0)                          # breach 3/3
+        for streak in (1, 2):
+            assert risk.update_equity(7_400.0)["kill_switch"] is False
+            assert risk._get_risk_state()["kill_switch_breach_streak"] == streak
+        result = risk.update_equity(7_400.0)                          # breach 3/3
         assert result["action"] == "kill_switch"
         assert result["kill_switch"] is True
         # The risk_state write must NOT have gone through the droppable path on
@@ -513,11 +560,13 @@ class TestHaltStreakSurvivesContention:
         import forven.exchange.risk as risk
 
         risk.update_equity(10_000.0)
-        risk.update_equity(8_900.0)  # breach 1/3 -> streak live
+        risk.update_equity(7_400.0)  # breach 1/3 -> streak live
+        assert risk._get_risk_state()["kill_switch_breach_streak"] == 1
         writes: list[str] = []
         _drop_best_effort_writes(monkeypatch, risk, writes, succeed=True)
         risk.update_equity(9_800.0)  # clean tick clears the streak
         assert "risk_state" not in writes
+        assert risk._get_risk_state()["kill_switch_breach_streak"] == 0
 
 
 # ---------------------------------------------------------------------------

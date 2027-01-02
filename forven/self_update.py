@@ -700,7 +700,9 @@ def apply_update(*, fetch: bool = True, expected: dict[str, str | None] | None =
             return {"status": "blocked", "restart_pending": False, "reason": "The checkout changed. Check again."}
 
         log.info("self-update (%s): git merge --ff-only %s", status["channel"], target_sha[:9])
-        _git("merge", "--ff-only", target_sha, timeout=_FETCH_TIMEOUT_S)
+        # Git normally lets a merge overwrite ignored files. A profile can
+        # keep its private configuration and custom source inside the checkout.
+        _git("merge", "--ff-only", "--no-overwrite-ignore", target_sha, timeout=_FETCH_TIMEOUT_S)
         to_sha = _git_out("rev-parse", "HEAD")
         if to_sha != target_sha:
             return {

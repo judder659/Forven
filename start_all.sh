@@ -6,6 +6,10 @@ fi
 
 set -euo pipefail
 
+# Read the supervisor as one command before any blocking checks. An in-place
+# update during a long backup must not splice new shell code into this run.
+{
+
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 cd "$DIR"
 
@@ -22,6 +26,7 @@ UVICORN_APP_DIR="$DIR"
 
 BACKEND_PORT="${FORVEN_PORT:-8003}"
 BACKEND_WORKERS="${BACKEND_WORKERS:-2}"
+BACKEND_STARTUP_GRACE_SECONDS=2100
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
 # Never give Vite a broader listener than the API it proxies.
 if ! addresses="$(python3 -m forven.launcher_bind "$BACKEND_PORT")"; then
@@ -69,6 +74,28 @@ DAEMON_PID=""
 info() { echo "[start_all] $*"; }
 warn() { echo "[start_all][warn] $*"; }
 die() { echo "[start_all][error] $*" >&2; exit 1; }
+
+# Use a stable advisory lock independent of service ports and DB migration.
+# The child inherits the open file description, so the lock stays with the
+# supervisor after the check exits. Never unlink the lock file.
+claim_supervisor_lock() {
+	exec 9<>"$TMP_DIR/supervisor.lock" || die "Could not open the supervisor lock."
+	if python3 -c '
+import fcntl
+import sys
+
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(3)
+'; then
+		return 0
+	elif [[ "$?" == "3" ]]; then
+		die "Another Forven supervisor is active or starting for this checkout."
+	else
+		die "Could not claim the supervisor lock. Check the checkout directory before retrying."
+	fi
+}
 
 # Process lookups without lsof on Linux. lsof stats every mount at startup,
 # so one frozen FUSE mount (gvfs, 2026-11-28 and 11-30) blocks every call
@@ -125,19 +152,24 @@ trap 'exit 143' TERM
 wait_for_http() {
 	local url="${1:?wait_for_http requires a URL}"
 	local label="${2:-HTTP check}"
-	local attempts="${3:-60}"
-	local i pid="${BACKEND_PID:-}"
+	local timeout="${3:-60}"
+	local began=$SECONDS elapsed next_update=30 pid="${BACKEND_PID:-}"
 	if [[ "$url" == "$FRONTEND_ROOT_URL" || "$url" == "$FRONTEND_HEALTH_URL" ]]; then
 		pid="${FRONTEND_PID:-}"
 	fi
-	for ((i = 1; i <= attempts; i++)); do
+	while ((SECONDS - began < timeout)); do
 		if ! is_supervised_child "$pid"; then
 			warn "$label stopped during startup. Check the service log."
 			return 1
 		fi
 		if curl -fsS --noproxy "*" -m 3 "$url" >/dev/null 2>&1; then
-			info "$label is healthy ($url)"
+			info "$label is responding ($url)"
 			return 0
+		fi
+		elapsed=$((SECONDS - began))
+		if [[ "$url" == "$BACKEND_HEALTH_URL" ]] && ((elapsed >= next_update)); then
+			info "Waiting for backend startup (${elapsed}s elapsed). Check $BACKEND_LOG for database preparation progress."
+			next_update=$((elapsed + 30))
 		fi
 		sleep 1
 	done
@@ -244,6 +276,11 @@ get_lab_worker_status_line() {
 	python3 -c 'from forven.lab_worker_service import get_lab_worker_status; s = get_lab_worker_status(); w = s.get("worker") or {}; print("%d|%s" % (bool(s.get("active")), w.get("pid") or ""))'
 }
 
+claim_supervisor_lock
+startup_restart_request=""
+if [[ -f "$TMP_DIR/restart.request" ]]; then
+	startup_restart_request="$(python3 -m forven.launcher_restart observe "$TMP_DIR/restart.request")" || startup_restart_request=""
+fi
 info "Checking service ports..."
 [[ "$BACKEND_PORT" != "$FRONTEND_PORT" ]] || die "Choose different API and dashboard ports."
 [[ "${FORVEN_STOP_GRACE_SECONDS:-45}" =~ ^[1-9][0-9]{0,4}$ ]] || die "Choose a positive shutdown timeout."
@@ -276,16 +313,20 @@ fi
 if ! python3 -c 'from forven.api_security import assert_auth_keys_configured; assert_auth_keys_configured()'; then
 	die "Check FORVEN_BIND_HOST and both API keys. No service was started."
 fi
-if ! python3 -m forven db init; then
+if ! python3 -m forven.frontend_deps verify; then
+	die "Dashboard preflight failed. No service was started."
+fi
+info "Preparing the database before starting services. A pre-upgrade backup can take several minutes."
+if ! python3 -m forven db init 9>&-; then
 	die "Database startup failed. Check storage, permissions and the migration log before retrying."
 fi
 
 move_log_aside "$BACKEND_LOG"
-python3 -m uvicorn --app-dir "$UVICORN_APP_DIR" "$BACKEND_MODULE" --host "$BACKEND_HOST" --port "$BACKEND_PORT" --workers "$BACKEND_WORKERS" > "$BACKEND_LOG" 2>&1 &
+python3 -m uvicorn --app-dir "$UVICORN_APP_DIR" "$BACKEND_MODULE" --host "$BACKEND_HOST" --port "$BACKEND_PORT" --workers "$BACKEND_WORKERS" > "$BACKEND_LOG" 2>&1 9>&- &
 BACKEND_PID=$!
 PIDS+=("$BACKEND_PID")
 
-if ! wait_for_http "$BACKEND_HEALTH_URL" "Backend"; then
+if ! wait_for_http "$BACKEND_HEALTH_URL" "Backend" "$BACKEND_STARTUP_GRACE_SECONDS"; then
 	tail -n 80 "$BACKEND_LOG" || true
 	die "Backend failed health check"
 fi
@@ -317,7 +358,7 @@ if [[ "$START_BOT" == "1" ]]; then
 	if ! module_available "$BOT_MODULE"; then
 		die "Required bot module not found: ${BOT_MODULE}"
 	fi
-	python3 -m forven bot start > "$BOT_LOG" 2>&1 &
+	python3 -m forven bot start > "$BOT_LOG" 2>&1 9>&- &
 	BOT_PID=$!
 	PIDS+=("$BOT_PID")
 	sleep 1
@@ -338,7 +379,7 @@ if [[ "$START_LAB_WORKER" == "1" ]]; then
 		info "Reusing healthy Regime Lab worker (PID $pid)..."
 	else
 		info "Starting Regime Lab worker..."
-		python3 -m forven lab worker > "$LAB_WORKER_LOG" 2>&1 &
+		python3 -m forven lab worker > "$LAB_WORKER_LOG" 2>&1 9>&- &
 		LAB_WORKER_PID=$!
 		PIDS+=("$LAB_WORKER_PID")
 		sleep 2
@@ -357,7 +398,7 @@ if [[ "$START_DAEMON" == "1" ]]; then
 	if ! module_available "$DAEMON_MODULE"; then
 		die "Required daemon module not found: ${DAEMON_MODULE}"
 	fi
-	python3 -m "$DAEMON_MODULE" daemon start > "$DAEMON_LOG" 2>&1 &
+	python3 -m "$DAEMON_MODULE" daemon start > "$DAEMON_LOG" 2>&1 9>&- &
 	DAEMON_PID=$!
 	PIDS+=("$DAEMON_PID")
 	sleep 2
@@ -378,7 +419,7 @@ start_frontend() {
 		# Exec the same dev entry as package.json so Vite itself receives
 		# TERM. An npm wrapper can exit first and leave a live dashboard.
 		exec node "$DIR/frontend/node_modules/vite/bin/vite.js" dev --config vite.config.ts --host "$FRONTEND_HOST" --port "$FRONTEND_PORT" --strictPort
-	) > "$FRONTEND_LOG" 2>&1 &
+	) > "$FRONTEND_LOG" 2>&1 9>&- &
 	FRONTEND_PID=$!
 	PIDS+=("$FRONTEND_PID")
 }
@@ -399,6 +440,10 @@ if ! wait_for_http "$FORVEN_HEALTH_URL" "Backend"; then
 	die "Backend is not healthy"
 fi
 
+if [[ -n "$startup_restart_request" ]]; then
+	python3 -m forven.launcher_restart complete "$TMP_DIR/restart.request" "$startup_restart_request" ||
+		warn "Could not reconcile the restart request from before startup. Check the launcher log."
+fi
 info "Ready:"
 info "  Frontend: http://${PROBE_HOST}:${FRONTEND_PORT}"
 info "  Backend:  http://${PROBE_HOST}:${BACKEND_PORT}"
@@ -445,10 +490,12 @@ while true; do
 		info "Restarting backend with verified dependencies..."
 		kill_port_listener "$BACKEND_PORT"
 		move_log_aside "$BACKEND_LOG"
-		python3 -m uvicorn --app-dir "$UVICORN_APP_DIR" "$BACKEND_MODULE" --host "$BACKEND_HOST" --port "$BACKEND_PORT" --workers "$BACKEND_WORKERS" > "$BACKEND_LOG" 2>&1 &
+		python3 -m uvicorn --app-dir "$UVICORN_APP_DIR" "$BACKEND_MODULE" --host "$BACKEND_HOST" --port "$BACKEND_PORT" --workers "$BACKEND_WORKERS" > "$BACKEND_LOG" 2>&1 9>&- &
 		BACKEND_PID=$!
 		PIDS+=("$BACKEND_PID")
-		if wait_for_http "$BACKEND_HEALTH_URL" "Backend"; then
+		# Unlike a cold start, the replacement itself runs pending migrations
+		# and the verified snapshot before it can answer its first HTTP probe.
+		if wait_for_http "$BACKEND_HEALTH_URL" "Backend" "$BACKEND_STARTUP_GRACE_SECONDS"; then
 			info "Backend restarted (self-update) as PID ${BACKEND_PID}"
 		else
 			: >"$DIR/.tmp/restart.request.failed"
@@ -487,3 +534,5 @@ while true; do
 	fi
 	sleep 2
 done
+exit 0
+}

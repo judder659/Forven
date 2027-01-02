@@ -31,9 +31,9 @@ Semantics:
   REPLACES the freshness window for these.
 * CLOSE mirror — the source trade leaves OPEN => reduce-only close of the
   mirrored quantity + best-effort cancel of the resting bracket legs.
-* Idempotency — entry intentIds derive deterministically from the source
-  trade id, so a re-tick after a lost state write cannot double-open; closes
-  are reduceOnly, so a duplicate close is harmless by construction.
+* Idempotency — persist entry intents and exit requests before submitting.
+  A duplicate reduce-only close can consume a same-side sibling, so an
+  uncertain outcome must be reconciled before another attempt.
 * Propr NETS one position per asset (verified 2026-07-31 against the live
   order history — an earlier revision claimed same-side-only merging, which is
   wrong): same-side entries merge into the netted position, and an
@@ -78,6 +78,7 @@ settings PUT preserves unknown keys; nothing here is in the settings manifest).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -89,7 +90,9 @@ from filelock import FileLock, Timeout
 
 from forven.config import propr_enabled
 from forven.db import get_db, kv_get, kv_set, kv_write_scope, paper_test_blocks_orders
-from forven.propr_entries import confirmed_entry
+from forven.propr_accounts import matches_account, matches_attempt
+from forven.propr_entries import EntryFill, confirmed_close_order, confirmed_close_receipt, confirmed_entry
+from forven.propr_runs import LAST_RUN_KEY, run_report
 from forven.transition_evidence import PAPER_FORWARD_SQL
 
 log = logging.getLogger("forven.propr_mirror")
@@ -111,6 +114,8 @@ _track_sync = {"at": None}
 STATE_KEY = "forven:propr-mirror:state"
 HALT_STATE_KEY = "forven:propr-mirror:halt"
 UNMANAGED_STATE_KEY = "forven:propr-mirror:unmanaged"
+BINDING_KEY = "forven:propr-mirror:account"
+ACCOUNT_REVIEW_KEY = "forven:propr-mirror:review-account"
 
 # Account-level halt (PROPR-3): stop OPENING mirrored positions well before the
 # venue's challenge rules fail the attempt. 0.8 = halt at 80% of the allowance
@@ -147,6 +152,30 @@ MIRROR_RISK_SETTING_KEY = "propr_mirror_risk_pct"
 _MIRROR_RISK_MAX_PCT = 10.0
 
 
+def mirror_lock() -> FileLock:
+    """One profile-wide lock for venue writes and credential replacement."""
+    from forven.db import FORVEN_DB
+
+    path = Path(FORVEN_DB).resolve()
+    return FileLock(path.with_name(f".{path.name}.propr-mirror.lock"), timeout=0, mode=0o600)
+
+
+def challenge_key(prefix: str, account: str, attempt: str | None) -> str:
+    """Keep the same challenge's history across key rotation without storing a key digest."""
+    from forven.exchange.propr import get_base_url
+
+    scope = json.dumps([get_base_url(), account, attempt or ""]).encode()
+    return f"{prefix}:v2:{hashlib.sha256(scope).hexdigest()}"
+
+
+def attempt_identity(attempt: dict) -> tuple[str, str]:
+    from forven.exchange.propr import _attempt_account_id, _attempt_field
+
+    account = _attempt_account_id(attempt) or ""
+    attempt_id = _attempt_field(attempt, "id", "attemptId", "attempt_id") or ""
+    return account, attempt_id
+
+
 def mirror_risk_fraction(settings: dict | None = None) -> float:
     """The per-trade risk FRACTION the mirror sizes with.
 
@@ -179,6 +208,9 @@ _STATE_RETENTION_DAYS = 7
 # treating that leg as a live claim until bracket attribution or corroborated
 # venue absence retires it.
 _UNRESOLVED_CLAIM_STATUSES = frozenset({"open", "close_failed"})
+_LEG_STATUSES = _UNRESOLVED_CLAIM_STATUSES | {
+    "pending", "entry_unconfirmed", "error", "failed", "closed", "skipped", "venue_missing",
+}
 
 # The venue's "position_not_found_or_not_open" reject. On a reduce-only close
 # it means there is nothing left to reduce — the leg is already flat (its stop
@@ -474,8 +506,88 @@ def _sync_track_record_roster(settings: dict, now: datetime, *, force: bool = Fa
     return wanted
 
 
+class MirrorChanged(ValueError):
+    """An operator reviewed an older roster, account or risk setting."""
+
+
+class LedgerError(ValueError):
+    """The mirror cannot establish which positions it owns."""
+
+
+def _needs_management(entry: dict) -> bool:
+    return bool(
+        entry.get("status") in _UNRESOLVED_CLAIM_STATUSES
+        or entry.get("status") == "entry_unconfirmed" or entry.get("bracket_cancel_pending")
+    )
+
+
+def _wrong_challenge(entry: dict, account: str, attempt: str | None) -> bool:
+    return bool(
+        (entry.get("account_id") and entry["account_id"] != account)
+        or (entry.get("attempt_id") and entry["attempt_id"] != attempt)
+    )
+
+
+def mirror_binding() -> dict:
+    try:
+        binding = kv_get(BINDING_KEY, {})
+    except (TypeError, ValueError) as exc:
+        raise LedgerError("Cannot read the saved mirror account. Check the local ledger.") from exc
+    if not isinstance(binding, dict) or (binding and (
+        not binding.get("account_id") or not isinstance(binding.get("scope"), str) or not binding["scope"]
+    )):
+        raise LedgerError("Cannot verify the saved mirror account. Check the local ledger.")
+    return binding
+
+
+def mirror_revision(settings: dict | None = None) -> str:
+    current = _settings_for_edit() if settings is None else settings
+    fields = [
+        mirror_enabled(current), roster_mode(current), mirror_roster(current),
+        mirror_risk_fraction(current), mirror_binding(), kv_get(ACCOUNT_REVIEW_KEY, False),
+    ]
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def _bind_mirror(account: str, attempt: str | None) -> None:
+    kv_set(BINDING_KEY, {
+        "account_id": account, "attempt_id": attempt, "scope": challenge_key("mirror", account, attempt),
+    })
+
+
+def _activate_challenge(account: str, attempt: str | None, *, enabled: bool) -> bool:
+    """Switch the active ledger, roster clock and last reading in one local transaction."""
+    previous = mirror_binding()
+    scope = challenge_key("mirror", account, attempt)
+    changed = bool(previous and previous["scope"] != scope)
+    state = get_state()
+    if any(_needs_management(leg) and (changed or _wrong_challenge(leg, account, attempt))
+           for leg in state.values()):
+        raise MirrorChanged("Reconnect the account with outstanding mirror orders first.")
+    if changed:
+        if enabled:
+            raise MirrorChanged("Disable the mirror and review the new challenge before switching accounts.")
+        # Leave the old history intact. Never carry entry retries, unpublished
+        # fills or a previous attempt's risk snapshot into a fresh challenge.
+        restored = get_state(scope=scope)
+        if any(_needs_management(leg) for leg in restored.values()):
+            raise LedgerError("An archived challenge still has outstanding orders. Verify the ledger.")
+        kv_set(f"{STATE_KEY}:{previous['scope']}", state)
+        _save_state(restored)
+        kv_set(LAST_RUN_KEY, None)
+        kv_set(UNMANAGED_STATE_KEY, {})
+        kv_set(HALT_STATE_KEY, challenge_halt(account, attempt))
+    _bind_mirror(account, attempt)
+    if kv_get(ACCOUNT_REVIEW_KEY, False):
+        kv_set(ACCOUNT_REVIEW_KEY, False)
+        kv_set(LAST_RUN_KEY, None)
+        return True  # A rotated legacy key also starts a new roster clock.
+    return changed
+
+
 def set_mirror_config(enabled: bool | None = None, strategy_ids: list[str] | None = None,
-                      mode: str | None = None) -> dict:
+                      mode: str | None = None, *, revision: str | None = None,
+                      account: tuple[str, str | None] | None = None) -> dict:
     """Persist the toggle, roster mode and/or roster. New roster entries are
     stamped with the current time so pre-existing open trades are never
     mirrored; entries already on the roster keep their original timestamp.
@@ -492,6 +604,9 @@ def set_mirror_config(enabled: bool | None = None, strategy_ids: list[str] | Non
 
     with kv_write_scope():
         settings = _settings_for_edit()
+        if revision is not None and revision != mirror_revision(settings):
+            raise MirrorChanged("Mirror settings changed. Refresh the roster and review your changes again.")
+        switched = enabled and account and _activate_challenge(*account, enabled=mirror_enabled(settings))
         if cleaned == "track_record":
             if (roster_mode(settings), mirror_roster(settings), mirror_enabled(settings)) != (
                 roster_mode(before), mirror_roster(before), mirror_enabled(before)
@@ -511,6 +626,9 @@ def set_mirror_config(enabled: bool | None = None, strategy_ids: list[str] | Non
                 str(sid).strip(): existing.get(str(sid).strip(), now_iso)
                 for sid in strategy_ids if str(sid or "").strip()
             }
+        if switched:
+            joined = datetime.now(timezone.utc).isoformat()
+            settings[MIRROR_STRATEGIES_KEY] = dict.fromkeys(mirror_roster(settings), joined)
         kv_set("forven:settings", settings)
     if cleaned == "track_record":
         _track_sync["at"] = now
@@ -518,9 +636,17 @@ def set_mirror_config(enabled: bool | None = None, strategy_ids: list[str] | Non
             "mode": roster_mode(settings)}
 
 
-def get_state() -> dict:
-    raw = kv_get(STATE_KEY, {}) or {}
-    return raw if isinstance(raw, dict) else {}
+def get_state(*, scope: str | None = None) -> dict:
+    try:
+        raw = kv_get(f"{STATE_KEY}:{scope}" if scope else STATE_KEY, {})
+    except (TypeError, ValueError) as exc:
+        raise LedgerError("Unreadable mirror ledger. Check orders at Propr and restore a verified snapshot.") from exc
+    if not isinstance(raw, dict) or any(
+        not isinstance(e, dict) or not isinstance(e.get("status"), str) or e["status"] not in _LEG_STATUSES
+        for e in raw.values()
+    ):
+        raise LedgerError("Invalid mirror ledger. Reconcile venue orders and restore a verified snapshot.")
+    return raw
 
 
 def _save_state(state: dict) -> None:
@@ -530,6 +656,18 @@ def _save_state(state: dict) -> None:
 def get_halt_state() -> dict:
     raw = kv_get(HALT_STATE_KEY, {}) or {}
     return raw if isinstance(raw, dict) else {}
+
+
+def challenge_halt(account: str, attempt: str | None) -> dict:
+    """Never use a previous account's equity, daily anchor or limits for this attempt."""
+    if not account:
+        return {}
+    raw = kv_get(challenge_key(HALT_STATE_KEY, account, attempt), {})
+    if not isinstance(raw, dict) or raw and (
+        raw.get("account_id") != account or (raw.get("attempt_id") or "") != (attempt or "")
+    ):
+        raise ValueError("Cannot verify the stored Propr challenge limits.")
+    return raw
 
 
 def get_unmanaged_state() -> dict:
@@ -625,8 +763,8 @@ def _challenge_rules(attempt: dict, equity: float, high_water_mark: float | None
     }
 
 
-def _evaluate_halt(attempt: dict, equity: float, now: datetime) -> dict:
-    """Account-level halt check, persisted for the page.
+def calculate_limits(attempt: dict, equity: float, now: datetime, prev: dict) -> dict:
+    """Account-level halt check. A read-only preview must never set a trading anchor.
 
     Day-start equity anchors the daily-loss rule. PROPR-ANCHOR-1: this used to
     claim OUR first observation of the UTC day was "a strictly tighter proxy
@@ -650,7 +788,6 @@ def _evaluate_halt(attempt: dict, equity: float, now: datetime) -> dict:
     ``anchor_source`` is carried through the day so a day that began blind stays
     flagged as such.
     """
-    prev = get_halt_state()
     day = now.strftime("%Y-%m-%d")
     if str(prev.get("day") or "") == day and _num(prev.get("day_start_equity")):
         day_start = float(prev["day_start_equity"])
@@ -696,13 +833,10 @@ def _evaluate_halt(attempt: dict, equity: float, now: datetime) -> dict:
     # Loss-at-stop room before the hard floor (open risk is subtracted by the tick).
     dd_room = max(0.0, dd_hard_stop_at - dd_used) if dd_allowance > 0 else None
 
-    halt = {
+    return {
         "day": day,
         "day_start_equity": day_start,
         "anchor_source": anchor_source,
-        # The panel should say so when today's daily rule is only partially
-        # enforced (we never saw the day's opening balance).
-        "daily_rule_fully_enforced": anchor_source != "first_observation",
         "equity": equity,
         "daily_loss": daily_loss,
         "daily_loss_limit_usd": rules["daily_loss_limit_usd"],
@@ -724,7 +858,26 @@ def _evaluate_halt(attempt: dict, equity: float, now: datetime) -> dict:
         "reasons": reasons,
         "checked_at": now.isoformat(),
     }
-    kv_set(HALT_STATE_KEY, halt)
+
+
+def _evaluate_halt(attempt: dict, equity: float, now: datetime) -> dict:
+    """Persist the reading and its anchor_source for this specific challenge."""
+    account, attempt_id = attempt_identity(attempt)
+    prev = challenge_halt(account, attempt_id) if account else get_halt_state()
+    if not account and prev.get("account_id"):
+        raise ValueError("The latest Propr reading has no account identity.")
+    halt = calculate_limits(attempt, equity, now, prev)
+    # A cold first observation cannot prove the opening balance. Read-only
+    # previews never claim to have enforced the rule at all.
+    halt["daily_rule_fully_enforced"] = halt["anchor_source"] != "first_observation"
+    if account:
+        halt.update(account_id=account, attempt_id=attempt_id or None)
+        with kv_write_scope():
+            kv_set(challenge_key(HALT_STATE_KEY, account, attempt_id), halt)
+            kv_set(HALT_STATE_KEY, halt)
+    else:
+        kv_set(HALT_STATE_KEY, halt)
+    reasons, day = halt["reasons"], halt["day"]
 
     if reasons and not prev.get("halted"):
         log.warning("Propr mirror HALTED (opens blocked): %s", "; ".join(reasons))
@@ -747,6 +900,7 @@ def _evaluate_halt(attempt: dict, equity: float, now: datetime) -> dict:
         except Exception as exc:
             log.debug("Could not emit propr mirror halt notification: %s", exc)
     elif halt["recovery_mode"] and not prev.get("recovery_mode"):
+        recovery_reason = halt["recovery_reason"]
         log.warning("Propr mirror in RECOVERY MODE: %s", recovery_reason)
         try:
             from forven.notifications import emit_notification
@@ -881,7 +1035,7 @@ def _entry_signal_snapshot(now: datetime) -> dict | None:
     if not isinstance(signals, dict):
         return None
     last_scan = _parse_when(scanner_state.get("last_scan"))
-    if last_scan is None or (now - last_scan) > timedelta(
+    if last_scan is None or last_scan > now or (now - last_scan) > timedelta(
         minutes=RETRY_SIGNAL_MAX_SCAN_AGE_MINUTES
     ):
         return None
@@ -1000,6 +1154,39 @@ def _position_key(propr, asset, direction) -> tuple[str, str]:
     )
 
 
+def _position_size(row: dict) -> float:
+    """Use magnitude for net claims. Venue shorts can have a signed quantity."""
+    sizes: set[float] = set()
+    for key in ("quantity", "size", "szi"):
+        if row.get(key) in (None, ""):
+            continue
+        size = _record_num(row[key])
+        if not size:
+            raise ValueError("cannot verify open position size")
+        sizes.add(abs(size))
+    if len(sizes) != 1:
+        raise ValueError("cannot verify open position size")
+    return sizes.pop()
+
+
+def _positions(propr: Any, account: str | None) -> list[dict]:
+    """A malformed or cross-account read is never evidence of a flat position."""
+    rows = propr.raw_positions()
+    if not isinstance(rows, list):
+        raise ValueError("invalid position list")
+    assets: set[str] = set()
+    for row in rows:
+        if (not isinstance(row, dict) or not (row.get("asset") or row.get("base") or row.get("coin"))
+                or (account and not matches_account(row, account))):
+            raise ValueError("invalid position")
+        names = {propr.normalize_asset(str(row[k])) for k in ("asset", "base", "coin") if row.get(k)}
+        if len(names) != 1 or not (asset := names.pop()) or asset in assets:
+            raise ValueError("ambiguous net position")
+        assets.add(asset)
+        _position_size(row)
+    return rows
+
+
 def _venue_position_keys(propr, positions) -> set[tuple[str, str]]:
     """(asset, side) for every venue position row, sided by the ADAPTER's
     quantity-aware ``position_side`` — a payload with a missing or
@@ -1010,7 +1197,7 @@ def _venue_position_keys(propr, positions) -> set[tuple[str, str]]:
     for pos in positions or []:
         if not isinstance(pos, dict):
             continue
-        asset = propr.normalize_asset(str(pos.get("asset") or pos.get("coin") or ""))
+        asset = propr.normalize_asset(str(pos.get("asset") or pos.get("coin") or pos.get("base") or ""))
         if asset:
             keys.add((asset, propr.position_side(pos)))
     return keys
@@ -1027,12 +1214,14 @@ def _netting_conflict(propr, state: dict, trade_id: str, asset: str, direction: 
     this mirror's open legs and the venue book; an unreadable venue fails
     CLOSED — an order that cannot be verified safe is not placed."""
     opposite = ("short" if direction == "long" else "long")
+    same_side: list[float] = []
     for other_id, other in state.items():
         if other_id == trade_id or not isinstance(other, dict):
             continue
         other_asset = propr.normalize_asset(str(other.get("asset") or ""))
         if other_asset == asset and (
             other.get("bracket_cancel_pending") or other.get("bracket_resize_pending")
+            or other.get("bracket_cancel_unverified") or other.get("close_pending")
         ):
             return (
                 f"bracket cleanup pending: mirrored trade {other_id} still has an "
@@ -1045,15 +1234,26 @@ def _netting_conflict(propr, state: dict, trade_id: str, asset: str, direction: 
                 f"netting conflict: mirrored trade {other_id} holds the opposite side of "
                 f"{asset} and Propr nets one position per asset"
             )
+        if other_asset == asset:
+            same_side.append(_num(other.get("quantity")) or 0.0)
     try:
-        positions = propr.raw_positions() or []
-    except Exception as exc:
-        return f"venue positions unreadable ({exc}) — failing closed on the netting check"
+        binding = mirror_binding()
+        positions = _positions(propr, binding.get("account_id"))
+    except Exception:
+        return "venue positions unreadable — failing closed on the netting check"
     if (asset, opposite) in _venue_position_keys(propr, positions):
         return (
             f"netting conflict: the venue already holds an opposite-side {asset} position "
             "and Propr nets one position per asset"
         )
+    actual = sum(_position_size(row) for row in positions if
+                 propr.normalize_asset(str(row.get("asset") or row.get("coin") or row.get("base"))) == asset)
+    if actual and not same_side:
+        return f"unmanaged position: the mirror does not own the venue's {asset} exposure"
+    if binding and same_side and (
+        not all(same_side) or not math.isclose(actual, sum(same_side), rel_tol=1e-8, abs_tol=1e-12)
+    ):
+        return f"position size mismatch: cannot verify all mirrored claims on {asset}"
     return None
 
 
@@ -1175,8 +1375,9 @@ def _mirror_open(
     if refusal := _entry_refusal(row, settings, now):
         entry.update({"status": "pending", "reason": f"deferred: {refusal}"})
         return
-    account_id, _ = propr.resolve_account()
-    if not account_id:
+    account_id, attempt_id = propr.resolve_account()
+    binding = mirror_binding()
+    if not account_id or (binding and binding["scope"] != challenge_key("mirror", account_id, attempt_id)):
         entry.update(status="pending", reason="deferred: cannot verify the challenge account")
         return
     lev = propr.set_leverage(asset, float(row.get("leverage") or 1.0))
@@ -1187,7 +1388,7 @@ def _mirror_open(
     if refusal := _entry_refusal(row, settings, now):
         entry.update({"status": "pending", "reason": f"deferred: {refusal}"})
         return
-    if propr.resolve_account()[0] != account_id:
+    if propr.resolve_account() != (account_id, attempt_id):
         entry.update(status="pending", reason="deferred: challenge account changed during sizing")
         return
 
@@ -1198,7 +1399,7 @@ def _mirror_open(
     # Only an authoritative fill can turn a reservation into a closeable leg.
     root = f"propr-mirror:{trade_id}"
     entry.update(
-        status="entry_unconfirmed", account_id=str(account_id), requested_size=size,
+        status="entry_unconfirmed", account_id=str(account_id), attempt_id=attempt_id, requested_size=size,
         intent_id=deterministic_ulid(f"{root}:entry"), submitted_at=now.isoformat(),
         reason=_ENTRY_REVIEW, stop_price=float(stop_price), risk_usd=risk_usd,
     )
@@ -1227,7 +1428,7 @@ def _mirror_open(
         )):
             _record_open_error(trade_id, entry, "Venue preflight refused the order. Check liquidity, price and size.")
         return
-    if "account_id" in result and str(result["account_id"]) != str(account_id):
+    if not matches_account(result, str(account_id)):
         return
     for field in ("entry_order_id", "stop_order_id", "take_profit_order_id"):
         value = result.get(field)
@@ -1236,7 +1437,7 @@ def _mirror_open(
     if "stop" in (result.get("protective_leg_failed") or []):
         entry["stop_rejected"] = True
     _save_state(state)
-    _confirm_mirror_entry(propr, trade_id, entry, now)
+    _confirm_mirror_entry(propr, trade_id, entry, now, state)
     if entry["status"] == "open" and risk_budget is not None:
         risk_budget["remaining"] = max(0.0, risk_budget["remaining"] - entry["risk_usd"])
 
@@ -1269,7 +1470,7 @@ def _discover_order_ids(propr: Any, trade_id: str, entry: dict) -> None:
         entry[field] = oid
 
 
-def _confirm_mirror_entry(propr: Any, trade_id: str, entry: dict, now: datetime) -> None:
+def _confirm_mirror_entry(propr: Any, trade_id: str, entry: dict, now: datetime, state: dict) -> None:
     """Never use a mid, the requested size, or a shared position as a fill."""
     if not entry.get("entry_order_id") or (not entry.get("stop_order_id") and not entry.get("stop_rejected")):
         _discover_order_ids(propr, trade_id, entry)
@@ -1281,7 +1482,8 @@ def _confirm_mirror_entry(propr: Any, trade_id: str, entry: dict, now: datetime)
     if fill is None:
         return
     if fill.quantity == 0:
-        entry.update(status="skipped", reason="Venue confirmed no entry fill.", risk_usd=0.0)
+        entry.update(status="skipped", reason="Venue confirmed no entry fill.", risk_usd=0.0,
+                     confirmed_unfilled=True)
         _cancel_bracket_legs(propr, entry["asset"], entry, trade_id=trade_id)
         return
     if not entry.get("stop_order_id") and not entry.get("stop_rejected"):
@@ -1298,29 +1500,33 @@ def _confirm_mirror_entry(propr: Any, trade_id: str, entry: dict, now: datetime)
     )
     if entry.pop("stop_rejected", False):
         _rearm_or_close_unprotected(
-            propr, trade_id, entry, entry["asset"], entry["direction"], stop_price, now,
+            propr, trade_id, entry, entry["asset"], entry["direction"], stop_price, now, state,
         )
+    if entry["status"] == "open" and entry.get("stop_order_id"):
+        # A batch may return a stop ID even if the order is already rejected.
+        # Check it before admitting the next entry in this same pass.
+        _, stop = _read_order_row(propr, str(entry["stop_order_id"]))
+        _check_protection(trade_id, entry, stop)
 
 
 def _rearm_or_close_unprotected(
     propr, trade_id: str, entry: dict, asset: str, direction: str,
-    stop_price: float, now: datetime,
+    stop_price: float, now: datetime, state: dict,
 ) -> None:
     """Arm a rejected stop leg standalone; flatten the mirror if it won't arm."""
     quantity = _num(entry.get("quantity")) or 0.0
     rearmed = None
     try:
         rearmed = propr.place_protective_stop(asset, direction, quantity, float(stop_price))
-    except Exception as exc:
-        log.error("Propr mirror: stop re-arm for trade %s raised: %s", trade_id, exc)
-        rearmed = {"error": str(exc)}
+    except Exception:
+        log.error("Propr mirror: cannot verify replacement stop for trade %s", trade_id)
     if isinstance(rearmed, dict) and not rearmed.get("error") and rearmed.get("stop_order_id"):
         entry["stop_order_id"] = str(rearmed["stop_order_id"])
         entry["protective_stop_rearmed"] = True
         log.warning("Propr mirror: re-armed the rejected stop leg for trade %s", trade_id)
         return
 
-    err = (rearmed or {}).get("error") if isinstance(rearmed, dict) else rearmed
+    err = "Check the protective orders on the original Propr account."
     entry["stop_unarmed"] = True
     entry["reason"] = f"stop leg rejected and could not be re-armed: {err}"
     log.critical(
@@ -1347,15 +1553,39 @@ def _rearm_or_close_unprotected(
     # worse outcome than an unmirrored trade. _mirror_close sets the terminal
     # status (closed / retryable error) itself.
     try:
-        _mirror_close(propr, trade_id, entry, now)
-    except Exception as exc:
-        log.error("Propr mirror: emergency close of unprotected %s failed: %s", trade_id, exc)
-        entry["status"] = "error"
-        entry["reason"] = f"unprotected and emergency close raised: {exc}"
+        _mirror_close(propr, trade_id, entry, now, state)
+    except Exception:
+        # An entry error is eligible to open again. This is a *filled* leg.
+        log.error("Propr mirror: cannot verify emergency exit for %s", trade_id)
+        entry["status"] = "close_failed"
+        entry["reason"] = "Emergency exit unconfirmed. Review the position and its stop at Propr."
 
 
 _BRACKET_KEYS = ("stop_order_id", "take_profit_order_id")
 _CANCEL_THROTTLED = "venue rate limited bracket cleanup; retry next tick"
+_CANCELLED = frozenset({"cancelled", "canceled", "rejected", "expired"})
+
+
+def _check_protection(trade_id: str, entry: dict, stop: dict | None) -> None:
+    """Pause entries on missing protection without duplicating a stop or blocking an exit."""
+    status = _order_row_status(stop) if stop else ""
+    if status in _CANCELLED:
+        warning = "The venue stop is no longer active. Check protection at Propr."
+    elif not stop or status not in {"open", "new", "pending", "partially_filled"} or (
+        _bracket_identity_conflicts(entry, "stop_order_id", stop) or stop.get("error")
+    ):
+        warning = "Cannot confirm an active protective stop. Check the order at Propr."
+    elif "quantity" in stop and not math.isclose(
+        (_num(stop["quantity"]) or 0.0) - (_order_row_filled_size(stop) or 0.0),
+        _num(entry.get("quantity")) or 0.0, rel_tol=1e-8, abs_tol=1e-12,
+    ):
+        warning = "The remaining stop size differs from the mirror position. Review exposure at Propr."
+    else:
+        entry.pop("protection_warning", None)
+        return
+    if entry.get("protection_warning") != warning:
+        _notify_mirror_failure(trade_id, entry, "stop verification", reason=warning)
+    entry["protection_warning"] = warning
 
 
 def _remember_retired_partial(entry: dict, leg_key: str, order: dict | None) -> None:
@@ -1422,7 +1652,7 @@ def _retired_bracket_error(
         return "unattributed partial fill; review required"
     if status == "filled" and str(entry.get("bracket_filled") or "").strip().lower() == label:
         return None
-    if status in ("cancelled", "canceled", "rejected", "expired"):
+    if status in _CANCELLED:
         return None
     state = status or ("absent" if readable else "unreadable")
     return f"fresh order state was {state}; bracket reconciliation pending"
@@ -1432,7 +1662,9 @@ def _cancel_retired_order(
     propr: Any, asset: str, entry: dict, leg_key: str, *, retry: bool, throttled: bool
 ) -> str | None:
     """Read pending orders first. Only retry a write for a known working order."""
-    if entry.get("status") not in ("closed", "venue_missing"):
+    if entry.get("status") not in ("closed", "venue_missing") and not (
+        entry.get("status") == "skipped" and entry.get("confirmed_unfilled") is True
+    ):
         return "leg has not retired; preserve protection and review pending cleanup"
     leg_id = entry[leg_key]
     partial = False
@@ -1457,9 +1689,9 @@ def _cancel_retired_order(
         message = str(cancelled["error"])
         if "too_many_requests" in message.lower() or "429" in message.split():
             return _CANCEL_THROTTLED
-        if "/" in message:
-            return "venue rejected the cancellation; check order history"
-        return message
+        return "venue unavailable" if message == "venue unavailable" else "cancel endpoint unavailable"
+    if cancelled.get("sim") or (entry.get("account_id") and not matches_account(cancelled, entry["account_id"])):
+        return "venue did not confirm cancellation on the original account"
     if "order_id" in cancelled and str(cancelled["order_id"]) != str(leg_id):
         return "venue returned a mismatched order id"
     if cancelled.get("already_filled_or_cancelled") or partial:
@@ -1580,6 +1812,8 @@ def _rearm_deferred_leg(propr, trade_id: str, entry: dict, asset: str, direction
             rearmed = {"error": str(exc)}
         if isinstance(rearmed, dict) and not rearmed.get("error") and rearmed.get("stop_order_id"):
             entry["stop_order_id"] = str(rearmed["stop_order_id"])
+            entry.pop("bracket_partial_accounted_stop_order_id", None)
+            entry.pop("protection_warning", None)
             entry.pop("stop_unarmed", None)
             log.warning(
                 "Propr mirror: re-armed the stop for trade %s while its close waits", trade_id
@@ -1610,11 +1844,17 @@ def _rearm_deferred_leg(propr, trade_id: str, entry: dict, asset: str, direction
         log.debug("Could not emit propr mirror unprotected notification: %s", exc)
 
 
-def _mirror_close(propr, trade_id: str, entry: dict, now: datetime, state: dict | None = None) -> None:
+def _mirror_close(propr: Any, trade_id: str, entry: dict, now: datetime, state: dict | None = None) -> None:
     asset = propr.normalize_asset(str(entry.get("asset") or ""))
     direction = str(entry.get("direction") or "").strip().lower()
-    quantity = float(entry.get("quantity") or 0)
-    if quantity <= 0:
+    quantity = _record_num(entry.get("quantity"))
+    if not asset or direction not in ("long", "short") or quantity is None or quantity < 0:
+        _defer_close(trade_id, entry, "Cannot verify the position identity or quantity. Check the venue.")
+        return
+    if entry.get("close_pending"):
+        _verify_pending_close(propr, trade_id, entry, now)
+        return
+    if quantity == 0:
         entry.update({"status": "closed", "reason": "nothing to close (zero mirrored quantity)"})
         # A zero-claim leg can still carry live bracket orders (e.g. its claim
         # was consumed piecemeal by partial fills) — a terminal record must not
@@ -1639,6 +1879,13 @@ def _mirror_close(propr, trade_id: str, entry: dict, now: datetime, state: dict 
     # blind full-quantity close this function exists to prevent. The claim
     # clears when venue state proves it flat (venue_missing / a flat side) or
     # a bracket fill retires it.
+    if any(
+        tid != trade_id and e.get("status") == "entry_unconfirmed"
+        and _position_key(propr, e.get("asset"), e.get("direction")) == key
+        for tid, e in (state or {}).items()
+    ):
+        _defer_close(trade_id, entry, "Cannot verify a pending entry's share of this position.")
+        return
     others = [
         (tid, e) for tid, e in (state or {}).items()
         if tid != trade_id and isinstance(e, dict)
@@ -1665,15 +1912,17 @@ def _mirror_close(propr, trade_id: str, entry: dict, now: datetime, state: dict 
                 cancelled = propr.cancel_order(asset, oid)
                 if not isinstance(cancelled, dict):
                     cancel_errors[leg_key] = "venue returned no cancellation result"
-                elif cancelled.get("error"):
-                    cancel_errors[leg_key] = str(cancelled["error"])
-                elif cancelled.get("already_filled_or_cancelled"):
+                elif (cancelled.get("error") or cancelled.get("sim")
+                      or (entry.get("account_id") and not matches_account(cancelled, entry["account_id"]))
+                      or str(cancelled.get("order_id", oid)) != str(oid)):
+                    cancel_errors[leg_key] = "venue did not verify the requested cancellation"
+                elif cancelled.get("already_filled_or_cancelled") or cancelled.get("cancelled") is not True:
                     cancel_errors[leg_key] = (
                         "venue says already filled or cancelled; order state not yet confirmed"
                     )
-            except Exception as exc:
-                cancel_errors[leg_key] = str(exc)
-                log.debug("Propr mirror: bracket cancel %s before close failed: %s", oid, exc)
+            except Exception:
+                cancel_errors[leg_key] = "cancellation receipt unavailable"
+                log.debug("Propr mirror: bracket cancel %s before close failed", oid)
         orders = _read_order_rows(propr)
         if orders is None:
             _defer_close(trade_id, entry, (
@@ -1696,6 +1945,9 @@ def _mirror_close(propr, trade_id: str, entry: dict, now: datetime, state: dict 
                 # Absent from the listing after a cancel that raised nothing:
                 # it was resting and is now gone — no fill to account.
                 continue
+            if _bracket_identity_conflicts(entry, leg_key, order):
+                cancel_errors[leg_key] = "venue returned conflicting order details"
+                continue
             status = _order_row_status(order)
             if status == "filled":
                 entry.update({
@@ -1714,12 +1966,11 @@ def _mirror_close(propr, trade_id: str, entry: dict, now: datetime, state: dict 
                     "placed — retiring the leg instead of closing", label, trade_id,
                 )
                 return
-            if status in ("cancelled", "canceled", "rejected", "expired"):
+            if status in _CANCELLED:
                 # Even if the cancellation call itself failed, the fresh order
                 # row proves this bracket can no longer race the close.
                 cancel_errors.pop(leg_key, None)
-                continue
-            if status == "partially_filled":
+            if status == "partially_filled" or status in _CANCELLED:
                 filled_so_far = float(_order_row_filled_size(order) or 0.0)
                 accounted_key = f"bracket_partial_accounted_{leg_key}"
                 accounted = float(_num(entry.get(accounted_key)) or 0.0)
@@ -1758,7 +2009,7 @@ def _mirror_close(propr, trade_id: str, entry: dict, now: datetime, state: dict 
             return
         entry.pop("bracket_cancel_unverified", None)
         try:
-            positions = propr.raw_positions() or []
+            positions = _positions(propr, entry.get("account_id"))
         except Exception:
             # Unreadable venue + shared side: deferring is the only close that
             # cannot be wrong. Brackets are already cancelled, so re-arm the
@@ -1774,12 +2025,15 @@ def _mirror_close(propr, trade_id: str, entry: dict, now: datetime, state: dict 
         for pos in positions:
             if not isinstance(pos, dict):
                 continue
-            pos_asset = propr.normalize_asset(str(pos.get("asset") or pos.get("coin") or ""))
+            pos_asset = propr.normalize_asset(str(pos.get("asset") or pos.get("coin") or pos.get("base") or ""))
             if pos_asset == key[0] and propr.position_side(pos) == key[1]:
-                venue_qty += abs(
-                    _num(pos.get("quantity")) or _num(pos.get("size")) or _num(pos.get("szi")) or 0.0
-                )
-        other_claims = sum(float(_num(e.get("quantity")) or 0.0) for _, e in others)
+                venue_qty += _position_size(pos)
+        claims = [_num(e.get("quantity")) for _, e in others]
+        if None in claims:
+            _defer_close(trade_id, entry, "Cannot verify another leg's share of the position.")
+            _rearm_deferred_leg(propr, trade_id, entry, asset, direction)
+            return
+        other_claims = sum(claims)
         if venue_qty <= 1e-12:
             # One flat read is NOT proof: _retire_venue_missing_legs demands
             # _VENUE_MISSING_TICKS consecutive misses precisely because a
@@ -1820,117 +2074,96 @@ def _mirror_close(propr, trade_id: str, entry: dict, now: datetime, state: dict 
             )
 
     ask_qty = quantity if clamped_from is None else closable
-    result = propr.close_position(asset, ask_qty, "sell" if direction == "long" else "buy")
+    # A reduce-only order can still consume a same-side sibling. Persist the
+    # outstanding request before dispatch, including on the emergency path.
+    pending = {"quantity": ask_qty, "submitted_at": now.isoformat(), "shared": bool(others)}
+    entry["close_pending"] = pending
+    if state is not None:
+        try:
+            _save_state(state)
+        except Exception:
+            entry.pop("close_pending")
+            _defer_close(trade_id, entry, "Could not record the exit request. Check local storage.")
+            if others:
+                _rearm_deferred_leg(propr, trade_id, entry, asset, direction)
+            return
 
-    # A no-position reject is terminal on the FIRST attempt: the venue has
-    # nothing this reduce-only close could reduce — the leg is already flat
-    # (its stop filled first, or per-asset netting consumed it) — and no
-    # number of retries changes that. Recorded as closed-at-venue, not
-    # alarmed as a failure: before this branch existed each such close burned
-    # MAX_CLOSE_ATTEMPTS rejects and a close_failed notification for a
-    # position that no longer existed.
-    if (
-        isinstance(result, dict)
-        and result.get("error")
-        and result.get("error_code") == _PROPR_CODE_NO_POSITION
-    ):
-        entry.update({
-            "status": "closed",
-            "reason": "venue reported no open position to reduce (13065) — already flat",
-            "venue_position_missing": True,
-            "closed_at": now.isoformat(),
-        })
-        _cancel_bracket_legs(propr, asset, entry, trade_id=trade_id)
-        log.warning(
-            "Propr mirror: close for trade %s found no venue position (13065) — "
-            "recording the leg as already closed", trade_id,
-        )
+    try:
+        result = propr.close_position(asset, ask_qty, "sell" if direction == "long" else "buy")
+    except Exception:
+        result = None  # Dispatch may have succeeded. Never repeat it on a timeout.
+
+    if isinstance(result, dict) and matches_account(result, entry.get("account_id") or ""):
+        # Only a definite venue rejection without a fill can authorize a retry.
+        code = result.get("error_code")
+        if result.get("error") and isinstance(code, int) and not isinstance(code, bool) and not result.get("filled_size"):
+            entry.pop("close_pending")
+            if code == _PROPR_CODE_NO_POSITION:
+                entry.update(status="closed", venue_position_missing=True, closed_at=now.isoformat(),
+                             reason="Venue reported no open position to reduce (13065).")
+                _cancel_bracket_legs(propr, asset, entry, trade_id=trade_id)
+            else:
+                _defer_close(trade_id, entry, f"Venue rejected the close (code {code}).")
+                if others:
+                    _rearm_deferred_leg(propr, trade_id, entry, asset, direction)
+            return
+        oid = result.get("order_id") or result.get("exit_order_id")
+        if isinstance(oid, (str, int)) and not isinstance(oid, bool) and str(oid).strip():
+            if str(result.get("exit_order_id", oid)) == str(oid):
+                pending["order_id"] = str(oid)
+
+    fill = confirmed_close_receipt(result, ask_qty, entry.get("account_id"))
+    if fill is None:
+        entry["reason"] = "Exit unconfirmed: no fill confirmed. Check the order and remaining exposure at Propr."
+        if others:
+            # The pre-close procedure removed our own stop. A blind replacement
+            # after an unknown fill could consume the other leg.
+            entry["stop_unarmed"] = True
+        _notify_mirror_failure(trade_id, entry, "close")
         return
-    # PROPR-CLOSE-1: gate the "closed" transition AND the bracket-leg cancels on
-    # a fill that CONFIRMS THE WHOLE MIRRORED QUANTITY. Marking a close "closed"
-    # retires the position from this ledger AND cancels its stop/TP — leaving a
-    # REAL open position on the challenge account with no protection and nothing
-    # left watching it. forven/exchange/propr.py::close_position errors on a
-    # rejected/cancelled order or a NON-POSITIVE filled quantity, so its clean
-    # return only rules out a zero fill: a reduce-only market close that fills 0.4
-    # of 1.0 comes back clean and would retire a still-open 0.6 leg. Re-check the
-    # quantity here — one layer must not own the whole invariant.
-    #
-    # A SHORT fill keeps the entry OPEN at its residual size with the bracket legs
-    # INTACT (the residual stays protected) and retries next tick; closes are
-    # reduce-only, so a duplicate close is harmless by construction, whereas a
-    # false "closed" is not.
-    _errored = not isinstance(result, dict) or bool(result.get("error"))
-    _fill_reported = isinstance(result, dict) and "filled_size" in result
-    filled = _num(result.get("filled_size")) if _fill_reported else None
-    # The venue-quantized size the adapter actually asked for; anything it could
-    # not accept is dust below one size step, not a leg we can retry.
-    _requested = _num((result or {}).get("requested_size")) if isinstance(result, dict) else None
-    _fillable = _requested if (_requested is not None and _requested <= ask_qty) else ask_qty
-    _tolerance = max(_fillable * _CLOSE_FILL_TOLERANCE_FRAC, 1e-9)
-    # Only a CLEAN payload may shrink the mirrored quantity: on an errored one the
-    # reported fill is not trustworthy, and a reduce-only close asking for more
-    # than is left is harmless (the venue caps it) while asking for too little
-    # strands the remainder. A CLAMPED close measures the fill against the
-    # LEDGER quantity, not the order: even a fully-filled clamped order leaves
-    # a residual claim, which must stay open and bracketed (the partial branch)
-    # rather than be retired on a guess about who consumed the deficit — and a
-    # clamped close with no fill confirmation retries instead of assuming.
-    _close_target = _fillable if clamped_from is None else quantity
-    _short_fill = not _errored and filled is not None and (filled + _tolerance) < _close_target
-    if (
-        not _errored and not _short_fill
-        and (filled is not None or not _fill_reported)
-        and clamped_from is None
-    ):
-        entry.update({
-            "status": "closed",
-            "reason": None,
-            "exit_price": result.get("exit_price"),
-            "closed_quantity": filled,
-            "closed_at": now.isoformat(),
-        })
+    _apply_close_fill(propr, trade_id, entry, fill, now)
+
+
+def _verify_pending_close(propr: Any, trade_id: str, entry: dict, now: datetime) -> None:
+    """Recover lost exit receipts from the exact order, never a net position change."""
+    pending = entry.get("close_pending")
+    if not isinstance(pending, dict) or not pending.get("order_id"):
+        return
+    readable, order = _read_order_row(propr, str(pending["order_id"]))
+    fill = confirmed_close_order(entry, order) if readable and order else None
+    if fill is not None:
+        _apply_close_fill(propr, trade_id, entry, fill, now)
+
+
+def _apply_close_fill(propr: Any, trade_id: str, entry: dict, fill: EntryFill, now: datetime) -> None:
+    """Book only the measured reduction. A clamped or partial fill leaves a live claim."""
+    quantity = _num(entry.get("quantity"))
+    if not quantity or fill.quantity > quantity * (1 + 1e-9):
+        return
+    pending = entry.pop("close_pending")
+    asset = propr.normalize_asset(entry["asset"])
+    if pending.get("order_id"):
+        entry["exit_order_id"] = pending["order_id"]
+    tolerance = quantity * _CLOSE_FILL_TOLERANCE_FRAC
+    if fill.quantity > 0 and quantity - fill.quantity <= tolerance:
+        entry.update(status="closed", reason=None, exit_price=fill.price,
+                     closed_quantity=fill.quantity, closed_at=now.isoformat())
         _cancel_bracket_legs(propr, asset, entry, trade_id=trade_id)
-        log.info("Propr mirror CLOSE %s %s for trade %s", asset, direction, trade_id)
+        log.info("Propr mirror CLOSE %s %s for trade %s", asset, entry["direction"], trade_id)
+        return
+
+    if fill.quantity:
+        residual = quantity - fill.quantity
+        entry.update(
+            quantity=residual, exit_price=fill.price, partial_close_at=now.isoformat(),
+            partial_close_filled=float(entry.get("partial_close_filled") or 0.0) + fill.quantity,
+        )
+        reason = f"partial close ({fill.quantity:.10g}/{quantity:.10g}) — residual {residual:.10g} still open"
     else:
-        attempts = int(entry.get("close_attempts") or 0) + 1
-        entry["close_attempts"] = attempts
-        if _short_fill:
-            residual = round(max(quantity - float(filled or 0.0), 0.0), 10)
-            # Shrink to what is REALLY still on the venue so the next reduce-only
-            # close asks for the residual, and record the partial for the panel.
-            entry["quantity"] = residual
-            entry["status"] = "open"
-            entry["partial_close_filled"] = float(entry.get("partial_close_filled") or 0.0) + float(filled or 0.0)
-            entry["partial_close_at"] = now.isoformat()
-            if result.get("exit_price") is not None:
-                entry["exit_price"] = result.get("exit_price")
-            entry["reason"] = (
-                f"partial close ({float(filled or 0.0):.10g}/{_fillable:.10g}) — residual "
-                f"{residual:.10g} still open (retrying reduce-only)"
-            )
-            log.warning(
-                "Propr mirror PARTIAL close %s %s for trade %s: filled %s of %s, residual %s "
-                "kept open", asset, direction, trade_id, filled, _fillable, residual,
-            )
-        elif isinstance(result, dict) and not result.get("error"):
-            entry["reason"] = (
-                "close order accepted but no fill confirmed — position assumed still "
-                "open (retrying reduce-only)"
-            )
-        else:
-            entry["reason"] = str((result or {}).get("error") or "close rejected")
-        if attempts >= MAX_CLOSE_ATTEMPTS:
-            entry["status"] = "close_failed"
-            log.error("Propr mirror: close for trade %s FAILED after %d attempts: %s",
-                      trade_id, attempts, entry["reason"])
-            _notify_mirror_failure(trade_id, entry, "close")
-        # RACE-1: on the multi-leg path the brackets were cancelled ahead of
-        # the close — any outcome that leaves quantity on the venue (partial
-        # residual, unconfirmed fill, rejected close) is unprotected until the
-        # retry lands. Re-arm the stop for whatever claim remains.
-        if others and float(_num(entry.get("quantity")) or 0.0) > 0:
-            _rearm_deferred_leg(propr, trade_id, entry, asset, direction)
+        reason = "Propr confirmed the exit order expired or was rejected without a fill."
+    _defer_close(trade_id, entry, reason)
+    if pending.get("shared"):
+        _rearm_deferred_leg(propr, trade_id, entry, asset, entry["direction"])
 
 
 # Order-row readers, local to the mirror because forven/exchange/ is
@@ -1978,13 +2211,18 @@ def _read_order_rows(propr) -> dict[str, dict] | None:
     empty)."""
     try:
         rows: dict[str, dict] = {}
-        for order in propr.list_orders() or []:
+        orders = propr.list_orders()
+        if not isinstance(orders, list):
+            return None
+        for order in orders:
             oid = _order_row_id(order)
             if oid:
+                if oid in rows and rows[oid] != order:
+                    return None
                 rows[oid] = order
         return rows
-    except Exception as exc:
-        log.debug("Propr mirror: order read failed: %s", exc)
+    except Exception:
+        log.debug("Propr mirror: order read failed")
         return None
 
 
@@ -2001,8 +2239,8 @@ def _read_order_row(propr, order_id: str) -> tuple[bool, dict | None]:
                 log.error("Propr mirror: exact order read returned a mismatched row for %s", wanted)
                 return False, None
             return True, order
-        except Exception as exc:
-            log.debug("Propr mirror: exact order read failed for %s: %s", wanted, exc)
+        except Exception:
+            log.debug("Propr mirror: exact order read failed for %s", wanted)
             return False, None
     rows = _read_order_rows(propr)
     return rows is not None, rows.get(wanted) if rows is not None else None
@@ -2042,20 +2280,26 @@ def _resize_sibling_bracket(propr, trade_id: str, entry: dict, filled_leg_key: s
     sibling_row = orders.get(str(sibling_oid))
     trigger = _order_row_trigger_price(sibling_row) if sibling_row else None
     cancelled = None
-    try:
-        cancelled = propr.cancel_order(asset, sibling_oid)
-    except Exception as exc:
-        cancelled = {"error": str(exc)}
-    if not isinstance(cancelled, dict):
-        cancelled = {"error": "venue returned no cancellation result"}
-    if cancelled.get("already_filled_or_cancelled"):
+    if not sibling_row or not _bracket_identity_conflicts(entry, sibling_key, sibling_row):
+        try:
+            cancelled = propr.cancel_order(asset, sibling_oid)
+        except Exception:
+            pass
+    if not isinstance(cancelled, dict) or cancelled.get("error") or cancelled.get("sim") or (
+        entry.get("account_id") and not matches_account(cancelled, entry["account_id"])
+    ) or (
+        str(cancelled.get("order_id", sibling_oid)) != str(sibling_oid)
+    ):
+        cancelled = {"error": "venue did not confirm the requested cancellation"}
+    elif cancelled.get("already_filled_or_cancelled"):
         # A 400 deliberately conflates already-filled with already-cancelled.
         # Re-read once: only an explicit terminal cancellation permits a
         # replacement; filled/partial/absent remains for the attribution pass.
-        refreshed = _read_order_rows(propr)
-        refreshed_row = refreshed.get(str(sibling_oid)) if refreshed is not None else None
+        _, refreshed_row = _read_order_row(propr, str(sibling_oid))
         refreshed_status = _order_row_status(refreshed_row) if refreshed_row else ""
-        if refreshed_status in ("cancelled", "canceled", "rejected", "expired"):
+        if (refreshed_status in _CANCELLED
+                and not _bracket_identity_conflicts(entry, sibling_key, refreshed_row)
+                and not _order_row_filled_size(refreshed_row)):
             sibling_row = refreshed_row
             trigger = _order_row_trigger_price(sibling_row) or trigger
             cancelled = {"cancelled": True, "order_id": str(sibling_oid)}
@@ -2066,6 +2310,8 @@ def _resize_sibling_bracket(propr, trade_id: str, entry: dict, filled_leg_key: s
                     f"state was {refreshed_status or 'absent'}"
                 )
             }
+    elif cancelled.get("cancelled") is not True:
+        cancelled = {"error": "venue did not confirm cancellation"}
     if cancelled.get("error"):
         message = f"could not verify cancellation of sibling bracket {sibling_oid}: {cancelled['error']}"
         entry["bracket_resize_error"] = message
@@ -2079,6 +2325,7 @@ def _resize_sibling_bracket(propr, trade_id: str, entry: dict, filled_leg_key: s
         return
     entry.pop("bracket_resize_error", None)
     entry[sibling_key] = None
+    entry.pop(f"bracket_partial_accounted_{sibling_key}", None)
     if sibling_key == "stop_order_id":
         if trigger and not _num(entry.get("stop_price")):
             entry["stop_price"] = float(trigger)
@@ -2145,8 +2392,33 @@ def _retire_bracket_filled_legs(propr, state: dict, now: datetime, summary: dict
     orders = _read_order_rows(propr)
     if orders is None:
         log.debug("Propr mirror: order read failed — skipping leg attribution")
+        for trade_id, entry in open_legs:
+            if entry.get("stop_order_id"):
+                _check_protection(trade_id, entry, None)
         return
     for trade_id, entry in open_legs:
+        checked_stop_id = entry.get("stop_order_id")
+        # The venue list is only a recent window. Query older orders by id,
+        # particularly when a protection order previously needed review.
+        for leg_key in _BRACKET_KEYS:
+            oid = entry.get(leg_key)
+            if (oid and str(oid) not in orders and (entry.get("account_id") or entry.get("bracket_review"))
+                    and callable(getattr(propr, "get_order", None))):
+                _, exact = _read_order_row(propr, str(oid))
+                if exact:
+                    orders[str(oid)] = exact
+        conflicts = [
+            key for key in _BRACKET_KEYS if entry.get(key) and (
+                (_bracket_identity_conflicts(entry, key, orders[str(entry[key])]))
+                if str(entry[key]) in orders else key in (entry.get("bracket_review") or [])
+            )
+        ]
+        if conflicts:
+            entry["bracket_review"] = conflicts
+            entry["reason"] = "Conflicting protective order details. Check the orders at Propr."
+            continue
+        if entry.pop("bracket_review", None):
+            entry["reason"] = None
         resize_pending = entry.get("bracket_resize_pending")
         if isinstance(resize_pending, dict):
             filled_leg_key = str(resize_pending.get("filled_leg_key") or "")
@@ -2165,7 +2437,7 @@ def _retire_bracket_filled_legs(propr, state: dict, now: datetime, summary: dict
             if order is None:
                 continue
             status = _order_row_status(order)
-            if status == "partially_filled":
+            if status == "partially_filled" or status in _CANCELLED:
                 # Book the partially-filled bracket against THIS leg's claim so
                 # sibling closes clamp against fresh numbers (Codex P1 on #116).
                 # Cumulative-tracked PER BRACKET (stop and TP can both partially
@@ -2245,6 +2517,13 @@ def _retire_bracket_filled_legs(propr, state: dict, now: datetime, summary: dict
                 trade_id=trade_id, skip_leg_keys={leg_key},
             )
             break
+        if entry.get("status") in _UNRESOLVED_CLAIM_STATUSES and entry.get("stop_order_id"):
+            stop = orders.get(str(entry["stop_order_id"]))
+            if not stop and entry.get("account_id") and str(entry["stop_order_id"]) != str(checked_stop_id):
+                # A partial TP fill can replace the stop after the list read.
+                _, stop = _read_order_row(propr, str(entry["stop_order_id"]))
+            if stop or entry.get("account_id"):
+                _check_protection(trade_id, entry, stop)
 
 
 def _retire_venue_missing_legs(propr, state: dict, venue_keys: set, now: datetime, summary: dict) -> None:
@@ -2308,7 +2587,9 @@ def _retire_venue_missing_legs(propr, state: dict, venue_keys: set, now: datetim
             log.debug("Could not emit propr mirror venue-missing notification: %s", exc)
 
 
-def _reconcile_unmanaged_positions(propr, state: dict, now: datetime, summary: dict) -> None:
+def _reconcile_unmanaged_positions(
+    propr: Any, state: dict, now: datetime, summary: dict, *, account: str | None = None,
+) -> None:
     """PROPR-LEDGER-1: report venue positions this mirror is not tracking.
 
     KV state is the ONLY record of a mirrored position — a dropped write, a
@@ -2327,10 +2608,13 @@ def _reconcile_unmanaged_positions(propr, state: dict, now: datetime, summary: d
     The same read feeds the reverse check, PROPR-LEDGER-2 (see
     ``_retire_venue_missing_legs``): tracked legs with no venue position left
     are retired instead of tracked forever."""
+    accounts = {str(e["account_id"]) for e in state.values() if e.get("account_id")
+                and e.get("status") in _UNRESOLVED_CLAIM_STATUSES}
     try:
-        positions = propr.raw_positions() or []
-    except Exception as exc:
-        log.debug("Propr mirror: venue position read failed: %s", exc)
+        positions = _positions(propr, account or next(iter(accounts), None))
+    except Exception:
+        summary.setdefault("halted", []).append("Cannot verify open positions. Check account access and retry.")
+        log.debug("Propr mirror: venue position read failed")
         return
 
     venue_keys = _venue_position_keys(propr, positions)
@@ -2348,14 +2632,15 @@ def _reconcile_unmanaged_positions(propr, state: dict, now: datetime, summary: d
     for pos in positions:
         if not isinstance(pos, dict):
             continue
-        asset = propr.normalize_asset(str(pos.get("asset") or pos.get("coin") or ""))
+        asset = propr.normalize_asset(str(pos.get("asset") or pos.get("coin") or pos.get("base") or ""))
         side = propr.position_side(pos)
         if not asset or (asset, side) in tracked:
             continue
         unmanaged[f"{asset}:{side}"] = {
             "asset": asset,
             "direction": side,
-            "quantity": pos.get("quantity") or pos.get("size"),
+            "quantity": pos.get("quantity") or pos.get("size") or pos.get("szi"),
+            "account_id": pos.get("accountId") or pos.get("account_id") or account or next(iter(accounts), None),
             "position_id": pos.get("positionId") or pos.get("id"),
             "seen_at": now.isoformat(),
         }
@@ -2410,10 +2695,7 @@ def mirror_tick() -> dict:
     """A scheduler pass must never overlap a manual pass or another worker."""
     if not propr_enabled():
         return {"skipped": "propr disabled"}
-    from forven.db import FORVEN_DB
-
-    path = Path(FORVEN_DB).resolve()
-    lock = FileLock(path.with_name(f".{path.name}.propr-mirror.lock"), timeout=0, mode=0o600)
+    lock = mirror_lock()
     try:
         lock.acquire()
     except Timeout:
@@ -2421,23 +2703,38 @@ def mirror_tick() -> dict:
     except OSError:
         return {"errors": 1, "error": "Cannot lock the mirror ledger. Check storage permissions and retry."}
     try:
-        return _mirror_tick_locked()
-    except Exception as exc:
-        log.error("Propr mirror stopped during reconciliation (%s). Check the ledger.", type(exc).__name__)
-        return {"errors": 1, "error": "Could not verify mirror state. Review orders and local storage before retrying."}
+        return run_locked()
     finally:
         lock.release()
 
 
-def _mirror_tick_locked() -> dict:
-    settings = _settings()
-    if not mirror_enabled(settings):
+def run_locked(*, exits_only: bool = False) -> dict:
+    """Caller holds the profile lock, including during any manual review checks."""
+    try:
+        result = _mirror_tick_locked(exits_only=exits_only)
+    except Exception as exc:
+        log.error("Propr mirror stopped during reconciliation (%s). Check the ledger.", type(exc).__name__)
+        result = {"errors": 1, "error": "Could not verify mirror state. Review orders and local storage before retrying."}
+    if result.get("skipped") != "mirror disabled":
+        try:
+            kv_set(LAST_RUN_KEY, run_report(result, exits_only=exits_only))
+        except Exception:
+            log.warning("Could not record the last Propr run.")
+    return result
+
+
+def _mirror_tick_locked(*, exits_only: bool = False) -> dict:
+    settings = _settings_for_edit()
+    if not mirror_enabled(settings) and not exits_only:
         return {"skipped": "mirror disabled"}
-    state = kv_get(STATE_KEY, {})
-    if not isinstance(state, dict) or any(not isinstance(e, dict) for e in state.values()):
-        return {"errors": 1, "error": "Invalid mirror ledger. Reconcile venue orders and restore a verified snapshot."}
-    roster = mirror_roster(settings)
-    if roster_mode(settings) == "track_record":
+    try:
+        state = get_state()
+        binding = mirror_binding()
+    except LedgerError as exc:
+        return {"errors": 1, "error": str(exc)}
+    roster = {} if exits_only else mirror_roster(settings)
+    evidence_failed = False
+    if not exits_only and roster_mode(settings) == "track_record":
         try:
             roster = _sync_track_record_roster(settings, datetime.now(timezone.utc))
         except Exception:
@@ -2445,13 +2742,14 @@ def _mirror_tick_locked() -> dict:
             # legs or grant new entries based on the previous verdict.
             log.warning("Cannot refresh Propr evidence. Holding new entries until the next roster check.")
             roster = {}
-    if not roster and not any(
-        isinstance(e, dict) and (
-            e.get("status") in _UNRESOLVED_CLAIM_STATUSES or e.get("bracket_cancel_pending")
-            or e.get("status") == "entry_unconfirmed"
-        )
-        for e in state.values()
-    ):
+            evidence_failed = True
+    outstanding = [leg for leg in state.values() if _needs_management(leg)]
+    review_required = kv_get(ACCOUNT_REVIEW_KEY, False)
+    if review_required and (not exits_only or any(not leg.get("account_id") for leg in outstanding)):
+        return {"errors": 1, "error": "Review the mirror account after the Propr key change."}
+    if not mirror_enabled(settings) and not outstanding:
+        return {"skipped": "mirror disabled"}
+    if not roster and not evidence_failed and not exits_only and not outstanding:
         # Nothing to open and nothing to unwind. With mirrored legs still
         # open the tick must run on: an emptied roster (operator edit or a
         # track-record bench) must never strand a leg without its close pass.
@@ -2461,24 +2759,51 @@ def _mirror_tick_locked() -> dict:
         return {"skipped": "sim active"}
 
     from forven.exchange import propr
+    from forven.portfolio.ownership import incumbent_hold
+
+    if incumbent_hold():
+        return {"errors": 1, "error": "Propr order access is unavailable in the current allocation mode."}
 
     now = datetime.now(timezone.utc)
     summary = {"opened": 0, "closed": 0, "errors": 0, "skipped": 0}
+    if evidence_failed:
+        summary.update(errors=1, halted=["Cannot verify the track-record roster. New entries are paused."])
     roster_ids = set(roster)
-    accounts = {
-        str(e["account_id"]) for e in state.values() if e.get("account_id") and (
-            e.get("status") in _UNRESOLVED_CLAIM_STATUSES or e.get("status") == "entry_unconfirmed"
-            or e.get("bracket_cancel_pending")
-        )
-    }
-    if accounts and accounts != {str(propr.resolve_account()[0])}:
-        return {**summary, "errors": 1, "halted": [
-            "The Propr account changed. Reconnect the original account and verify its positions and orders."
-        ]}
+    account_id, attempt_id = None, None
+    configured = bool(propr.get_api_key())
+    if binding and not configured:
+        return {**summary, "errors": 1, "error": "Reconnect the Propr key to manage the mirror account."}
+    if configured or any(e.get("account_id") or e.get("attempt_id") for e in outstanding):
+        try:
+            # The adapter's in-memory cache can predate a key rotation in
+            # another worker. Refresh before any reads, cancellations or exits.
+            if configured:
+                account_id, attempt_id = propr.resolve_account(force_refresh=True)
+            else:
+                account_id, attempt_id = propr.resolve_account()
+        except Exception:
+            return {**summary, "errors": 1, "error": "Cannot verify the Propr account. Check the connection."}
+        if (not account_id or (binding and binding["scope"] != challenge_key("mirror", account_id, attempt_id))
+                or any(_wrong_challenge(leg, account_id, attempt_id) for leg in outstanding)):
+            return {**summary, "errors": 1, "halted": [
+                "The Propr account changed. Reconnect the original account and verify its positions and orders."
+            ]}
+        if not binding and configured and not review_required:
+            # Upgrade a previously enabled mirror without allowing future key
+            # changes or a newly purchased challenge to redirect the roster.
+            _bind_mirror(account_id, attempt_id)
+            binding = mirror_binding()
+    rechecked: set[str] = set()
     for trade_id, entry in state.items():
+        if entry.get("close_pending") and entry.get("status") in _UNRESOLVED_CLAIM_STATUSES:
+            rechecked.add(trade_id)
+            _verify_pending_close(propr, trade_id, entry, now)
+            summary["closed" if entry.get("status") == "closed" else "errors"] += 1
+            _save_state(state)
+            continue
         if entry.get("status") != "entry_unconfirmed":
             continue
-        _confirm_mirror_entry(propr, trade_id, entry, now)
+        _confirm_mirror_entry(propr, trade_id, entry, now, state)
         if entry["status"] == "entry_unconfirmed":
             summary["errors"] += 1
             summary["halted"] = [_ENTRY_REVIEW]
@@ -2493,7 +2818,7 @@ def _mirror_tick_locked() -> dict:
         tid: entry for tid, entry in state.items()
         if isinstance(entry, dict) and entry.get("bracket_cancel_pending")
     }
-    _reconcile_unmanaged_positions(propr, state, now, summary)
+    _reconcile_unmanaged_positions(propr, state, now, summary, account=account_id)
     _retry_pending_bracket_cancellations(propr, pending, summary)
     # PROPR-LEG-2: attribute venue-side stop/TP fills to their exact leg BEFORE
     # the close pass, so a consumed leg is retired instead of closing into a
@@ -2502,18 +2827,31 @@ def _mirror_tick_locked() -> dict:
 
     # --- close pass first: reducing risk always outranks adding it ----------
     for trade_id, entry in list(state.items()):
-        if entry.get("status") not in ("open",):
+        if (entry.get("status") != "open" or trade_id in rechecked
+                or entry.get("close_pending") or entry.get("bracket_review")):
             continue
         source_status = _trade_status(trade_id)
-        if source_status == "OPEN":
+        if source_status == "OPEN" and not (entry.get("stop_unarmed") and not entry.get("bracket_resize_pending")):
             continue
         try:
             _mirror_close(propr, trade_id, entry, now, state)
             summary["closed" if entry.get("status") == "closed" else "errors"] += 1
-        except Exception as exc:
+        except Exception:
             summary["errors"] += 1
-            entry["reason"] = str(exc)
-            log.warning("Propr mirror close for %s raised: %s", trade_id, exc)
+            entry["reason"] = "Could not verify the exit. Check exposure and protective orders at Propr."
+            log.warning("Propr mirror could not verify the exit for %s", trade_id)
+        _save_state(state)
+
+    unresolved_cancels = sum(bool(e.get("bracket_cancel_pending")) for e in state.values())
+    if unresolved_cancels:
+        summary["bracket_cancel_pending"] = unresolved_cancels
+    if any(e.get("status") in _UNRESOLVED_CLAIM_STATUSES and (
+        e.get("close_pending") or e.get("stop_unarmed") or e.get("bracket_review") or e.get("protection_warning")
+        or e.get("bracket_resize_pending") or e.get("bracket_cancel_unverified")
+    ) for e in state.values()):
+        summary.setdefault("halted", []).append(
+            "An exit or protective stop is unconfirmed. Check the original Propr account before opening new positions."
+        )
 
     # --- account read + PROPR-3 halt evaluation ------------------------------
     # Every active tick (not just when there's something to open) so the
@@ -2525,16 +2863,37 @@ def _mirror_tick_locked() -> dict:
         account = propr.get_account_value() or {}
         equity = _num(account.get("accountValue"))
         attempt_payload = account.get("attempt") if isinstance(account.get("attempt"), dict) else {}
-    except Exception as exc:
-        log.debug("Propr mirror: account read failed: %s", exc)
+    except Exception:
+        log.debug("Propr mirror: account read failed")
+    if binding:
+        if not matches_attempt(attempt_payload, account_id, attempt_id):
+            _save_state(state)
+            return {**summary, "errors": summary["errors"] + 1,
+                    "error": "Challenge details do not match the current Propr account."}
+        attempt_payload = {**attempt_payload, "accountId": account_id, "attemptId": attempt_id}
+        if propr._attempt_status(attempt_payload) not in propr._ACTIVE_ATTEMPT_STATUSES:
+            summary.setdefault("halted", []).append("Cannot verify an active Propr challenge.")
+        kind = attempt_payload.get("account")
+        if not exits_only and not propr.allow_live() and (
+            not isinstance(kind, dict) or str(kind.get("type") or "").strip().lower() != "paper"
+        ):
+            summary.setdefault("halted", []).append(
+                "New entries require a verified paper account or explicit live trading permission."
+            )
+        if not equity:
+            summary.setdefault("halted", []).append("Challenge equity is unavailable.")
+            summary["errors"] += 1
     halt = _evaluate_halt(attempt_payload, equity, now) if equity else None
+    if exits_only:
+        _save_state(state)
+        return summary
 
     # --- open pass -----------------------------------------------------------
     try:
         open_rows = _roster_trades(roster_ids)
-    except Exception as exc:
+    except Exception:
         _save_state(state)
-        return {**summary, "error": f"trades query failed: {exc}"}
+        return {**summary, "errors": summary["errors"] + 1, "error": "Could not read the source trades."}
 
     # RETRY-1: the signal snapshot is only needed when some entry is (or was)
     # in the signal-gated retry path — don't read it on every quiet tick.
@@ -2616,7 +2975,7 @@ def _mirror_tick_locked() -> dict:
         _global_ok, _global_why = is_trading_allowed()
 
     if to_open and summary.get("halted"):
-        _mark_deferred(state, to_open, _ENTRY_REVIEW)
+        _mark_deferred(state, to_open, summary["halted"][0])
     elif to_open and paper_test_blocks_orders(settings):
         summary["halted"] = ["paper test mode is active or invalid"]
         _mark_deferred(state, to_open, summary["halted"][0])
@@ -2682,10 +3041,21 @@ def _mirror_tick_locked() -> dict:
                 except Exception as exc:
                     summary["errors"] += 1
                     log.warning("Propr mirror could not verify entry for %s (%s)", row["id"], type(exc).__name__)
-                if state.get(str(row["id"]), {}).get("status") == "entry_unconfirmed":
-                    summary["halted"] = [_ENTRY_REVIEW]
-                    _mark_deferred(state, to_open, _ENTRY_REVIEW)
+                latest = state.get(str(row["id"]), {})
+                if latest.get("status") == "entry_unconfirmed" or (
+                    latest.get("status") in _UNRESOLVED_CLAIM_STATUSES
+                    and (latest.get("stop_unarmed") or latest.get("close_pending") or latest.get("protection_warning"))
+                ):
+                    message = (_ENTRY_REVIEW if latest.get("status") == "entry_unconfirmed" else
+                               "Protective stop or exit unconfirmed. Check open exposure at Propr.")
+                    summary["halted"] = [message]
+                    _mark_deferred(state, to_open, message)
                     break
+
+    if to_open:
+        summary["deferred"] = sum(
+            state.get(str(row["id"]), {}).get("status") == "pending" for row in to_open
+        )
 
     # --- settle deferrals whose source trade is already gone ---------------
     # A pending entry is only ever re-examined while its source row is OPEN;

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import AgentIcon from '$lib/components/agents/AgentIcon.svelte';
 	import { onDestroy, tick } from 'svelte';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
@@ -49,6 +50,7 @@
 		type GauntletTestEntry,
 		type GauntletTestKey,
 		type PipelineThresholds,
+		type StrategyExecutionTrade,
 	} from '$lib/api/lifecycle';
 	import { closePaperPosition } from '$lib/api/paper';
 	import type { IndicatorConfig as WorkspaceIndicatorConfig, SignalMarker } from '$lib/stores/chartStore';
@@ -137,11 +139,11 @@
 		readWalkForward,
 		type ContainerEvidence,
 	} from '$lib/utils/strategyContainer/evidence';
-	import { bookStats, buildLadder, paperEquityPath } from '$lib/utils/strategyContainer/ladder';
+	import { bookStats, buildLadder, hasUndatedClose, isClosedTrade, missingCloses, paperEquityPath, tradeBook, tradeNetUsd, tradePercentages } from '$lib/utils/strategyContainer/ladder';
 	import { buildRail, fmtEtaWindow, paperGateEta, stageEntries } from '$lib/utils/strategyContainer/lifecycle';
 	import { buildFindings, summarizeVerdict } from '$lib/utils/strategyContainer/verdict';
 	import { assertLinkedReport, baselineEligible, localReturnPath, offlineExample, validReportId } from '$lib/utils/strategyContainer/reportLink';
-	import { fmtDateUtc, fmtNum, fmtUsd, humanizeStrategyType, toNumber } from '$lib/utils/strategyContainer/format';
+	import { fmtDateUtc, fmtFraction, fmtNum, fmtUsd, humanizeStrategyType, toNumber } from '$lib/utils/strategyContainer/format';
 
 	// ── Display-name editing ─────────────────────────────────────────────────────
 	// Friendly name override for the container; falls back to the canonical
@@ -331,6 +333,8 @@
 	let submitProgress = '';
 	let submitPollingStatus = '';
 	let submitPollCount = 0;
+	let submitController: AbortController | null = null;
+	let routeRevision = 0;
 	let tradingViewExportScript = '';
 	let tradingViewExportFilename = '';
 	let tradingViewExportWarnings: string[] = [];
@@ -441,6 +445,8 @@
 	// picks another; the reference reuses the Overview's fetch, and a run opened from
 	// the history reuses that row's fetch (selectedResult).
 	let performanceRunId = '';
+	let setupOpen = false;
+	$: if (linkedReportId) setupOpen = false;
 	let pickedResult: BacktestResult | null = null;
 	let pickedResultId = '';
 	let pickedLoading = false;
@@ -475,6 +481,9 @@
 				: null;
 	$: performanceLoading = usingReferenceRun ? overviewResultLoading : usingPickedRun ? pickedLoading : resultLoading;
 	$: performanceError = usingReferenceRun ? overviewResultError : usingPickedRun ? pickedError : resultError;
+	$: reportStrategy = offlineExample(performanceResult) && typeof performanceResult?.config?.strategy_id === 'string'
+		? performanceResult.config.strategy_id : strategyId;
+	$: manualRunHref = '/backtest/new?strategy=' + encodeURIComponent(reportStrategy);
 	// The opened run's detail (chart, metrics, full trade list) sits under the report;
 	// when it shows the same run, the report leaves the trade list to it.
 	$: runDetailCoversReport =
@@ -616,7 +625,9 @@
 	$: refCapital = runExecution(overviewResult).capital;
 
 	// Forward evidence: paper and live books, never summed.
-	$: bookTrades = growthTrades ?? executionTrades;
+	const executionPageSize = 500;
+	$: historyTruncated = growthTrades === null && (container?.execution.trades_truncated ?? executionTrades.length >= executionPageSize);
+	$: bookTrades = growthTrades ?? (historyTruncated ? [] : executionTrades);
 	$: paperBook = bookStats(bookTrades, 'paper');
 	$: liveBook = bookStats(bookTrades, 'live');
 	$: paperEquity = paperEquityPath(bookTrades);
@@ -661,7 +672,8 @@
 					needTrades: paperNeedTrades,
 				}
 			: null;
-	$: probationSize = probationStatus?.in_probation ? probationStatus.record?.size_pct
+	$: sharedPool = probationStatus?.shared_pool_active === true;
+	$: probationSize = sharedPool ? null : probationStatus?.in_probation ? probationStatus.record?.size_pct
 		: gateSnapshot?.pipeline_stage === 'probation' ? gateProbation?.size_pct : null;
 	$: probationProgress =
 		currentLifecycleStage === 'live_graduated' && probationSize != null
@@ -731,7 +743,7 @@
 	});
 	$: railGate = (() => {
 		const stage = currentLifecycleStage;
-		if (liveNotice) return { label: 'Live controls', headline: liveNotice, detail: liveBlock || 'Verify live permissions in the probation panel.', terminal: '' };
+		if (liveNotice) return { label: 'Live controls', headline: liveNotice, detail: liveBlock || 'Verify live permissions in the controls below.', terminal: '' };
 		if (gateSnapshot?.status === 'untestable') return { label: 'Unable to test', headline: '', detail: '', terminal: gateSnapshot.gate_reason || 'Check the data and strategy before retrying.' };
 		if (gateSnapshot?.pending_approval) return { label: 'Operator review', headline: 'Awaiting approval', detail: gateSnapshot.next_action?.label || '', terminal: '' };
 		if (stage in TERMINAL_STAGES) return { label: 'Pipeline', headline: '', detail: '', terminal: TERMINAL_STAGES[stage] };
@@ -754,12 +766,12 @@
 		if (stage === 'paper') {
 			const failing = permissions.entry.failing;
 			return {
-				label: 'Next step · paper → probation',
+				label: sharedPool ? 'Next step · first live check' : 'Next step · paper → probation',
 				headline: !probationEntry
-					? 'Check eligibility in the probation panel.'
+					? 'Check live eligibility below.'
 					: permissions.start
-						? 'Every probation check passes.'
-						: failing.length ? `${failing.length} probation ${failing.length === 1 ? 'check' : 'checks'} to go.` : 'Entry awaiting verification.',
+						? 'Every entry check passes.'
+						: failing.length ? `${failing.length} entry ${failing.length === 1 ? 'check' : 'checks'} to go.` : 'Entry awaiting verification.',
 				detail: permissions.start
 					? 'Review the starting size and confirm live trading in the panel below.'
 					: failing[0]?.key === 'paper_confirmation' && gateEta && gateEta.remainingTrades > 0
@@ -794,7 +806,7 @@
 				: currentLifecycleStage === 'gauntlet'
 					? 'Gauntlet → paper'
 					: currentLifecycleStage === 'paper'
-						? 'Paper → probation'
+						? sharedPool ? 'Paper → first live check' : 'Paper → probation'
 						: currentLifecycleStage === 'live_graduated'
 							? probationProgress ? 'Probation → full size' : 'Live'
 							: 'Next gate';
@@ -893,6 +905,10 @@
 				{ value: fmtDateUtc(container.strategy.created_at), label: 'created', title: 'Created' },
 			]
 		: [];
+	const tabIcons = {
+		summary: 'overview', parameters: 'setup', runs: 'schedules', robustness: 'missions',
+		execution: 'tasks', activity: 'discoveries',
+	} as const;
 	$: tabList = [
 		{ key: 'summary', label: 'Overview', count: null },
 		{ key: 'parameters', label: 'Parameters', count: null },
@@ -904,6 +920,7 @@
 
 	// The header's run buttons open the forms; nothing runs until the form is submitted.
 	async function openNewBacktest(): Promise<void> {
+		setupOpen = true;
 		await navigateTo('runs', 'runs-new-backtest');
 	}
 
@@ -984,7 +1001,10 @@
 	});
 	$: executionTrades = container?.execution.trades ?? [];
 	$: executionPositions = container?.execution.positions ?? [];
-	$: executionGrowth = buildExecutionGrowth(growthTrades ?? executionTrades);
+	$: reportedCloses = bookTrades.filter(isClosedTrade);
+	$: growthMissing = missingCloses(reportedCloses, primaryBook(reportedCloses));
+	$: growthUndated = hasUndatedClose(reportedCloses, primaryBook(reportedCloses));
+	$: executionGrowth = growthMissing || growthUndated ? null : buildExecutionGrowth(reportedCloses);
 
 	// ── Overview: realized growth from actual paper/live trading ────────────────
 	// The paper engine trades an isolated book of $10k + realized PnL, so for a
@@ -1006,12 +1026,6 @@
 		otherBookTrades: number;
 	};
 
-	// Trades carry execution_type 'paper' or 'live'; anything that is not a paper
-	// row is exchange-backed.
-	function tradeBook(row: Record<string, unknown>): ExecutionBook {
-		return String(row.execution_type ?? '').trim().toLowerCase().includes('paper') ? 'paper' : 'live';
-	}
-
 	function tradesForBook(trades: Record<string, unknown>[], book: ExecutionBook): Record<string, unknown>[] {
 		return trades.filter((row) => tradeBook(row) === book);
 	}
@@ -1029,7 +1043,7 @@
 				if (!closedAt || status === 'OPEN') return null;
 				const closedTs = Date.parse(closedAt);
 				if (!Number.isFinite(closedTs)) return null;
-				const pnl = finiteOrNull(row.pnl_usd) ?? finiteOrNull(row.pnl);
+				const pnl = tradeNetUsd(row);
 				if (pnl === null) return null;
 				const openedAt = typeof row.opened_at === 'string' && row.opened_at.trim() ? row.opened_at : null;
 				const openedTs = openedAt ? Date.parse(openedAt) : Number.NaN;
@@ -1251,8 +1265,8 @@
 	// ── Full growth series (uncapped) ────────────────────────────────────────────
 	// The container payload slices the 500 most-recent trades; the dedicated
 	// execution-growth endpoint returns EVERY closed trade so long-lived books
-	// don't render a silently-truncated curve. Falls back to the container slice.
-	let growthTrades: Record<string, unknown>[] | null = null;
+	// don't render a silently-truncated curve. Fall back only to a complete page.
+	let growthTrades: StrategyExecutionTrade[] | null = null;
 	let growthTradesLoadedFor = '';
 
 	$: if (container && resolvedRoute === routeKey && strategyId && growthTradesLoadedFor !== strategyId) {
@@ -1264,8 +1278,8 @@
 		try {
 			const response = await getStrategyExecutionGrowth(targetStrategyId);
 			if (destroyed || strategyId !== targetStrategyId) return;
-			growthTrades = Array.isArray(response?.trades)
-				? (response.trades as unknown as Record<string, unknown>[])
+			growthTrades = response?.ok && response.strategy_id === targetStrategyId && Array.isArray(response.trades)
+				? response.trades
 				: null;
 		} catch {
 			if (destroyed || strategyId !== targetStrategyId) return;
@@ -1274,16 +1288,8 @@
 	}
 
 	// ── Backtest ↔ reality parity ────────────────────────────────────────────────
-	// The trades table stores signed slippage (bps, positive = adverse) and the
-	// realized round-trip cost drag (pnl_pct − net_pnl_pct, fractions incl. leverage).
-	// Comparing them against the execution profile's modeled costs turns "paper looks
-	// worse than the backtest" into a number.
-	//
-	// Only one book is measured: live fills once the strategy has any (its paper
-	// fills are simulated at the signal price and would dilute real slippage), else
-	// paper. Cost drag is read only from rows that record fees separately
-	// (`fees_pct`): paper rows book PnL net of the modeled fee (pnl_pct ==
-	// net_pnl_pct), so their gross − net is 0 by construction, not a measurement.
+	// Live fills take precedence over simulated paper fills. A measured entry
+	// or exit slip can stand alone, even while its cost receipt is pending.
 	type ExecutionParity = {
 		book: ExecutionBook;
 		entrySlipBps: number | null;
@@ -1291,31 +1297,33 @@
 		exitSlipBps: number | null;
 		exitCount: number;
 		costDragPct: number | null;
+		feePct: number | null;
 		costCount: number;
-		avgLeverage: number;
+		avgLeverage: number | null;
 	};
 
 	function meanOf(values: number[]): number | null {
 		return values.length > 0 ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
 	}
 
-	function buildExecutionParity(trades: Record<string, unknown>[]): ExecutionParity | null {
-		const book = primaryBook(trades);
+	function buildExecutionParity(trades: StrategyExecutionTrade[]): ExecutionParity | null {
+		const included = trades.filter((row) => row.report_included !== 0 && row.report_included !== false &&
+			['OPEN', 'CLOSED'].includes(String(row.status ?? '').trim().toUpperCase()));
+		const book = primaryBook(included);
 		const entrySlips: number[] = [];
 		const exitSlips: number[] = [];
 		const costDrags: number[] = [];
+		const fees: number[] = [];
 		const leverages: number[] = [];
-		for (const row of tradesForBook(trades, book)) {
-			const closed = String(row.status ?? '').trim().toUpperCase() === 'CLOSED';
-			const entrySlip = finiteOrNull(row.entry_slippage_bps);
+		for (const row of tradesForBook(included, book)) {
+			const entrySlip = tradeRowSlipBps(row, 'entry_slippage_bps');
 			if (entrySlip !== null) entrySlips.push(entrySlip);
-			const exitSlip = closed ? finiteOrNull(row.exit_slippage_bps) : null;
+			const exitSlip = isClosedTrade(row) ? tradeRowSlipBps(row, 'exit_slippage_bps') : null;
 			if (exitSlip !== null) exitSlips.push(exitSlip);
-			const gross = finiteOrNull(row.pnl_pct);
-			const net = finiteOrNull(row.net_pnl_pct);
-			if (closed && gross !== null && net !== null && finiteOrNull(row.fees_pct) !== null) {
-				costDrags.push((gross - net) * 100);
-			}
+			const { costPct, feesPct } = tradePercentages(row);
+			if (costPct === null || feesPct === null) continue;
+			costDrags.push(costPct);
+			fees.push(feesPct);
 			const leverage = finiteOrNull(row.leverage);
 			if (leverage !== null && leverage > 0) leverages.push(leverage);
 		}
@@ -1327,18 +1335,18 @@
 			exitSlipBps: meanOf(exitSlips),
 			exitCount: exitSlips.length,
 			costDragPct: meanOf(costDrags),
+			feePct: meanOf(fees),
 			costCount: costDrags.length,
-			avgLeverage: meanOf(leverages) ?? 1,
+			avgLeverage: leverages.length === costDrags.length ? meanOf(leverages) : null,
 		};
 	}
 
 	$: executionParity = buildExecutionParity(executionTrades);
 	$: modeledSlippageBps = optionalNumber(containerExecutionDefaults.slippage_bps) ?? null;
 	$: modeledFeeBps = optionalNumber(containerExecutionDefaults.fee_bps) ?? null;
-	// Realized fees include leverage (fees_pct = 2 × fee × leverage), so the modeled
-	// round-trip budget scales by the average realized leverage for a fair comparison.
-	$: modeledCostDragPct =
-		modeledFeeBps !== null && executionParity ? (2 * modeledFeeBps * executionParity.avgLeverage) / 100 : null;
+	// Apply the modeled round-trip fee to the same closes as the measured cost.
+	$: modeledFeePct =
+		modeledFeeBps !== null && executionParity?.avgLeverage != null ? (2 * modeledFeeBps * executionParity.avgLeverage) / 100 : null;
 
 	function parityTone(realized: number | null, modeled: number | null): string {
 		if (realized === null) return 'text-sc-ink3';
@@ -1434,7 +1442,7 @@
 	// One summary per book — paper dollars (a simulated $10k book) and live dollars
 	// (the real wallet) are never added together.
 	$: executionRealizedByBook = (['live', 'paper'] as const)
-		.map((book) => ({ book, summary: buildExecutionRealizedSummary(tradesForBook(executionClosedTrades, book)) }))
+		.map((book) => ({ book, summary: buildExecutionRealizedSummary(tradesForBook(reportedCloses, book)) }))
 		.filter((entry): entry is { book: ExecutionBook; summary: ExecutionRealizedSummary } => entry.summary !== null);
 	$: paperSessionId = String(container?.strategy.paper_session_id ?? '').trim();
 	// The container payload never carries a paper_session_id (the lifecycle row maps it
@@ -1447,28 +1455,16 @@
 		count: number;
 		wins: number;
 		losses: number;
-		winRatePct: number;
-		totalPnlUsd: number;
+		measured: number;
+		winRatePct: number | null;
+		totalPnlUsd: number | null;
 		profitFactor: number | null;
 		avgNetPct: number | null;
 	};
 
-	function tradeRowPnlUsd(row: Record<string, unknown>): number | null {
-		return finiteOrNull(row.pnl_usd) ?? finiteOrNull(row.pnl);
-	}
-
-	// pnl_pct / net_pnl_pct are stored as FRACTIONS (0.05 = 5%) — scale for display.
-	function tradeRowNetPct(row: Record<string, unknown>): number | null {
-		const value = finiteOrNull(row.net_pnl_pct) ?? finiteOrNull(row.pnl_pct);
-		return value === null ? null : value * 100;
-	}
-
-	function tradeRowFeesPct(row: Record<string, unknown>): number | null {
-		const value = finiteOrNull(row.fees_pct);
-		return value === null ? null : value * 100;
-	}
-
 	function tradeRowSlipBps(row: Record<string, unknown>, key: 'entry_slippage_bps' | 'exit_slippage_bps'): number | null {
+		const signal = tradeRowSignal(row);
+		if (key === 'entry_slippage_bps' ? signal.entry_reference_unavailable : signal.exit_reference_unavailable) return null;
 		return finiteOrNull(row[key]);
 	}
 
@@ -1512,9 +1508,13 @@
 		let grossWin = 0;
 		let grossLoss = 0;
 		let totalPnl = 0;
+		let measured = 0;
 		const netPcts: number[] = [];
+		const bases = new Set<string | null>();
 		for (const row of trades) {
-			const pnl = tradeRowPnlUsd(row) ?? 0;
+			const pnl = tradeNetUsd(row);
+			if (pnl === null) continue;
+			measured += 1;
 			totalPnl += pnl;
 			if (pnl > 0) {
 				wins += 1;
@@ -1523,17 +1523,19 @@
 				losses += 1;
 				grossLoss += Math.abs(pnl);
 			}
-			const netPct = tradeRowNetPct(row);
+			const { netPct, basis } = tradePercentages(row);
+			bases.add(basis);
 			if (netPct !== null) netPcts.push(netPct);
 		}
 		return {
 			count: trades.length,
 			wins,
 			losses,
-			winRatePct: trades.length > 0 ? (wins / trades.length) * 100 : 0,
-			totalPnlUsd: totalPnl,
+			measured,
+			winRatePct: measured ? (wins / measured) * 100 : null,
+			totalPnlUsd: measured === trades.length ? totalPnl : null,
 			profitFactor: grossLoss > 0 ? grossWin / grossLoss : null,
-			avgNetPct: meanOf(netPcts),
+			avgNetPct: netPcts.length === trades.length && bases.size === 1 ? meanOf(netPcts) : null,
 		};
 	}
 
@@ -1921,6 +1923,8 @@
 	// reads the thresholds.
 	$: stageTooltips = Object.fromEntries(
 		PIPELINE_STAGES.map((s) => {
+			if (sharedPool && s.key === 'paper') return [s.key, 'Simulated trades must pass the paper review before the first live check.'];
+			if (sharedPool && s.key === 'live_graduated') return [s.key, 'Real money. Check the shared pool panel for entry permissions, execution checks and sizing.'];
 			if (s.key === 'gauntlet' && gauntletMinScore != null) {
 				return [s.key, `${s.tooltip} Score must meet or exceed ${gauntletMinScore}.`];
 			}
@@ -4050,7 +4054,7 @@
 		}
 	}
 
-	async function openResult(item: StrategyContainerHistoryItem) {
+	async function openResult(item: StrategyContainerHistoryItem, seedDraft = true) {
 		const resultId = String(item.result_id || '').trim();
 		if (!resultId) return;
 		selectedResultId = resultId;
@@ -4061,7 +4065,7 @@
 		// here: loading its config silently replaced the draft — and the market/window
 		// the Heatmap and Markets tabs sweep — and a later Save persisted it as defaults.
 		if (selectedResultSection === 'backtests') {
-			loadGauntletDraftFromHistory(item);
+			if (seedDraft) loadGauntletDraftFromHistory(item);
 			// The report above the detail follows the opened run.
 			performanceRunId = resultId === referenceRunId ? '' : resultId;
 			pickedResultId = '';
@@ -4297,10 +4301,11 @@
 	}
 
 	async function backtestWithOptParams() {
-		if (!container || !selectedResult || backtestingOptParams) return;
+		if (!container || !selectedResult || isAnyRunInFlight) return;
 		const effectiveParams = getEffectiveOptimizationParams();
 		if (!effectiveParams) return;
 		const optimizedExecutionDraft = getEffectiveOptimizationExecutionDraft();
+		const revision = routeRevision;
 		backtestingOptParams = true;
 		try {
 			// Re-run over the SAME window the optimization used (stored on the result
@@ -4310,7 +4315,7 @@
 			const optConfig = (selectedResult.config ?? {}) as Record<string, unknown>;
 			const optStart = typeof optConfig.start === 'string' ? optConfig.start : '';
 			const optEnd = typeof optConfig.end === 'string' ? optConfig.end : '';
-			const response = await submitBacktest({
+			await executeBacktestSubmission({
 				strategy_id: container.strategy.id,
 				strategy_name: container.strategy.name,
 				symbol: selectedResult.symbol || backtestForm.symbol,
@@ -4319,21 +4324,10 @@
 				end: optEnd || toIsoDate(backtestForm.end_date),
 				params: effectiveParams,
 				definition_json: getResultDefinitionJson(selectedResult),
-				preserve_result: true,
 				...executionDraftToPayload(optimizedExecutionDraft ?? executionDraft),
-			}, { background: true });
-			if (response.status === 'succeeded') {
-				addToast('Gauntlet with optimized params completed', 'success', `/lab/strategy/${encodeURIComponent(strategyId)}`);
-				await loadContainer({ autoOpenLatestBacktest: true });
-			} else {
-				submitJobId = response.job_id;
-				addToast('Gauntlet with optimized params queued', 'info', `/lab/strategy/${encodeURIComponent(strategyId)}`);
-				await pollJobUntilComplete(response.job_id, 'backtest');
-			}
-		} catch (err) {
-			addToast(err instanceof Error ? err.message : 'Gauntlet failed', 'error', `/lab/strategy/${encodeURIComponent(strategyId)}`);
+			}, 'Gauntlet with optimized params');
 		} finally {
-			backtestingOptParams = false;
+			if (routeRevision === revision) backtestingOptParams = false;
 		}
 	}
 
@@ -4544,14 +4538,13 @@
 		}
 	}
 
-	async function loadContainer(options: { autoOpenLatestBacktest?: boolean } = {}) {
-		if (!routeStrategyId) return;
-		const loadSequence = ++prebuiltLoadSequence;
-		const targetKey = routeKey;
+	function runDraftSnapshot(): string {
+		return stableStringify({ backtestForm, optimizationForm, paramsDraft, executionDraft, gauntletDraftSource,
+			gauntletDraftSourceId, backtestParamDrafts, paramsHasErrors, backtestParamDraftErrors });
+	}
+
+	function resetContainerReads() {
 		clearPickedReport();
-		openedLink = options.autoOpenLatestBacktest ? reportLinkKey : '';
-		loading = true;
-		error = '';
 		selectedResult = null;
 		selectedResultId = null;
 		selectedResultItem = null;
@@ -4580,12 +4573,28 @@
 		evidence = EMPTY_EVIDENCE;
 		evidenceSequence += 1;
 		evidenceLoading = false;
+	}
+
+	async function loadContainer(options: {
+		autoOpenLatestBacktest?: boolean; completedResultId?: string; submittedDraft?: string;
+	} = {}) {
+		if (!routeStrategyId) return;
+		const loadSequence = ++prebuiltLoadSequence;
+		const targetKey = routeKey;
+		const refreshingRun = options.submittedDraft !== undefined && resolvedRoute === targetKey && container !== null;
+		let preserveDraft = false;
+		openedLink = options.autoOpenLatestBacktest ? reportLinkKey : '';
+		if (!refreshingRun) {
+			loading = true;
+			resetContainerReads();
+		}
+		error = '';
 		let nextSelectedBacktest: StrategyContainerHistoryItem | null = null;
 		let loadSucceeded = false;
 		try {
 			const [payload, datasetCatalog, nextPipelineSettings, nextPipelineThresholds] = await Promise.all([
 				getStrategyContainer(routeStrategyId, {
-					result_limit: 300, trade_limit: 500,
+					result_limit: 300, trade_limit: executionPageSize,
 					...(validReportId(linkedReportId) ? { result_id: linkedReportId } : {}),
 				}),
 				getDatasets().catch(() => []),
@@ -4593,6 +4602,8 @@
 				getPipelineConfig().catch(() => null),
 			]);
 			if (destroyed || loadSequence !== prebuiltLoadSequence || targetKey !== routeKey) return;
+			preserveDraft = refreshingRun && options.submittedDraft !== runDraftSnapshot();
+			if (refreshingRun) resetContainerReads();
 			// Even a malformed history response cannot make an example the default.
 			const visibleRuns = payload.history.backtests.filter((item) => !offlineExample(item));
 			const canonicalRuns = visibleRuns.filter(baselineEligible);
@@ -4614,35 +4625,37 @@
 			const resolvedStartDate = toDateInput(defaultRun?.start_date) || defaultOneYearRange.startDate;
 			const resolvedEndDate = toDateInput(defaultRun?.end_date) || defaultOneYearRange.endDate;
 
-			backtestForm = {
+			containerBacktestDefaults = {
 				symbol: defaultSymbol,
 				timeframe: defaultTimeframe,
 				start_date: resolvedStartDate,
 				end_date: resolvedEndDate,
 			};
-			containerBacktestDefaults = { ...backtestForm };
-			optimizationForm = {
-				...optimizationForm,
-				symbol: defaultSymbol,
-				timeframe: defaultTimeframe,
-				start_date: resolvedStartDate,
-				end_date: resolvedEndDate,
-			};
-			paramsDraft = cloneParameterRecord(stripExecutionProfile(payload.configuration.params));
-			executionDraft = buildContainerExecutionDefaults();
-			gauntletDraftSource = 'defaults';
-			gauntletDraftSourceId = '';
-			backtestParamDrafts = buildBacktestParamDraftMap(visibleRuns);
-			expandedBacktestParamsId = null;
+			if (!preserveDraft) {
+				backtestForm = { ...containerBacktestDefaults };
+				optimizationForm = { ...optimizationForm, ...containerBacktestDefaults };
+				paramsDraft = cloneParameterRecord(stripExecutionProfile(payload.configuration.params));
+				executionDraft = buildContainerExecutionDefaults();
+				gauntletDraftSource = 'defaults';
+				gauntletDraftSourceId = '';
+				backtestParamDrafts = buildBacktestParamDraftMap(visibleRuns);
+				expandedBacktestParamsId = null;
+			}
 			backtestParamRunnerId = null;
 			parameterSaveMessage = '';
 			parameterSaveError = '';
 			if (options.autoOpenLatestBacktest) {
-				nextSelectedBacktest = canonicalRuns[0] ?? null;
+				nextSelectedBacktest = options.completedResultId
+					? visibleRuns.find((run) => run.result_id === options.completedResultId) ?? null
+					: canonicalRuns[0] ?? null;
 			}
 			loadSucceeded = true;
 		} catch (err) {
 			if (destroyed || loadSequence !== prebuiltLoadSequence || targetKey !== routeKey) return;
+			if (refreshingRun) {
+				addToast('The run completed, but reports could not be refreshed. Check Backtest history.', 'warning');
+				return;
+			}
 			container = null;
 			availableDatasets = [];
 			pipelineSettings = null;
@@ -4667,22 +4680,19 @@
 				});
 		}
 		if (nextSelectedBacktest) {
-			activeTab = resultSection(nextSelectedBacktest.result_type) === 'optimizations' ? 'parameters' : 'runs';
-			await openResult(nextSelectedBacktest);
+			if (!preserveDraft) activeTab = resultSection(nextSelectedBacktest.result_type) === 'optimizations' ? 'parameters' : 'runs';
+			await openResult(nextSelectedBacktest, !preserveDraft);
 		}
 	}
 
-	async function pollJobUntilComplete(jobId: string, mode: 'backtest' | 'optimization') {
-		// Capture the strategy this poll belongs to. The [id] route reuses this component
-		// instance across param changes, so if the user navigates A->B mid-poll we must
-		// NOT mutate B's view or toast under B's id when A's job finishes.
-		const pollStrategyId = strategyId;
-		const label = mode === 'backtest' ? 'Gauntlet' : 'Optimization';
-		for (let attempt = 0; attempt < 240; attempt += 1) {
-			if (destroyed || strategyId !== pollStrategyId) return;
+	async function pollJobUntilComplete(
+		jobId: string, label: string, autoOpenLatestBacktest: boolean, submittedResultId: string | undefined,
+		submittedDraft: string, signal: AbortSignal,
+	) {
+		for (let attempt = 0; attempt < 240 && !signal.aborted; attempt += 1) {
 			try {
-				const job = await withTimeout(getJob(jobId), 10_000, 'poll timeout');
-				if (destroyed || strategyId !== pollStrategyId) return;
+				const job = await withTimeout(getJob(jobId, signal), 10_000, 'poll timeout');
+				if (signal.aborted) return;
 				submitPollingStatus = job.status;
 				submitProgress = String(job.progress ?? '').trim();
 				submitPollCount = attempt + 1;
@@ -4690,12 +4700,12 @@
 					submitStatus = 'completed';
 					submitMessage = `${label} completed.`;
 					addToast(`${label} completed`, 'success', `/lab/strategy/${encodeURIComponent(strategyId)}`);
-					await loadContainer({ autoOpenLatestBacktest: mode === 'backtest' });
+					await loadContainer({ autoOpenLatestBacktest, completedResultId: job.result_id || submittedResultId, submittedDraft });
 					return;
 				}
 				if (job.status === 'failed') {
 					submitStatus = 'failed';
-					submitMessage = job.error || `${mode} failed`;
+					submitMessage = job.error || `${label} failed.`;
 					addToast(submitMessage, 'error', `/lab/strategy/${encodeURIComponent(strategyId)}`);
 					return;
 				}
@@ -4710,9 +4720,9 @@
 			} catch {
 				// Ignore transient poll error (timeout, network blip).
 			}
-			await new Promise((resolve) => setTimeout(resolve, attempt < 10 ? 2000 : 5000));
+			if (!signal.aborted) await new Promise((resolve) => setTimeout(resolve, attempt < 10 ? 2000 : 5000));
 		}
-		if (destroyed || strategyId !== pollStrategyId) return;
+		if (signal.aborted) return;
 		// The job has not failed: the server keeps running it after the page stops
 		// asking. Say so instead of reporting a failure.
 		submitStatus = 'detached';
@@ -4720,30 +4730,44 @@
 		addToast(`${label} is still running in the background`, 'info', `/lab/strategy/${encodeURIComponent(strategyId)}`);
 	}
 
-	async function executeBacktestSubmission(request: Parameters<typeof submitBacktest>[0]): Promise<void> {
+	async function followSubmission(
+		submit: () => ReturnType<typeof submitBacktest>,
+		label: string,
+		autoOpenLatestBacktest = false,
+	): Promise<void> {
+		submitController?.abort();
+		submitController = new AbortController();
+		const { signal } = submitController;
+		const submittedDraft = runDraftSnapshot();
 		submitStatus = 'submitting';
 		submitMessage = '';
 		submitJobId = null;
 		resetSubmitProgress();
 		try {
-			const response = await submitBacktest({ ...request, preserve_result: true }, { background: true });
+			const response = await submit();
+			if (signal.aborted) return;
 			submitJobId = response.job_id;
 			if (response.status === 'succeeded') {
 				submitStatus = 'completed';
-				submitMessage = `Gauntlet completed.`;
-				addToast('Gauntlet completed', 'success', `/lab/strategy/${encodeURIComponent(strategyId)}`);
-				await loadContainer({ autoOpenLatestBacktest: true });
+				submitMessage = `${label} completed.`;
+				addToast(`${label} completed`, 'success', `/lab/strategy/${encodeURIComponent(strategyId)}`);
+				await loadContainer({ autoOpenLatestBacktest, completedResultId: response.result_id, submittedDraft });
 			} else {
 				submitStatus = 'running';
-				submitMessage = `Gauntlet queued (${response.job_id}).`;
-				addToast('Gauntlet queued', 'info', `/lab/strategy/${encodeURIComponent(strategyId)}`);
-				await pollJobUntilComplete(response.job_id, 'backtest');
+				submitMessage = `${label} queued (${response.job_id}).`;
+				addToast(`${label} queued`, 'info', `/lab/strategy/${encodeURIComponent(strategyId)}`);
+				await pollJobUntilComplete(response.job_id, label, autoOpenLatestBacktest, response.result_id, submittedDraft, signal);
 			}
 		} catch (err) {
+			if (signal.aborted) return;
 			submitStatus = 'failed';
-			submitMessage = err instanceof Error ? err.message : 'Gauntlet submit failed';
+			submitMessage = err instanceof Error ? err.message : `${label} submit failed.`;
 			addToast(submitMessage, 'error', `/lab/strategy/${encodeURIComponent(strategyId)}`);
 		}
+	}
+
+	function executeBacktestSubmission(request: Parameters<typeof submitBacktest>[0], label = 'Gauntlet'): Promise<void> {
+		return followSubmission(() => submitBacktest({ ...request, preserve_result: true }, { background: true }), label, true);
 	}
 
 	// ---- Heatmap and Markets tabs: the request the Gauntlet tab would submit ------------
@@ -4776,7 +4800,7 @@
 	}
 
 	async function submitContainerBacktest() {
-		if (!container) return;
+		if (!container || isAnyRunInFlight) return;
 		if (paramsHasErrors) {
 			const message = 'Fix the highlighted parameter errors before running.';
 			submitStatus = 'failed';
@@ -4807,9 +4831,10 @@
 	}
 
 	async function rerunBacktestFromHistory(item: StrategyContainerHistoryItem): Promise<void> {
-		if (!container || backtestParamRunnerId || submitStatus === 'submitting' || submitStatus === 'running') return;
+		if (!container || backtestParamRunnerId || isAnyRunInFlight) return;
 		const resultId = String(item.result_id || '').trim();
 		if (!resultId) return;
+		const revision = routeRevision;
 		backtestParamRunnerId = resultId;
 		try {
 			await executeBacktestSubmission({
@@ -4824,12 +4849,12 @@
 				...executionDraftToPayload(gauntletDraftSourceId === resultId ? executionDraft : getHistoryExecutionDraft(item)),
 			});
 		} finally {
-			backtestParamRunnerId = null;
+			if (routeRevision === revision && backtestParamRunnerId === resultId) backtestParamRunnerId = null;
 		}
 	}
 
 	async function submitContainerOptimization() {
-		if (!container) return;
+		if (!container || isAnyRunInFlight) return;
 		const validationError = validateOptimizationForm();
 		if (validationError) {
 			submitStatus = 'failed';
@@ -4862,48 +4887,39 @@
 			addToast(executionValidationError, 'error', `/lab/strategy/${encodeURIComponent(strategyId)}`);
 			return;
 		}
-		submitStatus = 'submitting';
-		submitMessage = '';
-		submitJobId = null;
-		resetSubmitProgress();
-		try {
-			const executionPayload = executionDraftToPayload(executionDraft);
-			const response = await submitOptimization({
-				strategy_id: container.strategy.id,
-				strategy_name: container.strategy.name,
-				symbol: optimizationForm.symbol,
-				timeframe: optimizationForm.timeframe,
-				start: toIsoDate(optimizationForm.start_date),
-				end: toIsoDate(optimizationForm.end_date),
-				objective: optimizationForm.objective,
-				n_trials: optimizationForm.n_trials,
-				parameter_ranges: parameterRanges,
-				execution_parameter_ranges: executionRanges,
-				execution_profile: executionPayload,
-				...executionPayload,
-			});
-			submitJobId = response.job_id;
-			if (response.status === 'succeeded') {
-				submitStatus = 'completed';
-				submitMessage = `Optimization completed.`;
-				addToast('Optimization completed', 'success', `/lab/strategy/${encodeURIComponent(strategyId)}`);
-				await loadContainer();
-			} else {
-				submitStatus = 'running';
-				submitMessage = `Optimization queued (${response.job_id}).`;
-				addToast('Optimization queued', 'info', `/lab/strategy/${encodeURIComponent(strategyId)}`);
-				await pollJobUntilComplete(response.job_id, 'optimization');
-			}
-		} catch (err) {
-			submitStatus = 'failed';
-			submitMessage = err instanceof Error ? err.message : 'Optimization submit failed';
-			addToast(submitMessage, 'error', `/lab/strategy/${encodeURIComponent(strategyId)}`);
-		}
+		const executionPayload = executionDraftToPayload(executionDraft);
+		const request = {
+			strategy_id: container.strategy.id,
+			strategy_name: container.strategy.name,
+			symbol: optimizationForm.symbol,
+			timeframe: optimizationForm.timeframe,
+			start: toIsoDate(optimizationForm.start_date),
+			end: toIsoDate(optimizationForm.end_date),
+			objective: optimizationForm.objective,
+			n_trials: optimizationForm.n_trials,
+			parameter_ranges: parameterRanges,
+			execution_parameter_ranges: executionRanges,
+			execution_profile: executionPayload,
+			...executionPayload,
+		};
+		await followSubmission(() => submitOptimization(request), 'Optimization');
 	}
 
 
+	function resetRunState() {
+		routeRevision += 1;
+		submitController?.abort();
+		submitStatus = 'idle';
+		submitMessage = '';
+		submitJobId = null;
+		backtestParamRunnerId = null;
+		backtestingOptParams = false;
+		resetSubmitProgress();
+	}
+
 	$: if (routeStrategyId && routeKey !== lastLoadedId) {
 		lastLoadedId = routeKey;
+		resetRunState();
 		void loadContainer();
 	}
 
@@ -4914,6 +4930,7 @@
 
 	onDestroy(() => {
 		destroyed = true;
+		submitController?.abort();
 	});
 </script>
 
@@ -4921,14 +4938,14 @@
 	<title>{headerTitle || strategyId} · Lab</title>
 </svelte:head>
 
-<div class="sc-theme flex h-full flex-col overflow-hidden bg-sc-bg font-plex text-[13px] leading-normal text-sc-ink">
-	<div class="flex flex-1 flex-col overflow-auto">
-		<header class="bg-sc-bg">
-			<div class={`mx-auto grid max-w-[1480px] gap-3.5 px-5 pt-3.5 ${container && !loading && !error ? 'pb-3' : 'pb-3.5'}`}>
-				<div class="flex flex-wrap items-center gap-2 text-[12px] text-sc-ink3">
+<div class="sc-theme strategy" data-testid="strategy-detail">
+	<div class="scroll-area">
+		<header class="intro frame">
+			<div class="intro-grid">
+				<div class="crumbs">
 					<button type="button" data-testid="strategy-back" class="transition-colors hover:text-sc-ink" on:click={goBack}>‹ Back</button>
 					<span class="text-sc-ink4">·</span>
-					<span>The Forge</span>
+					<a href="/lab">The Forge</a>
 					<span class="text-sc-ink4">/</span>
 					{#if container}
 						<span>{lifecycleStageLabel(currentLifecycleStage)}</span>
@@ -4967,13 +4984,13 @@
 				</div>
 
 				{#if container}
-					<div class="flex flex-wrap items-start justify-between gap-x-6 gap-y-3">
-						<div class="grid min-w-0 gap-1">
+					<div class="identity">
+						<div class="name">
 							{#if editingName}
 								<div class="flex flex-wrap items-center gap-2">
 									<input
 										use:focusAndSelect
-										class="min-w-[280px] rounded-md border border-sc-line2 bg-sc-panel2 px-2.5 py-1 text-[16px] font-semibold text-sc-ink focus:border-sc-ink3 focus:outline-none disabled:opacity-50"
+										class="w-full max-w-[340px] min-w-0 rounded-md border border-sc-line2 bg-sc-panel2 px-2.5 py-1 text-[16px] font-semibold text-sc-ink focus:border-sc-ink3 focus:outline-none disabled:opacity-50"
 										maxlength="140"
 										bind:value={nameDraft}
 										placeholder={container.strategy.name}
@@ -5014,8 +5031,8 @@
 									</button>
 								</div>
 							{/if}
-							<div class="flex flex-wrap items-baseline gap-x-2 font-plex-mono text-[11px] text-sc-ink3">
-								<span class="break-all" title="Canonical name">{container.strategy.display_id || container.strategy.id} · {container.strategy.name}</span>
+							<div class="driver">
+								<span title="Canonical name">{container.strategy.display_id || container.strategy.id} · {container.strategy.name}</span>
 								<span class="text-sc-ink4">·</span>
 								<button
 									type="button"
@@ -5030,9 +5047,9 @@
 									<span>driven by {pinnedBacktestId ? `run ${pinnedBacktestId}` : 'saved defaults'}</span>
 								</button>
 							</div>
-							<div class="mt-1 flex flex-wrap items-center gap-1.5" data-testid="overview-identity-strip">
+							<div class="facts" data-testid="overview-identity-strip">
 								{#each headerFacts as fact (fact.title)}
-									<span class="rounded-full border border-sc-line2 px-2.5 text-[12px] text-sc-ink2" title={fact.title}><b class="font-medium text-sc-ink">{fact.value}</b>{fact.label ? ` ${fact.label}` : ''}</span>
+									<span title={fact.title}><b>{fact.value}</b>{fact.label ? ` ${fact.label}` : ''}</span>
 								{/each}
 								{#if container.strategy.hypothesis_id}
 									<IdeaPanel
@@ -5050,7 +5067,7 @@
 								{/if}
 							</div>
 						</div>
-						<div class="flex flex-wrap items-center gap-2">
+						<div class="actions">
 							<button
 								type="button"
 								data-testid="header-run-backtest"
@@ -5097,8 +5114,9 @@
 					<LifecycleRail stages={railStages} tooltips={{ ...stageTooltips, probation: PROBATION_TOOLTIP }} gateLabel={railGate.label} gateHeadline={railGate.headline} gateDetail={railGate.detail} terminalNote={railGate.terminal} />
 					{#if currentLifecycleStage === 'paper' || currentLifecycleStage === 'live_graduated'}
 						<div id="probation" tabindex="-1" class="scroll-mt-44 min-w-0 rounded-lg focus-visible:outline focus-visible:outline-2 focus-visible:outline-sc-ink2">
+							<a class="inline-flex min-h-10 items-center text-xs text-sc-accent" href={'/risk?scope=live&portfolio=pool&pool_strategy='+encodeURIComponent(strategyId)+'#pool-paper'}>See paper evidence and shared capital →</a>
 							{#await loadProbationPanel()}
-								<div class="mt-2 text-xs text-sc-ink2" role="status">Loading probation controls…</div>
+								<div class="mt-2 text-xs text-sc-ink2" role="status">Loading live controls…</div>
 							{:then ProbationPanel}
 								<ProbationPanel
 									strategyId={container.strategy.id}
@@ -5108,7 +5126,7 @@
 								/>
 							{:catch}
 								<div role="alert" class="mt-2 text-xs text-sc-ink2">
-									Probation controls unavailable. <button type="button" class="underline" on:click={() => window.location.reload()}>Reload page</button>
+									Live controls unavailable. <button type="button" class="underline" on:click={() => window.location.reload()}>Reload page</button>
 								</div>
 							{/await}
 						</div>
@@ -5124,17 +5142,17 @@
 			</div>
 		</header>
 		{#if container && !loading && !error}
-			<nav class="sticky top-0 z-20 border-b border-sc-line bg-sc-bg" role="group" aria-label="Strategy detail sections">
-				<div class="mx-auto -mb-px flex max-w-[1480px] gap-0.5 overflow-x-auto px-5">
+			<nav class="tabs" role="group" aria-label="Strategy detail sections">
+				<div class="frame">
 					{#each tabList as tab (tab.key)}
 						<button
 							type="button"
 							data-testid={`strategy-tab-${tab.key}`}
 							aria-pressed={activeTab === tab.key}
-							class={`whitespace-nowrap border-b-2 px-3 pb-[11px] pt-2.5 text-[13px] transition-colors ${activeTab === tab.key ? 'border-sc-ink text-sc-ink' : 'border-transparent text-sc-ink3 hover:text-sc-ink2'}`}
 							on:click={() => (activeTab = tab.key)}
 						>
-							{tab.label}{#if tab.count !== null}<span class="ml-1 font-plex-mono text-[11px] text-sc-ink4">{tab.count}</span>{/if}
+							<AgentIcon name={tabIcons[tab.key]} size={15} />
+							{tab.label}{#if tab.count !== null}<span>{tab.count}</span>{/if}
 						</button>
 					{/each}
 				</div>
@@ -5150,7 +5168,7 @@
 				<div class="rounded-md border border-red-900 bg-red-950/20 px-4 py-3 text-sm text-red-300">{error}</div>
 			</div>
 		{:else if container}
-		<div class="mx-auto w-full max-w-[1480px] px-5 pb-12 pt-[18px]">
+		<div class="body frame">
 				{#if submitStatus !== 'idle'}
 					<div class="mb-4 rounded-md border px-3 py-2 text-[12px] {submitStatus === 'failed' ? 'border-red-900 bg-red-950/20 text-red-300' : submitStatus === 'completed' ? 'border-emerald-900 bg-emerald-950/20 text-emerald-300' : 'border-sc-line2 bg-sc-panel2 text-sc-ink2'}">
 						<div>{submitMessage}</div>
@@ -5293,19 +5311,19 @@
 									 rail holds the checks and the buttons, so this card only points there. -->
 								<p class="m-0 text-[12px] leading-relaxed text-sc-ink2" data-testid="gate-card-probation">
 									{#if liveNotice}
-										<strong>{liveNotice}.</strong> {liveBlock || 'Check the probation panel and live controls before taking action.'}
+										<strong>{liveNotice}.</strong> {liveBlock || 'Review the live controls before taking action.'}
 									{:else if currentLifecycleStage === 'paper'}
 										{#if permissions.start}
-											Every probation check passes. Review the starting size and live controls in the probation panel.
+											Every entry check passes. Review the starting size and live controls above.
 										{:else if permissions.entry.failing.length}
-											Waiting on {permissions.entry.failing.map((c) => c.label.toLowerCase()).join(', ')}. Review the probation panel for details.
+											Waiting on {permissions.entry.failing.map((c) => c.label.toLowerCase()).join(', ')}. Review the entry checks above.
 										{:else}
-											The probation checks are in the panel at the top of the page.
+											Review the entry checks at the top of the page.
 										{/if}
 									{:else if probationProgress}
 										On probation at {Math.round(probationProgress.sizePct)}% size: {probationProgress.liveTrades ?? '—'} of {probationProgress.graduateTrades ?? '—'} live trades toward full size. The controls are in the probation panel at the top of the page.
 									{:else}
-										Graduated from probation. Check the Live desk for the current size, wallet and entry permissions.
+										Check the Live desk for the current size, wallet and entry permissions.
 									{/if}
 								</p>
 								<div class="mt-2 flex flex-wrap items-center gap-2">
@@ -5838,8 +5856,7 @@
 				{/if}
 
 				{#if activeTab === 'runs'}
-					<div>
-						<div>
+					{#snippet newRun()}
 					<div class="rounded-md mb-3 border border-sc-line bg-sc-panel p-3" id="runs-new-backtest">
 						<div class="grid gap-3 lg:grid-cols-[1fr_1fr_auto]">
 							<div class="grid gap-2 sm:grid-cols-2">
@@ -5869,6 +5886,92 @@
 							<span class={` border px-1.5 py-0.5 ${gauntletDraftDirty ? 'border-yellow-900 text-yellow-400' : 'border-sc-line2 text-sc-ink3'}`}>{gauntletDraftDirty ? 'Draft has changes' : 'Defaults synced'}</span>
 						</div>
 					</div>
+
+					{/snippet}
+					{#snippet savedReport()}
+					<div class="mt-3 grid min-w-0 gap-3 scroll-mt-4" id="run-report" data-testid="performance-tab">
+						{#if offlineExample(performanceResult)}
+							<div data-testid="offline-example" class="rounded-md border border-sc-line2 bg-sc-panel2 px-4 py-3 text-[12px] text-sc-ink2">
+								<strong class="text-sc-ink">Offline example</strong> · This saved demonstration cannot be pinned or used as strategy evidence.
+								<a class="ml-1 underline" href={manualRunHref}>Run a backtest</a>
+							</div>
+						{/if}
+						<RunFacts
+							result={performanceResult}
+							runs={backtestHistory}
+							selectedId={performanceTargetId}
+							pinnedId={pinnedBacktestId}
+							referenceId={referenceRunId}
+							on:select={(event) => selectReportRun(event.detail.resultId)}
+						/>
+						{#if linkedReportId}
+							{#if performanceResult}
+								<div class="report-summary" data-testid="report-oos">
+									<strong><AgentIcon name="tasks" size={18} />Out of sample</strong>
+									<span>Return <b>{fmtFraction(perfSlices.outOfSample?.totalReturn)}</b></span>
+									<span>Sharpe <b>{fmtNum(perfSlices.outOfSample?.sharpe)}</b></span>
+									<span>Trades <b>{perfSlices.outOfSample?.trades ?? '—'}</b></span>
+								</div>
+							{/if}
+							<details bind:open={setupOpen}>
+								<summary class="cursor-pointer py-2 text-xs font-semibold text-sc-ink2">Set up another run</summary>
+								{@render newRun()}
+							</details>
+						{/if}
+						{#if !performanceTargetId}
+							<div class="rounded-md border border-sc-line bg-sc-panel2 px-4 py-6 text-sm text-sc-ink3">No saved backtests yet. <a class="underline" href={manualRunHref}>Run a backtest</a> to see the full report.</div>
+						{:else if performanceLoading && !performanceResult}
+							<div class="rounded-md border border-sc-line2 bg-sc-panel2 px-3 py-4 text-xs text-sc-ink">Loading the run…</div>
+						{:else if performanceError}
+							<div role="alert" data-testid="report-load-error" class="rounded-md border border-sc-line2 bg-sc-panel2 px-3 py-2 text-xs text-sc-ink">
+								{performanceError}
+								{#if validReportId(performanceTargetId)}
+									<button type="button" class="ml-2 underline" data-testid="report-retry" on:click={retryReport}>Retry</button>
+								{/if}
+							</div>
+						{:else if performanceResult}
+							<article class="rounded-md grid gap-3 border border-sc-line bg-sc-panel p-4" data-testid="performance-growth">
+								<div class="flex flex-wrap items-baseline justify-between gap-2">
+									<div>
+										<h2 class="m-0 text-[13px] font-semibold text-sc-ink">{perfCapital !== null ? `Growth of ${fmtUsd(perfCapital, 0, false)}` : 'Equity curve'}</h2>
+										<div class="text-[11px] text-sc-ink3">{perfUsesFull ? 'Whole run, closed-trade equity; the shaded span is in-sample.' : 'Out-of-sample equity (this run stored no full-window curve).'} Log scale keeps early and late moves comparable.</div>
+									</div>
+								</div>
+								<GrowthChart strategy={perfCurve} benchmark={perfBenchmark} oosStart={perfOosStart} />
+							</article>
+							<div class="grid gap-3 xl:grid-cols-2">
+								<article class="rounded-md grid content-start gap-3 border border-sc-line bg-sc-panel p-4">
+									<div class="flex flex-wrap items-baseline justify-between gap-2"><h2 class="m-0 text-[13px] font-semibold text-sc-ink">Statistics</h2><span class="text-[11px] text-sc-ink3">In-sample against out-of-sample of this run</span></div>
+									<RunStatsTable inSample={perfSlices.inSample} outOfSample={perfSlices.outOfSample} stats={perfTradeStats} />
+								</article>
+								<article class="rounded-md grid content-start gap-3 border border-sc-line bg-sc-panel p-4">
+									<div class="flex flex-wrap items-baseline justify-between gap-2"><h2 class="m-0 text-[13px] font-semibold text-sc-ink">Trade returns</h2><span class="text-[11px] text-sc-ink3">Out-of-sample, % of equity per trade</span></div>
+									<TradeHistogram rows={perfTrades} />
+									<div class="flex flex-wrap items-baseline justify-between gap-2"><h2 class="m-0 text-[13px] font-semibold text-sc-ink">Drawdown periods</h2><span class="text-[11px] text-sc-ink3">Out-of-sample, deepest first · from the stored (sampled) curve, so depths can read slightly shallower than the engine's max drawdown</span></div>
+									<DrawdownTable periods={perfDrawdowns} />
+								</article>
+							</div>
+							<article class="rounded-md grid gap-3 border border-sc-line bg-sc-panel p-4">
+								<div><h2 class="m-0 text-[13px] font-semibold text-sc-ink">Monthly returns</h2><div class="text-[11px] text-sc-ink3">{perfUsesFull ? 'Whole run, closed-trade equity.' : 'Out-of-sample equity.'} A dash means no trade closed that month.</div></div>
+								<MonthlyHeatmap months={perfMonths} oosStart={perfOosStart} />
+							</article>
+							<AttributionCard sides={perfSides} regimes={perfRegimes} exits={perfExits} trades={perfTrades} start={perfSlices.outOfSample?.start ?? null} end={perfSlices.outOfSample?.end ?? null} />
+							{#if !runDetailCoversReport}
+							<article class="rounded-md grid gap-3 border border-sc-line bg-sc-panel p-4">
+								<div><h2 class="m-0 text-[13px] font-semibold text-sc-ink">Trades</h2><div class="text-[11px] text-sc-ink3">This run's stored trades (out-of-sample; the engine does not keep in-sample trades).</div></div>
+								<TradeTable rows={perfTrades} />
+							</article>
+							{/if}
+						{/if}
+					</div>
+					{/snippet}
+					{#if linkedReportId}
+						{@render savedReport()}
+					{/if}
+					<div>
+						<div>
+					{#if !linkedReportId}{@render newRun()}{/if}
+
 
 					{#if compareSelection.length === 1}
 						<div class="rounded-md mb-3 border border-sc-line2 bg-sc-panel2 px-3 py-2 text-[11px] text-sc-ink" data-testid="compare-hint">
@@ -6238,67 +6341,7 @@
 					{/if}
 					</div>
 				</div>
-					<div class="mt-3 grid min-w-0 gap-3 scroll-mt-4" id="run-report" data-testid="performance-tab">
-						{#if offlineExample(performanceResult)}
-							<div data-testid="offline-example" class="rounded-md border border-sc-line2 bg-sc-panel2 px-4 py-3 text-[12px] text-sc-ink2">
-								<strong class="text-sc-ink">Offline example</strong> · This saved demonstration cannot be pinned or used as strategy evidence.
-								<a class="ml-1 underline" href="/backtest/new">Run a backtest</a>
-							</div>
-						{/if}
-						<RunFacts
-							result={performanceResult}
-							runs={backtestHistory}
-							selectedId={performanceTargetId}
-							pinnedId={pinnedBacktestId}
-							referenceId={referenceRunId}
-							on:select={(event) => selectReportRun(event.detail.resultId)}
-						/>
-						{#if !performanceTargetId}
-							<div class="rounded-md border border-sc-line bg-sc-panel2 px-4 py-6 text-sm text-sc-ink3">No saved backtests yet. <a class="underline" href="/backtest/new">Run a backtest</a> to see the full report.</div>
-						{:else if performanceLoading && !performanceResult}
-							<div class="rounded-md border border-sc-line2 bg-sc-panel2 px-3 py-4 text-xs text-sc-ink">Loading the run…</div>
-						{:else if performanceError}
-							<div role="alert" data-testid="report-load-error" class="rounded-md border border-sc-line2 bg-sc-panel2 px-3 py-2 text-xs text-sc-ink">
-								{performanceError}
-								{#if validReportId(performanceTargetId)}
-									<button type="button" class="ml-2 underline" data-testid="report-retry" on:click={retryReport}>Retry</button>
-								{/if}
-							</div>
-						{:else if performanceResult}
-							<article class="rounded-md grid gap-3 border border-sc-line bg-sc-panel p-4" data-testid="performance-growth">
-								<div class="flex flex-wrap items-baseline justify-between gap-2">
-									<div>
-										<h2 class="m-0 text-[13px] font-semibold text-sc-ink">{perfCapital !== null ? `Growth of ${fmtUsd(perfCapital, 0, false)}` : 'Equity curve'}</h2>
-										<div class="text-[11px] text-sc-ink3">{perfUsesFull ? 'Whole run, closed-trade equity; the shaded span is in-sample.' : 'Out-of-sample equity (this run stored no full-window curve).'} Log scale keeps early and late moves comparable.</div>
-									</div>
-								</div>
-								<GrowthChart strategy={perfCurve} benchmark={perfBenchmark} oosStart={perfOosStart} />
-							</article>
-							<div class="grid gap-3 xl:grid-cols-2">
-								<article class="rounded-md grid content-start gap-3 border border-sc-line bg-sc-panel p-4">
-									<div class="flex flex-wrap items-baseline justify-between gap-2"><h2 class="m-0 text-[13px] font-semibold text-sc-ink">Statistics</h2><span class="text-[11px] text-sc-ink3">In-sample against out-of-sample of this run</span></div>
-									<RunStatsTable inSample={perfSlices.inSample} outOfSample={perfSlices.outOfSample} stats={perfTradeStats} />
-								</article>
-								<article class="rounded-md grid content-start gap-3 border border-sc-line bg-sc-panel p-4">
-									<div class="flex flex-wrap items-baseline justify-between gap-2"><h2 class="m-0 text-[13px] font-semibold text-sc-ink">Trade returns</h2><span class="text-[11px] text-sc-ink3">Out-of-sample, % of equity per trade</span></div>
-									<TradeHistogram rows={perfTrades} />
-									<div class="flex flex-wrap items-baseline justify-between gap-2"><h2 class="m-0 text-[13px] font-semibold text-sc-ink">Drawdown periods</h2><span class="text-[11px] text-sc-ink3">Out-of-sample, deepest first · from the stored (sampled) curve, so depths can read slightly shallower than the engine's max drawdown</span></div>
-									<DrawdownTable periods={perfDrawdowns} />
-								</article>
-							</div>
-							<article class="rounded-md grid gap-3 border border-sc-line bg-sc-panel p-4">
-								<div><h2 class="m-0 text-[13px] font-semibold text-sc-ink">Monthly returns</h2><div class="text-[11px] text-sc-ink3">{perfUsesFull ? 'Whole run, closed-trade equity.' : 'Out-of-sample equity.'} A dash means no trade closed that month.</div></div>
-								<MonthlyHeatmap months={perfMonths} oosStart={perfOosStart} />
-							</article>
-							<AttributionCard sides={perfSides} regimes={perfRegimes} exits={perfExits} trades={perfTrades} start={perfSlices.outOfSample?.start ?? null} end={perfSlices.outOfSample?.end ?? null} />
-							{#if !runDetailCoversReport}
-							<article class="rounded-md grid gap-3 border border-sc-line bg-sc-panel p-4">
-								<div><h2 class="m-0 text-[13px] font-semibold text-sc-ink">Trades</h2><div class="text-[11px] text-sc-ink3">This run's stored trades (out-of-sample; the engine does not keep in-sample trades).</div></div>
-								<TradeTable rows={perfTrades} />
-							</article>
-							{/if}
-						{/if}
-					</div>
+					{#if !linkedReportId}{@render savedReport()}{/if}
 					{#if selectedResultSection === 'backtests' && hasRunDetail}
 						{@render runDetail(true)}
 					{/if}
@@ -6447,10 +6490,13 @@
 									<div class="flex flex-wrap items-center gap-x-5 gap-y-1.5 font-mono text-xs" data-testid={`execution-summary-${entry.book}`}>
 										<span class="w-24 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3" title={entry.book === 'live' ? 'Real exchange fills, in wallet dollars' : `Simulated fills on the ${PAPER_START_EQUITY.toLocaleString()}-dollar paper book`}>Realized · {entry.book}</span>
 										<span><span class="text-sc-ink3">Closed</span> <span class="text-sc-ink2">{entry.summary.count}</span></span>
-										<span><span class="text-sc-ink3">Win%</span> <span class="text-sc-ink2">{entry.summary.winRatePct.toFixed(1)}%</span></span>
-										<span><span class="text-sc-ink3">Total PnL</span> <span class={entry.summary.totalPnlUsd >= 0 ? 'text-emerald-400' : 'text-red-400'}>{formatSignedCurrency(entry.summary.totalPnlUsd)}</span></span>
-										<span><span class="text-sc-ink3">PF</span> <span class="text-sc-ink2">{entry.summary.profitFactor !== null ? entry.summary.profitFactor.toFixed(2) : '∞'}</span></span>
-										<span title="Average net PnL per closed trade (fees included)"><span class="text-sc-ink3">Avg Net</span> <span class={(entry.summary.avgNetPct ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}>{entry.summary.avgNetPct !== null ? `${entry.summary.avgNetPct.toFixed(3)}%` : '—'}</span></span>
+										{#if entry.summary.measured < entry.summary.count}
+											<span class="text-amber-300">{entry.summary.measured} of {entry.summary.count} closes measured</span>
+										{/if}
+										<span><span class="text-sc-ink3">Win%</span> <span class="text-sc-ink2">{entry.summary.winRatePct !== null ? `${entry.summary.winRatePct.toFixed(1)}%` : '—'}</span></span>
+										<span><span class="text-sc-ink3">Total PnL</span> <span class={entry.summary.totalPnlUsd === null ? 'text-sc-ink3' : entry.summary.totalPnlUsd >= 0 ? 'text-emerald-400' : 'text-red-400'}>{entry.summary.totalPnlUsd === null ? 'Unavailable' : formatSignedCurrency(entry.summary.totalPnlUsd)}</span></span>
+										<span><span class="text-sc-ink3">PF</span> <span class="text-sc-ink2">{entry.summary.profitFactor !== null ? entry.summary.profitFactor.toFixed(2) : entry.summary.wins ? '∞' : '—'}</span></span>
+										<span title="Average net return when all closes use the same basis"><span class="text-sc-ink3">Avg Net</span> <span class={entry.summary.avgNetPct === null ? 'text-sc-ink3' : entry.summary.avgNetPct >= 0 ? 'text-emerald-400' : 'text-red-400'}>{entry.summary.avgNetPct !== null ? `${entry.summary.avgNetPct.toFixed(3)}%` : '—'}</span></span>
 									</div>
 								{/each}
 							</div>
@@ -6491,7 +6537,15 @@
 									</div>
 								{:else}
 									<div class="rounded-md mt-3 border border-sc-line bg-sc-panel2 px-4 py-6 text-sm text-sc-ink3">
-										No closed paper/live trades yet — real trading growth appears here once the strategy starts closing trades.
+										{#if historyTruncated}
+											Full trade history unavailable. Recent trades are shown below.
+										{:else if growthUndated}
+											Growth unavailable. A closed trade is missing a valid close time.
+										{:else if growthMissing}
+											Growth unavailable. {growthMissing} closed trade{growthMissing === 1 ? ' needs' : 's need'} a verified net amount.
+										{:else}
+											No closed paper/live trades yet — real trading growth appears here once the strategy starts closing trades.
+										{/if}
 									</div>
 								{/if}
 							</div>
@@ -6616,8 +6670,9 @@
 												<th class="px-3 py-2 text-right">Entry</th>
 												<th class="px-3 py-2 text-right">Exit</th>
 												<th class="px-3 py-2 text-right">PnL $</th>
-												<th class="px-3 py-2 text-right" title="Net PnL per trade (fees included) as % of margin">Net %</th>
-												<th class="px-3 py-2 text-right" title="Realized round-trip fees (includes leverage)">Fees %</th>
+												<th class="px-3 py-2 text-right" title="Net return on margin or paper equity">Net %</th>
+												<th class="px-3 py-2 text-right" title="Round-trip fees as a share of entry margin">Fees %</th>
+												<th class="px-3 py-2 text-right" title="Funding paid as a share of entry margin. Negative values are credits.">Funding %</th>
 												<th class="px-3 py-2 text-right" title="Signed entry slippage (positive = adverse)">Slip In</th>
 												<th class="px-3 py-2 text-right" title="Signed exit slippage (positive = adverse)">Slip Out</th>
 												<th class="px-3 py-2 text-left">Reason</th>
@@ -6627,9 +6682,8 @@
 										</thead>
 										<tbody>
 											{#each shownClosedTrades as row, index}
-												{@const pnlUsd = tradeRowPnlUsd(row)}
-												{@const netPct = tradeRowNetPct(row)}
-												{@const feesPct = tradeRowFeesPct(row)}
+												{@const pnlUsd = tradeNetUsd(row)}
+												{@const { netPct, basis, feesPct, fundingPct } = tradePercentages(row)}
 												<tr class="border-t border-sc-line font-mono hover:bg-sc-hover">
 													<td class="px-3 py-2 text-sc-ink">{getRowId(row, `trade-${index}`)}</td>
 													<td class="px-3 py-2 text-sc-ink">{getString(row, 'asset')}</td>
@@ -6637,9 +6691,13 @@
 													<td class="px-3 py-2 text-sc-ink2">{getString(row, 'execution_type')}</td>
 													<td class="px-3 py-2 text-right text-sc-ink2">{tradeRowPrice(row, 'fill_entry_price', 'entry_price')}</td>
 													<td class="px-3 py-2 text-right text-sc-ink2">{tradeRowPrice(row, 'fill_exit_price', 'exit_price')}</td>
-													<td class={`px-3 py-2 text-right ${(pnlUsd ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{pnlUsd !== null ? formatSignedCurrency(pnlUsd) : '-'}</td>
-													<td class={`px-3 py-2 text-right ${(netPct ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{netPct !== null ? `${netPct.toFixed(2)}%` : '-'}</td>
+													<td class={`px-3 py-2 text-right ${pnlUsd === null ? 'text-sc-ink3' : pnlUsd >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>{pnlUsd !== null ? formatSignedCurrency(pnlUsd) : row.report_included === 0 ? 'Excluded' : 'Unavailable'}</td>
+													<td class={`px-3 py-2 text-right whitespace-nowrap ${netPct === null ? 'text-sc-ink3' : netPct >= 0 ? 'text-emerald-400' : 'text-red-400'}`}>
+														{netPct !== null ? `${netPct.toFixed(2)}%` : '-'}
+														{#if basis}<span class="text-[10px] text-sc-ink3">{basis}</span>{/if}
+													</td>
 													<td class="px-3 py-2 text-right text-sc-ink2">{feesPct !== null ? `${feesPct.toFixed(3)}%` : '-'}</td>
+													<td class="px-3 py-2 text-right text-sc-ink2">{fundingPct !== null ? `${fundingPct.toFixed(3)}%` : '-'}</td>
 													<td class="px-3 py-2 text-right text-sc-ink2">{fmtBps(tradeRowSlipBps(row, 'entry_slippage_bps'))}</td>
 													<td class="px-3 py-2 text-right text-sc-ink2">{fmtBps(tradeRowSlipBps(row, 'exit_slippage_bps'))}</td>
 													<td class="px-3 py-2 text-left text-sc-ink2">{tradeRowCloseReason(row)}</td>
@@ -6656,7 +6714,7 @@
 								<div class="flex flex-wrap items-center justify-between gap-2">
 									<h2 class="m-0 text-[13px] font-semibold text-sc-ink">Backtest vs reality</h2>
 									{#if executionParity}
-										<span class="text-[11px] text-sc-ink3">{executionParity.book} fills · avg leverage {executionParity.avgLeverage.toFixed(1)}×</span>
+										<span class="text-[11px] text-sc-ink3">{executionParity.book} fills{executionParity.avgLeverage !== null ? ` · avg leverage ${executionParity.avgLeverage.toFixed(1)}×` : ''}</span>
 									{/if}
 								</div>
 								{#if executionParity}
@@ -6674,13 +6732,16 @@
 											<div class={`mt-1 font-mono text-sm ${parityTone(executionParity.exitSlipBps, modeledSlippageBps)}`}>{fmtBps(executionParity.exitSlipBps)}</div>
 											<div class="mt-0.5 text-[10px] text-sc-ink3">modeled {modeledSlippageBps !== null ? `${modeledSlippageBps} bps` : '—'} · n={executionParity.exitCount}</div>
 										</div>
-										<div class="rounded-md border border-sc-line bg-sc-bg px-2.5 py-2" title="Average realized round-trip cost drag per closed trade (gross − net PnL, includes leverage). Modeled: 2 × fee × avg leverage.">
-											<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Cost / Trade</div>
-											<div class={`mt-1 font-mono text-sm ${parityTone(executionParity.costDragPct, modeledCostDragPct)}`}>{executionParity.costDragPct !== null ? `${executionParity.costDragPct.toFixed(3)}%` : '—'}</div>
-											{#if executionParity.costCount > 0}
-												<div class="mt-0.5 text-[10px] text-sc-ink3">modeled {modeledCostDragPct !== null ? `${modeledCostDragPct.toFixed(3)}%` : '—'} · n={executionParity.costCount}</div>
+										<div class="rounded-md border border-sc-line bg-sc-bg px-2.5 py-2" title="Average round-trip fees plus signed funding as a share of entry margin. The fee model excludes funding.">
+											<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Fees + funding per trade</div>
+											<div class="mt-1 font-mono text-sm text-sc-ink">{executionParity.costDragPct !== null ? `${executionParity.costDragPct.toFixed(3)}%` : '—'}</div>
+											{#if executionParity.feePct !== null}
+												<div class="mt-0.5 text-[10px] text-sc-ink3">
+													<span class={parityTone(executionParity.feePct, modeledFeePct)}>fees {executionParity.feePct.toFixed(3)}%</span>
+													· modeled fees {modeledFeePct !== null ? `${modeledFeePct.toFixed(3)}%` : '—'} · n={executionParity.costCount}
+												</div>
 											{:else}
-												<div class="mt-0.5 text-[10px] text-sc-ink3" data-testid="overview-parity-cost-unmeasured">not measured — {executionParity.book === 'paper' ? 'paper books PnL net of the modeled fee' : 'no fill recorded its fees'}</div>
+												<div class="mt-0.5 text-[10px] text-sc-ink3" data-testid="overview-parity-cost-unmeasured">not measured — {executionParity.book === 'paper' ? 'paper books PnL net of the modeled fee' : 'no close has complete fee and funding measurements'}</div>
 											{/if}
 										</div>
 									</div>
@@ -6738,11 +6799,11 @@
 							{#if orderedRecentEvents.length === 0}
 								<div class="mt-2 text-xs text-sc-ink3">No events recorded.</div>
 							{:else}
-								<div class="mt-2 space-y-1.5">
+								<div class="timeline">
 									{#each orderedRecentEvents as event}
-										<div class="rounded-md border border-sc-line bg-sc-panel2 px-2.5 py-2">
-											<div class="flex items-center justify-between gap-2 text-[11px]">
-												<div class="flex items-center gap-1.5">
+										<div class="event">
+											<div class="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+												<div class="flex flex-wrap items-center gap-1.5">
 													<span class="rounded-md border border-sc-line2 bg-sc-bg px-1.5 py-0.5 font-mono text-sc-ink2">{lifecycleStageLabel(event.from_state)}</span>
 													<span class="text-sc-ink3">-></span>
 													<span class="rounded-md border border-sc-line2 bg-sc-panel2 px-1.5 py-0.5 font-mono text-sc-ink">{lifecycleStageLabel(event.to_state)}</span>
@@ -7129,8 +7190,99 @@
 
 
 <style>
-	/* Anchored cards land below the pinned tab bar. */
-	.sc-theme :global([id]) {
-		scroll-margin-top: 56px;
+	.strategy {
+		--panel: #101824; --line: #253146; --muted: #a4b5cc; --accent: #8dbfff;
+		height: 100%; background: #0b1018; font-size: 14px; line-height: 1.5; color: #e9f1fe;
+		font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+	}
+	.scroll-area { height: 100%; overflow: auto; container: strategy / inline-size; }
+	.frame { max-width: 1440px; margin-inline: auto; padding-inline: clamp(12px,1.65vw,26px); }
+	.intro { padding-top: 16px; padding-bottom: 10px; }
+	.intro-grid, .name { display: grid; grid-template-columns: minmax(0,1fr); gap: 15px; }
+	.crumbs, .identity, .actions, .driver, .facts, .tabs .frame, .tabs button, .report-summary strong {
+		display: flex; align-items: center; gap: 8px;
+	}
+	.crumbs, .identity, .actions, .driver, .facts { flex-wrap: wrap; }
+	.crumbs, .driver { color: var(--muted); font-size: 12px; }
+	.crumbs a:hover, .driver button:hover { color: var(--accent); }
+	.crumbs button { background: var(--panel); border: 1px solid #2b3b52; color: #ccdcf3; padding: 5px 10px; border-radius: 7px; }
+	.crumbs [data-testid=forge-nav] button { width: 28px; height: 28px; font-size: 17px; }
+	.identity { gap: 13px 24px; justify-content: space-between; align-items: flex-start; }
+	.name { flex: 1 1 min(100%,455px); min-width: 0; gap: 6px; }
+	h1 { font-size: 24px; letter-spacing: -.65px; font-weight: 600; }
+	.name button[aria-label="Edit display name"] { flex-shrink: 0; padding: 6px; color: var(--muted); border-radius: 6px; }
+	.name button[aria-label="Edit display name"]:hover, .crumbs button:hover { background: #20314a; color: white; }
+	.driver button { text-align: left; }
+	.facts { margin-top: 4px; color: var(--muted); font-size: 12px; gap: 6px; }
+	.facts > span { padding: 4px 8px; background: #172335; border-radius: 6px; }
+	.facts b { color: #e1ecff; font-weight: 500; }
+	.actions > button { background: #111a28; padding: 7px 11px; min-height: 35px; border: 1px solid #2b3b52; color: #c1d3ec; font-size: 13px; border-radius: 8px; }
+	.actions > button:hover { background: #20314a; color: white; }
+	.actions > button:first-child { background: #92c5ff; border-color: #acd2ff; color: #07182c; font-weight: 600; }
+	.actions > button:first-child:hover { background: #b4d8ff; }
+	.intro :global([data-testid=lifecycle-rail]) { border-radius: 13px; border-color: var(--line); background: var(--panel); }
+	.intro :global([data-testid=lifecycle-rail] [data-state]) { padding-block: 13px; }
+	.intro :global([data-testid=lifecycle-rail] [data-state] > span) { top: 18px; }
+	.intro :global([data-testid=lifecycle-rail] [data-state=now]) { background: #162841; }
+	.intro :global([data-testid=lifecycle-rail] [data-state=now] > span) { background: var(--accent); border-color: var(--accent); }
+	.intro :global([data-testid=lifecycle-rail] i) { background: var(--accent); }
+	.tabs { position: sticky; top: 0; z-index: 20; background: #0b1018; border-bottom: 1px solid var(--line); }
+	.tabs .frame { gap: clamp(14px,2vw,28px); margin-bottom: -1px; }
+	.tabs button { font-size: 14px; font-weight: 500; padding-block: 12px; border-bottom: 2px solid transparent; color: var(--muted); }
+	.tabs button[aria-pressed=true] { color: var(--accent); border-color: var(--accent); }
+	.tabs button:hover { color: white; }
+	.tabs button span { border-radius: 5px; font-size: 11px; background: #1a2637; padding: 1px 6px; }
+	.body { padding-block: 18px 48px; }
+	.body :global(article), .body :global([data-testid=standing-card]), .body :global(.rounded-md.bg-sc-panel) {
+		min-width: 0; border-radius: 13px; background-color: var(--panel);
+	}
+	.body :global(article), .body :global([data-testid=standing-card]) { padding: clamp(14px,1.35vw,20px); }
+	.body :global(h2) { font-size: 15px; font-weight: 600; letter-spacing: -.18px; }
+	.body :global(.text-\[11px\]), .intro :global(.text-\[11px\]) { font-size: 12px; }
+	.body :global(.text-sc-ink3), .intro :global(.text-sc-ink3) { color: var(--muted); }
+	.body :global(.font-plex-cond) { font-family: inherit; }
+	.body :global(.font-plex-cond.uppercase) { text-transform: none; letter-spacing: 0; font-weight: 500; }
+	.body :global([data-testid=verdict-headline]) { font-size: 17px; line-height: 1.45; }
+	.body :global(.grid > *) { min-width: 0; }
+	.body :global(input:not([type=checkbox]):not([type=radio])), .body :global(select) { max-width: 100%; }
+	.report-summary {
+		display: grid; align-items: center; grid-template-columns: minmax(145px,1.2fr) repeat(3,minmax(0,1fr));
+		padding: 15px 18px; gap: 10px; color: var(--muted); background: var(--panel); border: 1px solid var(--line); border-radius: 13px;
+	}
+	.report-summary strong { color: #e4edfc; font-size: 15px; font-weight: 550; }
+	.report-summary strong :global(svg) { color: var(--accent); }
+	.report-summary span { border-left: 1px solid var(--line); font-size: 12px; padding-left: 17px; }
+	.report-summary b { display: block; font-size: 19px; font-weight: 550; color: #e4edfc; }
+	.timeline { margin: 15px 0 0 7px; border-left: 1px solid #324764; }
+	.event { position: relative; margin-left: 18px; padding: 12px 0; }
+	.event + .event { border-top: 1px solid var(--line); }
+	.event::before { content: ''; position: absolute; top: 20px; left: -23px; height: 9px; width: 9px; background: var(--accent); border-radius: 50%; }
+	.strategy :global([id]) { scroll-margin-top: 60px; }
+	.strategy :global(button:focus-visible), .strategy :global(a:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+	@container strategy (max-width: 1020px) {
+		.intro :global([data-testid=lifecycle-rail]) { grid-template-columns: repeat(5,minmax(0,1fr)); }
+		.intro :global([data-testid=rail-gate]) { grid-column: 1/-1; border-top: 1px solid var(--line); }
+		.tabs .frame { justify-content: space-between; gap: 8px; }
+		.tabs button :global(svg) { display: none; }
+	}
+	@container strategy (max-width: 750px) {
+		h1 { font-size: 21px; }
+		.intro :global([data-testid=lifecycle-rail]) { grid-template-columns: repeat(2,minmax(0,1fr)); }
+		.intro :global([data-testid=lifecycle-rail] [data-state]) { padding: 9px 8px 9px 23px; border: 1px solid var(--line); }
+		.intro :global([data-testid=lifecycle-rail] [data-state] > span) { top: 14px; left: 7px; width: 8px; height: 8px; }
+		.intro :global([data-testid=lifecycle-rail] [data-state]:nth-child(5)) { grid-column: 1/-1; }
+		.intro :global([data-testid=rail-gate]) { padding: 10px; }
+		.tabs .frame { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 0 4px; }
+		.tabs button { justify-content: center; font-size: 13px; padding-block: 8px; }
+		.body :global([id]) { scroll-margin-top: 96px; }
+		.body summary, .body summary > div { flex-wrap: wrap; gap: 8px; }
+		.report-summary { padding: 12px; grid-template-columns: repeat(3,minmax(0,1fr)); }
+		.report-summary strong { grid-column: 1/-1; }
+		.report-summary span { padding: 0; border: 0; }
+		.report-summary b { font-size: 16px; }
+	}
+	@container strategy (max-width: 550px) {
+		.tabs button span { display: none; }
+		.actions > button { padding-inline: 8px; font-size: 12px; }
 	}
 </style>

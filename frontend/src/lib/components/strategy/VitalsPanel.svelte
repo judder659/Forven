@@ -14,16 +14,16 @@
 		{ label: 'Trades', title: 'Closed trades', cell: (s) => String(s.trades) },
 		{ label: 'Return', title: 'Net return, compounded on closed trades', cell: (s) => pct(s.net_return),
 			tone: (s) => (s.net_return > 0 ? 'text-emerald-400' : s.net_return < 0 ? 'text-red-400' : 'text-sc-ink2') },
-		{ label: 'Win', title: 'Winning trades', cell: (s) => (s.trades ? pct(s.win_rate, 0, false) : '—') },
-		{ label: 'PF', title: 'Profit factor: gross wins ÷ gross losses', cell: (s) => (!s.trades ? '—' : s.profit_factor_is_infinite ? '∞' : (s.profit_factor ?? 0).toFixed(2)) },
+		{ label: 'Win rate', title: 'Winning trades', cell: (s) => (s.trades ? pct(s.win_rate, 0, false) : '—') },
+		{ label: 'PF', title: 'Profit factor: gross wins ÷ gross losses', cell: (s) => (!s.trades ? '—' : s.profit_factor_is_infinite ? '∞' : s.profit_factor?.toFixed(2) ?? '—') },
 		{ label: 'Max DD', title: 'Deepest fall from a closed-trade equity peak', cell: (s) => pct(-Math.abs(s.max_drawdown), 1, false) },
-		{ label: 'Avg', title: 'Average trade', cell: (s) => (s.trades ? pct(s.avg_trade, 2) : '—') },
+		{ label: 'Avg trade', title: 'Average trade', cell: (s) => (s.trades ? pct(s.avg_trade, 2) : '—') },
 		{ label: 'Exposure', title: 'Share of bars in a trade', cell: (s) => pct(s.exposure, 0, false) },
 	];
 
 	$: rows = vitals
 		? [
-			{ label: 'In-sample', stats: vitals.in_sample, note: 'Shapes the rule. Not scored.', scored: false },
+			{ label: 'In-sample', stats: vitals.in_sample, note: 'Used to shape the rule.', scored: false },
 			{ label: 'Out-of-sample', stats: vitals.out_of_sample, note: 'What Run Backtest scores.', scored: true },
 		]
 		: [];
@@ -31,45 +31,77 @@
 </script>
 
 {#if vitals}
-	<div class="rounded-md border border-sc-line bg-sc-panel" data-testid="vitals">
-		<div class="overflow-x-auto">
-		<table class="w-full text-[11px]">
+	<section data-testid="vitals" aria-label="Preview performance">
+		<header>
+			<h2>Sample comparison</h2>
+			<span>Run Backtest scores the out-of-sample period.</span>
+		</header>
+		<table>
 			<thead>
-				<tr class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
-					<th class="px-3 py-1.5 text-left font-normal">Sample</th>
-					{#each COLUMNS as col}<th class="px-2 py-1.5 text-right font-normal" title={col.title}>{col.label}</th>{/each}
+				<tr>
+					<th scope="col">Sample</th>
+					{#each COLUMNS as col}<th scope="col" title={col.title}>{col.label}</th>{/each}
 				</tr>
 			</thead>
 			<tbody>
 				{#each rows as row (row.label)}
-					<tr class="border-t border-sc-line {row.scored ? 'bg-sc-ink/[0.03]' : ''}">
-						<td class="px-3 py-1.5" title={row.note}>
-							<div class={row.scored ? 'text-sc-ink' : 'text-sc-ink2'}>{row.label}</div>
-							<div class="text-[9px] text-sc-ink3">{day(row.stats.start)} → {day(row.stats.end)}</div>
-						</td>
+					<tr class:scored={row.scored}>
+						<th scope="row" title={row.note}>
+							{row.label}
+							<small>{day(row.stats.start)} → {day(row.stats.end)}</small>
+						</th>
 						{#each COLUMNS as col}
-							<td class="px-2 py-1.5 text-right font-mono {col.tone ? col.tone(row.stats) : 'text-sc-ink'}">{col.cell(row.stats)}</td>
+							<td class={col.tone?.(row.stats)} title={col.title}>
+								<span aria-hidden="true">{col.label}</span>{col.cell(row.stats)}
+							</td>
 						{/each}
 					</tr>
 				{/each}
 			</tbody>
 		</table>
-		</div>
-		<div class="flex flex-wrap items-baseline gap-x-2 border-t border-sc-line px-3 py-1.5 text-[11px]" data-testid="deflated-sharpe">
-			<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Deflated Sharpe</span>
+		<div class="confidence" data-testid="deflated-sharpe">
+			<strong>Deflated Sharpe</strong>
 			{#if dsr && Number.isFinite(dsr.probability) && dsr.probability >= 0 && dsr.probability <= 1}
-				<span class="font-mono text-sc-ink">{Number(dsr.probability.toFixed(3))}</span>
-				<span class="text-sc-ink2">Preview confidence adjusted for {dsr.trials} trial{dsr.trials === 1 ? '' : 's'} this session. The Gauntlet evaluates promotion separately.</span>
+				<strong>{Number(dsr.probability.toFixed(3))}</strong>
+				<span>Preview confidence adjusted for {dsr.trials} trial{dsr.trials === 1 ? '' : 's'} this session. The Gauntlet evaluates promotion separately.</span>
 			{:else}
-				<span class="text-sc-ink2">{vitals.out_of_sample.trades < 5 ? 'Preview needs at least 5 out-of-sample trades.' : 'Preview confidence unavailable. Check the variation in out-of-sample returns.'}</span>
+				<span>{vitals.out_of_sample.trades < 5 ? 'Preview needs at least 5 out-of-sample trades.' : 'Preview confidence unavailable. Check the variation in out-of-sample returns.'}</span>
 			{/if}
 		</div>
 		{#if vitals.traps.length}
-			<div class="space-y-0.5 border-t border-sc-line px-3 py-1.5" data-testid="traps">
+			<ul data-testid="traps">
 				{#each vitals.traps as trap (trap.code)}
-					<div class="text-[11px] {trap.level === 'warn' ? 'text-amber-400' : 'text-sc-ink2'}">{trap.level === 'warn' ? '⚠' : 'ℹ'} {trap.text}</div>
+					<li class:warning={trap.level === 'warn'}>{trap.text}</li>
 				{/each}
-			</div>
+			</ul>
 		{/if}
-	</div>
+	</section>
 {/if}
+
+<style>
+	section { container: vitals / inline-size; background: #101824; border: 1px solid #253146; border-radius: 14px; font-size: 13px; }
+	header, .confidence, ul { font-size: 12px; padding: 12px 16px; color: #a4b5cc; }
+	header, .confidence { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+	h2, strong { color: #e9f1fe; font-weight: 550; }
+	h2 { font-size: 15px; margin-right: auto; }
+	table { width: 100%; font-variant-numeric: tabular-nums; }
+	tr, .confidence, ul { border-top: 1px solid #253146; }
+	td, th { padding: 9px 5px; text-align: right; }
+	th { font-weight: 500; }
+	th:first-child { text-align: left; padding-left: 16px; }
+	th:last-child, td:last-child { padding-right: 16px; }
+	small { display: block; margin-top: 2px; font-size: 11px; color: #a4b5cc; }
+	thead { background: #0e1622; font-size: 12px; color: #a4b5cc; }
+	td span { display: none; }
+	.scored { background: #142033; }
+	.scored th { color: #9ecaff; }
+	.warning { color: #f2c37f; }
+	@container vitals (max-width: 615px) {
+		table, tbody { display: block; }
+		thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+		tbody tr { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 8px; padding: 12px 16px; }
+		th:first-child, td, td:last-child { padding: 0; text-align: left; }
+		th:first-child { grid-column: 1 / -1; display: flex; justify-content: space-between; flex-wrap: wrap; }
+		td span { display: block; font-size: 12px; color: #a4b5cc; }
+	}
+</style>

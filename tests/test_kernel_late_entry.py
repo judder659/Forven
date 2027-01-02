@@ -706,3 +706,29 @@ def test_unpriced_holding_can_close_but_cannot_certify_net_result(forven_db: obj
     with get_db() as conn:
         status, data = conn.execute("SELECT status, signal_data FROM trades WHERE id=?", (tid,)).fetchone()
     assert status == "CLOSED" and json.loads(data)["funding_complete"] is False
+
+
+@pytest.mark.parametrize(("reason", "price", "high", "low", "fill"), [
+    ("stop_loss", 1470., 1610., 1550., 1558.2),
+    ("take_profit", 1560., 1660., 1580., 1653.6),
+])
+def test_historical_price_before_late_fill_waits_for_observed_breach(
+    forven_db: object, reason: str, price: float, high: float, low: float, fill: float,
+) -> None:
+    tid, row = _open_late_long(forven_db, current_time="2026-06-27 12:16:00+00:00")
+    action = ReconcileAction(
+        "close", "long", STALE_ENTRY, recorded={"_row": row},
+        trade={"exit_price": price, "exit_reason": reason, "exit_time": "2026-06-27 12:00:00+00:00"},
+    )
+    partial = ("2026-06-27 12:00:00+00:00", 1500, 1700, 1400, 1590)
+    for _ in range(2):
+        assert sc._kernel_close_paper_trade("S-LATEL", STRAT, action) is None
+        assert not sc._kernel_handle_late_entry_exits("S-LATEL", STRAT, _make_df([partial]), "1h")
+    df = _make_df([partial, ("2026-06-27 13:00:00+00:00", 1590, high, low, 1590)])
+    assert sc._kernel_handle_late_entry_exits("S-LATEL", STRAT, df, "1h")
+    assert not sc._kernel_handle_late_entry_exits("S-LATEL", STRAT, df, "1h")
+    with get_db() as conn:
+        saved = conn.execute("SELECT * FROM trades WHERE id=?", (tid,)).fetchone()
+    assert saved["closed_at"] == "2026-06-27T14:00:00+00:00"
+    assert saved["fill_exit_price"] == pytest.approx(fill)
+    assert json.loads(saved["signal_data"])["close_reason"] == reason

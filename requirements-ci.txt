@@ -7,6 +7,7 @@
 # major could land between two runs of the SAME commit and change what the
 # gate actually tested. Ceilings are loose on purpose (next major only), so
 # routine patch/minor upgrades still flow.
+apsw>=3.55.0.0,<3.56
 beautifulsoup4>=4.12
 ccxt>=4.5.42,<4.5.43
 click>=8.0

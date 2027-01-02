@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import contextvars
 import json
+import sqlite3
+from contextlib import nullcontext
 import logging
 from typing import Any
 
@@ -62,6 +64,7 @@ def record_decision(
     decision_json: Any,
     prompt_hash: str | None = None,
     action_taken: str | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> int:
     """Insert a ``brain_decisions`` row. Returns the new row id.
 
@@ -80,7 +83,7 @@ def record_decision(
     summary = _truncate(situation_summary, SITUATION_SUMMARY_MAX_CHARS)
     action_blob = _truncate(action_taken, ACTION_TAKEN_MAX_CHARS)
 
-    with get_db() as conn:
+    with (get_db() if connection is None else nullcontext(connection)) as conn:
         cur = conn.execute(
             "INSERT INTO brain_decisions "
             "(cycle_id, situation_summary, decision_json, action_taken, prompt_hash) "

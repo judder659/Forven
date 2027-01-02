@@ -8,6 +8,7 @@
  */
 import { fetchApi } from './core';
 import type { LiveFleet } from './dashboard';
+import type { NetMeasurement } from './netMeasurement';
 
 export type DeskMode = 'live' | 'paper';
 
@@ -19,7 +20,7 @@ export async function getFleet(mode: DeskMode): Promise<LiveFleet> {
 
 export type JournalKind = 'opened' | 'closed' | 'failed' | 'entry_refused' | 'exit_refused' | 'regime_flag';
 
-export interface JournalEvent {
+export interface JournalEvent extends NetMeasurement {
 	kind: JournalKind;
 	/** Event time; for a collapsed refusal episode, its last refusal. */
 	at: string;
@@ -43,6 +44,7 @@ export interface JournalEvent {
 	exit_recovered_from?: string | null;
 	failure_reason?: string | null;
 	// Refusal episodes
+	portfolio_decision_id?: string;
 	first_at?: string;
 	count?: number;
 	reason?: string;
@@ -84,7 +86,20 @@ export async function getJournal(
 
 // ---- Compact fills ----
 
-export interface DeskFill {
+/** Display-only attribution from exchange history, separate from measured results. */
+export interface DeskReconstruction {
+	method: 'matched' | 'candidate' | 'shared' | 'delayed';
+	exit_time_ms: number;
+	exit_price: number;
+	daily_allocation: boolean;
+	gross_usd: number;
+	fees_usd: number;
+	funding_credit_usd: number;
+	estimated_pnl_usd: number;
+}
+
+export interface DeskFill extends NetMeasurement {
+	reconstruction?: DeskReconstruction;
 	id: string;
 	strategy_id: string;
 	asset: string | null;
@@ -101,6 +116,9 @@ export interface DeskFill {
 	opened_at: string | null;
 	closed_at: string | null;
 	gross_pnl_usd: number | null;
+	/** Price change on recorded fills only, before costs. Never use for net metrics. */
+	recorded_fill_pnl_usd?: number | null;
+	net_gap?: 'carried' | 'unresolved_fill' | 'exit_order' | 'account' | 'netted_costs' | 'costs';
 	/** Net of recorded fees and funding (closed trades only). */
 	net_pnl_usd: number | null;
 	costs_usd: number | null;

@@ -9,8 +9,8 @@ export const modes = [
 ] as const;
 
 export function systemModeDescription(mode: SystemMode): string {
-	if (mode === 'manual') return 'Pause scheduled research and queued autonomous work. You can still run tasks yourself. This does not halt trading or close positions.';
-	if (mode === 'semi_auto') return 'Run the pipeline on ideas you submit. Agents will not generate new ideas on their own. Trading controls stay in effect.';
+	if (mode === 'manual') return 'Pause scheduled research, automatic scans and local stop checks. Open positions stay open. Check their protection before switching. You can still run tasks yourself.';
+	if (mode === 'semi_auto') return 'Run scans and process ideas you submit. Agents will not generate new ideas on their own. Eligible live strategies can place orders within their limits.';
 	return 'Allow agents to generate ideas within the daily budget and advance strategies through the pipeline. Live strategies and bots can place orders within their limits.';
 }
 
@@ -57,6 +57,11 @@ export function reviewMode(dashboard: Dashboard, target: SystemMode): void {
 }
 
 export function describeHalt(result: EmergencyHaltResponse): { ok: boolean; message: string } {
+	if(result.execution_owner==='pool') {
+		const paused=result.system_paused===true?'Application paused.':'Application pause unconfirmed.';
+		const request=result.request_stored===true?'The emergency request was recorded.':'Emergency delivery unconfirmed.';
+		return {ok:false,message:paused+' '+request+' Pool exits remain unconfirmed. Use the operator console to verify reductions and check positions, orders and stops directly at the exchange.'};
+	}
 	const count = Array.isArray(result.closed) && result.closed.every(row =>
 		typeof row?.coin === 'string' && row.coin.trim().length > 0 && Number.isFinite(row.size) && row.size > 0
 		&& (row.side === 'buy' || row.side === 'sell')

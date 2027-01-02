@@ -55,8 +55,8 @@ def get_notifications_grouped(
 
 
 @router.post("/api/notifications/{notification_id}/acknowledge")
-def post_notification_acknowledge(notification_id: int):
-    return control_plane_notifications.post_notification_acknowledge(notification_id)
+def post_notification_acknowledge(notification_id: int, expected_ack_token: str | None = None) -> dict[str, object]:
+    return control_plane_notifications.post_notification_acknowledge(notification_id, expected_ack_token)
 
 
 @router.post("/api/notifications/acknowledge-all")

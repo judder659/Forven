@@ -4,7 +4,7 @@
 
 import type { AgentFleet } from '$lib/api/agentsHub';
 import type { AgentYieldSummary } from './yield';
-import { fmtCost, fmtRate, plural } from './format';
+import { fmtCost, fmtSpend, fmtRate, plural } from './format';
 
 export interface HeadlineInput {
 	fleet: AgentFleet;
@@ -37,8 +37,13 @@ export function fleetHeadline(input: HeadlineInput): string[] {
 		// Same definition as each agent's rate: cancelled runs are not judged.
 		const judged = fleet.agents.reduce((sum, agent) => sum + agent.window.ok + agent.window.failed + agent.window.blocked, 0);
 		const rate = judged > 0 ? ` (${fmtRate(totals.ok / judged)} succeeded)` : '';
-		const spend = fleet.window === '7d' ? `${fmtCost(totals.spend_d7)} over 7 days` : `${fmtCost(totals.spend_today)} today`;
-		sentences.push(`In ${windowWords(fleet.window)} they finished ${plural(totals.runs, 'run')}${rate} and spent ${spend}.`);
+		const finished = `In ${windowWords(fleet.window)} they finished ${plural(totals.runs, 'run')}${rate}`;
+		if (totals.spend_details?.window) {
+			sentences.push(`${finished}. All activity · ${fmtSpend(totals.spend_details.window)}.`);
+		} else {
+			const spend = fleet.window === '7d' ? `${fmtCost(totals.spend_d7)} over 7 days` : `${fmtCost(totals.spend_today)} today`;
+			sentences.push(`${finished} and spent ${spend}.`);
+		}
 	}
 
 	const top = input.yieldTop;
@@ -55,7 +60,7 @@ export function fleetHeadline(input: HeadlineInput): string[] {
 	}
 
 	if (input.attention !== null) {
-		sentences.push(input.attention === 0 ? 'Nothing needs you.' : `${plural(input.attention, 'thing')} ${input.attention === 1 ? 'needs' : 'need'} you.`);
+		sentences.push(input.attention === 0 ? 'No fleet alerts.' : `${plural(input.attention, 'thing')} ${input.attention === 1 ? 'needs' : 'need'} you.`);
 	}
 	return sentences;
 }

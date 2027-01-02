@@ -2,6 +2,7 @@
 	import { createEventDispatcher } from 'svelte';
 	import type { AttentionAction, AttentionItem } from '$lib/utils/agentsHub/attention';
 	import { TONE_DOT } from '$lib/utils/forge/status';
+	import { missionHref } from './missions/display';
 
 	export let items: AttentionItem[] = [];
 	export let loading = false;
@@ -42,8 +43,8 @@
 		{:else if items.length === 0}
 			<div class="grid place-items-center gap-1 px-3.5 py-8 text-center">
 				<span class="grid h-7 w-7 place-items-center rounded-full bg-[#3cc48f]/15 text-[13px] text-[#3cc48f]" aria-hidden="true">✓</span>
-				<p class="m-0 text-[12px] text-sc-ink2">Nothing needs you.</p>
-				<p class="m-0 text-[11px] text-sc-ink3">No blocked or failed runs, and every job and provider is healthy.</p>
+				<p class="m-0 text-[12px] text-sc-ink2">No fleet alerts.</p>
+				<p class="m-0 text-[11px] text-sc-ink3">Review directed comparisons in <a class="text-[#a9cbff] hover:underline" href={missionHref()}>Missions</a>.</p>
 			</div>
 		{:else}
 			<ul class="m-0 list-none divide-y divide-sc-line p-0">

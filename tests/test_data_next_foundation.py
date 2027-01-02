@@ -393,9 +393,10 @@ def test_record_routine_list_and_summary(jobs):
     assert summary["last_routine"]["kind"] == "sla_collect"
 
 
-def test_recover_interrupted_and_prune(jobs):
+def test_recover_interrupted_and_prune(jobs, monkeypatch: pytest.MonkeyPatch) -> None:
     from forven.db import get_db
 
+    monkeypatch.setattr(jobs, "_now_iso", lambda: "2026-10-01T00:00:00Z")
     with get_db() as conn:
         conn.execute(
             "INSERT INTO data_jobs (id, kind, title, status, created_at, updated_at) VALUES ('dj-old', 'download', 't', 'running', '2020-01-01T00:00:00Z', 'x')"
@@ -403,6 +404,9 @@ def test_recover_interrupted_and_prune(jobs):
     assert jobs.recover_interrupted() == 1
     job = jobs.get_job("dj-old")
     assert job["status"] == "interrupted" and job["error"]["code"] == "backend_restarted"
+    assert jobs.prune_jobs(keep_days=30) == 0
+    assert jobs.get_job("dj-old")["finished_at"] == "2026-10-01T00:00:00Z"
+    monkeypatch.setattr(jobs, "_now_iso", lambda: "2026-11-01T00:00:00Z")
     assert jobs.prune_jobs(keep_days=30) >= 1
     assert jobs.get_job("dj-old") is None
 

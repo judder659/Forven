@@ -1,10 +1,14 @@
 <script lang="ts">
 	import { updateSettingsSection } from '$lib/api';
 	import { listWallets, type WalletsSnapshot } from '$lib/api/wallets';
+	import { walletSettingsWrites } from '$lib/settings/dirty';
 	import { openExternal } from '$lib/external-open';
 	import HyperliquidReferral from '$lib/components/HyperliquidReferral.svelte';
 
 	export let settings: Record<string, unknown> = {};
+	export let savedNetwork: boolean | null;
+	export let networkUnconfirmed = false;
+	export let networkMismatch = false;
 	export let mode: 'paper' | 'hyperliquid' = 'paper';
 	export let onSettingsUpdated: (() => Promise<void> | void) | undefined = undefined;
 	export let dirty = false;
@@ -14,12 +18,17 @@
 	$: alreadyConfigured = Boolean(settings?.hyperliquid_has_key);
 	$: savedWallet = String(settings?.hyperliquid_wallet ?? '').trim();
 	$: savedApiAddress = String(settings?.hyperliquid_api_address ?? '').trim();
-	$: savedTestnet = settings?.hyperliquid_testnet !== false;
+	$: displayedNetwork = networkMismatch ? null : savedNetwork;
+	$: savedMainnetDisabled = displayedNetwork === false && settings.mainnet_armed !== true;
+	$: defaultNetwork = savedMainnetDisabled ? null : displayedNetwork;
 
 	let walletAddress = '';
 	let apiPrivateKey = '';
 	let customApiAddress = '';
-	let useTestnet = true;
+	let draftTestnet: boolean | null = true;
+	$: savedTestnet = displayedNetwork === true;
+	$: useTestnet = draftTestnet === true;
+	$: useMainnet = draftTestnet === false;
 	let showKey = false;
 	let mainnetConfirmed = false;
 	let editingExisting = false;
@@ -36,7 +45,7 @@
 	function resetDraft(): void {
 		walletAddress = savedWallet;
 		customApiAddress = savedApiAddress;
-		useTestnet = savedTestnet || settings.mainnet_armed !== true;
+		draftTestnet = defaultNetwork;
 		apiPrivateKey = '';
 		showKey = false;
 		mainnetConfirmed = false;
@@ -55,7 +64,7 @@
 	$: if (!initializedFromSettings && settings && Object.keys(settings).length > 0) {
 		walletAddress = savedWallet;
 		customApiAddress = savedApiAddress;
-		useTestnet = savedTestnet || settings.mainnet_armed !== true;
+		draftTestnet = defaultNetwork;
 		initializedFromSettings = true;
 	}
 
@@ -74,7 +83,8 @@
 	}
 
 	function validateInputs(): string | null {
-		if (!useTestnet && (settings.mainnet_armed !== true || !mainnetConfirmed)) {
+		if (draftTestnet === null) return 'Select the original wallet network before saving.';
+		if (draftTestnet === false && (settings.mainnet_armed !== true || !mainnetConfirmed)) {
 			return 'Confirm that Mainnet uses real funds before saving.';
 		}
 		const wallet = walletAddress.trim();
@@ -97,12 +107,22 @@
 		return null;
 	}
 
-	async function verifyConnection(expectedWallet = savedWallet, testnet = savedTestnet): Promise<void> {
-		if (testing) return;
+	async function verifyConnection(expectedWallet = savedWallet, testnet = savedNetwork): Promise<void> {
+		if (testing || networkUnconfirmed || testnet === null) return;
 		testing = true;
 		verifyResult = null;
 		try {
 			const snap: WalletsSnapshot = await listWallets(false);
+			if (networkUnconfirmed) return;
+			networkMismatch = snap.testnet !== testnet;
+			if (networkMismatch) {
+				verifyResult = {
+					ok: false,
+					title: 'Wallet read not verified',
+					detail: 'The wallet report did not confirm the selected network. Check Settings → Exchange and test again.',
+				};
+				return;
+			}
 			if (snap.discovery_error) {
 				verifyResult = {
 					ok: false,
@@ -142,7 +162,7 @@
 	}
 
 	async function saveAndVerify(): Promise<void> {
-		if (saving || testing) return;
+		if (saving || testing || networkUnconfirmed) return;
 		formError = null;
 		verifyResult = null;
 		const validationError = validateInputs();
@@ -152,12 +172,13 @@
 		}
 
 		const submittedWallet = walletAddress.trim();
-		const submittedTestnet = useTestnet;
+		const submittedTestnet = draftTestnet;
 		saving = true;
+		walletSettingsWrites.update((count) => count + 1);
 		try {
 			const payload: Record<string, unknown> = {
 				actual_wallet_address: walletAddress.trim(),
-				use_testnet: useTestnet,
+				use_testnet: submittedTestnet,
 			};
 			if (apiPrivateKey.trim()) {
 				payload.api_secret_key = apiPrivateKey.trim();
@@ -177,6 +198,7 @@
 			formError = err instanceof Error ? err.message : 'Could not save Hyperliquid credentials.';
 		} finally {
 			saving = false;
+			walletSettingsWrites.update((count) => count - 1);
 		}
 	}
 </script>
@@ -230,14 +252,14 @@
 					<span class="font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 text-emerald-300">
 						Credentials saved
 					</span>
-				{:else}
+				{:else if !networkUnconfirmed}
 					<span class="font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] px-2 py-0.5 rounded border border-sc-line2 text-sc-ink3">
 						{settings.mainnet_armed === true ? 'Testnet or Mainnet' : 'Testnet'}
 					</span>
 				{/if}
 			</div>
 			<p class="text-xs text-sc-ink2 leading-relaxed">
-				Link a Hyperliquid API wallet for Testnet (simulated funds).
+				{networkUnconfirmed ? 'Network not confirmed. Check the wallet settings or launch environment.' : 'Link a Hyperliquid API wallet for Testnet (simulated funds).'}
 			</p>
 			<p class="mt-2.5 text-[11px] text-sc-ink3">
 				Optional — you can also add this later in Settings → Exchange.
@@ -254,11 +276,20 @@
 			<p class="text-xs text-sc-ink2 leading-relaxed">
 				Start with a manual backtest. AI research and chat are optional. To connect a wallet later, go to <span class="text-sc-ink">Settings → Exchange</span>.
 			</p>
-			{#if alreadyConfigured || settings.trading_mode === 'live'}
+			{#if alreadyConfigured || settings.trading_mode === 'live' || networkUnconfirmed}
 				<p class="text-xs font-medium text-amber-300" role="status">
-					{!savedTestnet ? 'Mainnet uses real funds.' : 'Testnet is configured.'}
+					{displayedNetwork === null ? 'Network not confirmed. Check Settings → Exchange.' : savedTestnet ? 'Testnet is configured.' : 'Mainnet uses real funds.'}
 					Choosing this guide does not stop existing bots or change the saved network.
 				</p>
+			{/if}
+		</div>
+	{:else if networkUnconfirmed}
+		<div class="rounded-lg border border-amber-500/30 bg-amber-500/5 p-4 text-xs text-amber-200" role="status">
+			<p class="font-medium">Network not confirmed</p>
+			{#if alreadyConfigured || savedWallet || savedApiAddress}
+				<p>Confirm the original network in Settings → Exchange before testing this wallet.</p>
+			{:else}
+				<p>For an external wallet, verify the original network in the launch environment and restart Forven.</p>
 			{/if}
 		</div>
 	{:else}
@@ -271,7 +302,7 @@
 							<span class="text-emerald-400 text-sm" aria-hidden="true">✓</span>
 							<h3 class="text-[13.5px] font-semibold text-sc-ink">Hyperliquid credentials saved</h3>
 							<span class="font-plex-cond text-[10.5px] uppercase tracking-[0.08em] px-2 py-0.5 rounded border {savedTestnet ? 'border-emerald-500/40 text-emerald-300 bg-emerald-500/10' : 'border-amber-500/40 text-amber-300 bg-amber-500/10'}">
-								{savedTestnet ? 'Testnet · simulated' : 'Mainnet · real funds'}
+								{displayedNetwork === null ? 'Network not confirmed' : savedTestnet ? 'Testnet · simulated' : 'Mainnet · real funds'}
 							</span>
 						</div>
 						<p class="text-xs text-sc-ink2 mt-1">
@@ -280,12 +311,15 @@
 								· API signer <span class="font-plex-mono text-sc-ink">{shortenAddress(savedApiAddress)}</span>
 							{/if}
 						</p>
+						{#if savedNetwork === null}
+							<p class="mt-1 text-xs text-amber-300">Confirm the original network in Settings → Exchange before testing.</p>
+						{/if}
 					</div>
 					<div class="flex items-center gap-2">
 						<button
 							type="button"
 							class="terminal-button text-[12px]"
-							disabled={testing}
+							disabled={busy || savedNetwork === null}
 							on:click={() => verifyConnection()}
 						>
 							{testing ? 'Checking…' : 'Test connection'}
@@ -320,15 +354,21 @@
 						<h3 class="text-[12.5px] font-semibold text-sc-ink">
 							How to create a safe Hyperliquid API wallet
 						</h3>
-						<a
-							href={apiPortalUrl}
-							target="_blank"
-							rel="noopener noreferrer"
-							on:click|preventDefault={() => openExternal(apiPortalUrl)}
-							class="text-xs text-emerald-400 hover:text-emerald-300 underline"
-						>
-							Open Hyperliquid API page ↗
-						</a>
+						{#if draftTestnet !== null}
+							<a
+								href={apiPortalUrl}
+								target="_blank"
+								rel="noopener noreferrer"
+								on:click|preventDefault={() => openExternal(apiPortalUrl)}
+								class="text-xs text-emerald-400 hover:text-emerald-300 underline"
+							>
+								Open Hyperliquid API page ↗
+							</a>
+						{:else if savedMainnetDisabled}
+							<span class="text-xs text-amber-300">Mainnet is disabled. Selecting Testnet would change your saved network.</span>
+						{:else}
+							<span class="text-xs text-amber-300">Select the original network below before opening the API page.</span>
+						{/if}
 					</div>
 					<ol class="space-y-1 text-xs text-sc-ink2 list-decimal list-inside">
 						<li>Open the Hyperliquid API page and connect your wallet.</li>
@@ -351,7 +391,7 @@
 									: 'border-sc-line bg-sc-panel text-sc-ink2 hover:border-sc-line2'}"
 							aria-pressed={useTestnet}
 							disabled={busy}
-							on:click={() => { useTestnet = true; mainnetConfirmed = false; verifyResult = null; }}
+							on:click={() => { draftTestnet = true; mainnetConfirmed = false; verifyResult = null; }}
 						>
 							<span class="block text-xs font-semibold">Testnet (Recommended)</span>
 							<span class="block text-[11px] text-sc-ink3 mt-0.5">Uses Hyperliquid play money — safe for testing live wiring.</span>
@@ -360,12 +400,12 @@
 						<button
 							type="button"
 							class="rounded-md border px-3 py-2 text-left transition-colors
-								{!useTestnet
+								{useMainnet
 									? 'border-amber-500/60 bg-amber-500/10 text-sc-ink'
 									: 'border-sc-line bg-sc-panel text-sc-ink2 hover:border-sc-line2'}"
-							aria-pressed={!useTestnet}
+							aria-pressed={useMainnet}
 							disabled={busy}
-							on:click={() => { useTestnet = false; mainnetConfirmed = false; verifyResult = null; }}
+							on:click={() => { draftTestnet = false; mainnetConfirmed = false; verifyResult = null; }}
 						>
 							<span class="block text-xs font-semibold">Mainnet</span>
 							<span class="block text-[11px] text-sc-ink3 mt-0.5">Real funds. Check exchange authorization before trading.</span>
@@ -440,7 +480,7 @@
 						</label>
 					</details>
 
-					{#if !useTestnet}
+					{#if useMainnet}
 						<label class="flex items-start gap-2 rounded-md border border-red-500/50 bg-red-500/10 p-3 text-xs text-red-300">
 							<input type="checkbox" data-testid="confirm-mainnet" bind:checked={mainnetConfirmed} />
 							I understand Mainnet uses real funds. Save these credentials for Mainnet.
@@ -467,9 +507,9 @@
 						<button
 							type="submit"
 							class="terminal-button-primary text-[12px]"
-							disabled={busy || (!useTestnet && (!mainnetConfirmed || settings.mainnet_armed !== true))}
+							disabled={busy || draftTestnet === null || (useMainnet && (!mainnetConfirmed || settings.mainnet_armed !== true))}
 						>
-							{testing ? 'Checking wallet…' : saving ? 'Saving…' : useTestnet ? 'Save & verify connection' : 'Save Mainnet credentials'}
+							{testing ? 'Checking wallet…' : saving ? 'Saving…' : useMainnet ? 'Save Mainnet credentials' : 'Save & verify connection'}
 						</button>
 						{#if editingExisting}
 							<button

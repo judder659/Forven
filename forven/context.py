@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta, timezone
 
 log = logging.getLogger("forven.context")
 
+from forven.agent_context import experiment_review_active
 from forven.db import get_db, get_open_trades, get_recent_trades, list_approvals
 from forven.strategy_diversity import render_failure_taxonomy, render_strategy_diversity_guard
 from forven.workspace import (
@@ -146,6 +147,8 @@ def build_brain_context(session_type: str = "main") -> str:
     Args:
         session_type: "main" for full context, "worker" for minimal context
     """
+    if experiment_review_active():
+        raise ValueError("Experiment reviewers cannot load Brain context.")
     parts = [SYSTEM_PREAMBLE]
 
     # Use the same editable Brain identity in cycles and direct conversation.
@@ -221,6 +224,8 @@ def build_chat_context() -> str:
     but excludes operational noise (logs, evolution pipeline, approval history)
     that makes responses feel like operational review sessions.
     """
+    if experiment_review_active():
+        raise ValueError("Experiment reviewers cannot load chat context.")
     parts = [CHAT_PREAMBLE]
 
     # Use the same editable Brain identity in cycles and direct conversation.
@@ -337,6 +342,8 @@ def build_agent_context(
     """
     from forven.agents.context import _current_tools_context_var
 
+    if experiment_review_active(agent_id):
+        raise ValueError("Experiment reviewers cannot load agent context.")
     developing = _current_tools_context_var.get() == "develop"
     parts = []
 

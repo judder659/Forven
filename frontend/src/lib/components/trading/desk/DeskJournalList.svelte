@@ -1,12 +1,15 @@
 <script lang="ts">
 	/** The decision journal: fills, closes, refused signals (collapsed) and regime flags, newest first. */
+	import { receiptLink } from '$lib/components/portfolio/display';
 	import type { DeskMode, JournalEvent, JournalKind } from '$lib/api/desk';
+	import { measuredNet } from '$lib/utils/netMeasurement';
 	import { cap1, fmtDateTime, fmtPct, fmtPx, fmtQty, fmtTime, fmtUsd, toneClass } from '$lib/utils/tradingDesk/format';
 	import { describeClose, describeRefusal, humanRegime, slippageWords } from '$lib/utils/tradingDesk/describe';
 
 	export let mode: DeskMode;
 	export let events: JournalEvent[] = [];
 	export let windowDays = 30;
+	export let complete = true;
 
 	type Filter = 'all' | 'fills' | 'closes' | 'refused' | 'regime';
 	let filter: Filter = 'all';
@@ -51,7 +54,7 @@
 	<span class="ml-auto self-center text-[11.5px] text-sc-ink3">Last {windowDays} days · repeats of one refusal within 6 hours are collapsed</span>
 </div>
 {#if shown.length === 0}
-	<div class="px-4 py-7 text-center text-[12.5px] text-sc-ink3">No {mode} decisions of this kind in the window.</div>
+	<div class="px-4 py-7 text-center text-[12.5px] text-sc-ink3">No {mode} decisions of this kind {complete ? 'in the window' : 'in the available records'}.</div>
 {:else}
 	<ol class="grid max-h-[460px] overflow-y-auto px-3" data-testid="desk-journal">
 		{#each shown as event, index (`${event.kind}-${event.trade_id ?? ''}-${event.strategy_id}-${event.at}-${index}`)}
@@ -66,7 +69,10 @@
 							{cap1(event.direction)} <span class="font-plex-mono">{fmtQty(event.size)} {event.asset}</span> at <span class="font-plex-mono">{fmtPx(event.price)}</span>{#if event.signal_price !== null && event.signal_price !== undefined}{`, ${slippageWords(event.slippage_bps)}`}{/if}{#if event.stop_price}{' · stop '}<span class="font-plex-mono">{fmtPx(event.stop_price)}</span>{/if}{#if event.risk_usd}{' · risking '}<span class="font-plex-mono">{fmtUsd(event.risk_usd)}</span>{/if}{#if event.book}{` · ${event.book} wallet`}{/if}{#if event.source === 'manual'}{' · opened by hand'}{/if}
 						{:else if event.kind === 'closed'}
 							{@const why = describeClose({ status: 'CLOSED', close_reason: event.close_reason, exit_price: event.price, stop_price: event.stop_price })}
-							{cap1(event.direction)} closed at <span class="font-plex-mono">{fmtPx(event.price)}</span> · <span class={why.tone === 'stop' ? 'text-[#f2956f]' : ''}>{why.text}</span> · net <span class={`font-plex-mono ${toneClass(event.net_pnl_usd)}`}>{fmtUsd(event.net_pnl_usd, { signed: true })}</span>
+							{@const net = measuredNet(event)}
+							{cap1(event.direction)} closed at <span class="font-plex-mono">{fmtPx(event.price)}</span> · <span class={why.tone === 'stop' ? 'text-[#f2956f]' : ''}>{why.text}</span> ·
+							{#if net === null}<span class="text-amber-300">Net unavailable</span>
+							{:else}net <span class={`font-plex-mono ${toneClass(net)}`}>{fmtUsd(net, { signed: true })}</span>{/if}
 							{#if why.inferred || (event.close_reason && why.text !== 'Strategy exit')}
 								<details class="text-[11.5px] text-sc-ink3"><summary class="w-fit cursor-pointer">Recorded reason</summary><p class="mt-1 font-plex-mono text-[11px]">{why.inferred ?? `close_reason: ${event.close_reason}`}</p></details>
 							{/if}
@@ -75,6 +81,11 @@
 						{:else if event.kind === 'entry_refused' || event.kind === 'exit_refused'}
 							{@const refusal = describeRefusal(event.reason)}
 							{refusal.short}{#if event.kind === 'exit_refused'}{' · '}{#if event.positioned}<b class="font-medium text-[#e5574f]">position open</b>{:else}while flat{/if}{/if}
+							{#if mode === 'live' && event.portfolio_decision_id}
+								<a class="ml-1 text-sc-accent underline underline-offset-2" href={receiptLink(event.portfolio_decision_id)}>
+									{(event.count ?? 1) > 1 ? 'Latest sizing receipt' : 'Sizing receipt'}
+								</a>
+							{/if}
 							{#if refusal.raw && refusal.raw !== refusal.short}
 								<details class="text-[11.5px] text-sc-ink3"><summary class="w-fit cursor-pointer">Recorded reason</summary><p class="mt-1 font-plex-mono text-[11px]">{refusal.raw}</p></details>
 							{/if}
@@ -86,4 +97,7 @@
 			</li>
 		{/each}
 	</ol>
+	{#if (filter === 'all' ? events.length : counts[filter] ?? 0) > shown.length}
+		<p class="px-3 py-2 text-xs text-sc-ink3">Showing the latest {shown.length} matching events.</p>
+	{/if}
 {/if}

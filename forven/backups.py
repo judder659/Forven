@@ -15,6 +15,8 @@ from filelock import FileLock
 
 from forven.config import FORVEN_DB, FORVEN_HOME
 from forven.db import _assert_db_access_allowed, backup_db
+from forven.storage_archive import MAX_UPGRADE_BACKUP_SECONDS as MAX_UPGRADE_BACKUP_SECONDS
+from forven.storage_archive.codec import ArchiveError as RemoteBackupError
 
 log = logging.getLogger("forven.backups")
 
@@ -243,6 +245,11 @@ def required_snapshot_bytes(db_bytes: int) -> int:
     return db_bytes + max(MIN_FREE_SPACE_RESERVE_BYTES, db_bytes)
 
 
+def required_stream_bytes(db_bytes: int) -> int:
+    """Keep the write-log reserve, without a second local database."""
+    return max(db_bytes, required_snapshot_bytes(db_bytes) - db_bytes)
+
+
 def _require_free_space(backup_dir: Path, reason: str) -> None:
     """Refuse the snapshot when writing it would leave the volume nearly full.
 
@@ -308,7 +315,9 @@ def create_managed_db_backup(
 ) -> Path:
     """Create a consistent database snapshot and enforce managed retention.
 
-    Snapshots live under ``FORVEN_HOME/backups/database`` by default. Retention
+    Scheduled and pre-migration snapshots go directly to a configured
+    automatic offload archive. Custom destinations and manual snapshots
+    stay local. Local snapshots use ``FORVEN_HOME/backups/database`` by default. Retention
     applies only to the ``forven-<reason>-*.db`` files created here for the SAME
     reason; legacy ``.bak`` files and operator-selected recovery directories are
     never touched. A GLOBAL byte ceiling then bounds the directory across every
@@ -318,7 +327,20 @@ def create_managed_db_backup(
     Raises ``InsufficientBackupSpace`` in that last case.
     """
     _assert_db_access_allowed()
-    backup_dir = Path(backup_root) if backup_root is not None else FORVEN_HOME / "backups" / "database"
+    default = FORVEN_HOME / "backups" / "database"
+    backup_dir = Path(backup_root) if backup_root is not None else default
+    if reason in ("scheduled", "pre-migration") and backup_dir == default:
+        from forven.config import repo_results_dir
+        from forven.secret_storage import decrypt_secret, is_encrypted_secret
+        from forven.storage_archive.store import ArchiveStore, direct_backups
+
+        profile = ArchiveStore(FORVEN_HOME, repo_results_dir(), decrypt_secret, is_encrypted_secret)
+        settings = profile.backup_settings()
+        if direct_backups(settings):
+            from forven.storage_archive import direct
+
+            name = f"forven-{reason}-{_backup_timestamp()}.db"
+            return direct.create(profile, FORVEN_DB, name, reason, settings, required_stream_bytes(_live_db_bytes()))
     backup_dir = backup_dir.expanduser().resolve()
     backup_dir.mkdir(parents=True, exist_ok=True)
     safe_reason = _safe_reason(reason)
@@ -361,6 +383,9 @@ __all__ = [
     "DEFAULT_BACKUP_TOTAL_DB_MULTIPLE",
     "DEFAULT_DB_BACKUP_RETENTION",
     "InsufficientBackupSpace",
+    "RemoteBackupError",
+    "required_snapshot_bytes",
+    "required_stream_bytes",
     "MIN_BACKUP_TOTAL_BYTES",
     "REASON_BACKUP_RETENTION",
     "create_managed_db_backup",

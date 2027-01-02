@@ -293,6 +293,7 @@ class Snapshot:
     consumers: dict[str, SeriesConsumerInfo] = field(default_factory=dict)
     # Cached quality rows (fingerprint, stats, computed_at) keyed by series id.
     quality: dict[str, dict[str, Any]] = field(default_factory=dict)
+    wall_built_at: float = 0.0
 
 
 def _kv(key: str) -> dict[str, Any]:
@@ -376,16 +377,26 @@ def build_row(
     (tier, SLA, frozen state); when given it wins, so the catalog and the SLA
     census can never disagree."""
     tf_ms = timeframe_ms(series.timeframe)
-    if verdict is not None:
+    verdict_matches_file = (
+        verdict is not None
+        and verdict.file is not None
+        and verdict.file.last_ms == series.last_ms
+        and verdict.file.rows == series.rows
+    )
+    if verdict_matches_file:
         is_frozen = bool(verdict.frozen)
         frozen_reason = verdict.frozen_reason if is_frozen else None
         assessment = dict(verdict.sla)
     else:
-        frozen_entry = frozen.get(series.id)
-        is_frozen = frozen_entry is not None
-        frozen_reason = None
-        if frozen_entry is not None:
-            frozen_reason = str(frozen_entry.get("reason") or "frozen") if isinstance(frozen_entry, dict) else str(frozen_entry)
+        if verdict is not None:
+            is_frozen = bool(verdict.frozen)
+            frozen_reason = verdict.frozen_reason if is_frozen else None
+        else:
+            frozen_entry = frozen.get(series.id)
+            is_frozen = frozen_entry is not None
+            frozen_reason = None
+            if frozen_entry is not None:
+                frozen_reason = str(frozen_entry.get("reason") or "frozen") if isinstance(frozen_entry, dict) else str(frozen_entry)
         try:
             assessment = sla.assess(
                 series.last_ms if series.rows else None,
@@ -498,7 +509,7 @@ def quality_due(series: SeriesFile, cached: dict[str, Any] | None, *, now: float
     return age >= min_interval
 
 
-def _collector_verdicts(base: str) -> dict[str, Any]:
+def _collector_verdicts(base: str, *, refresh: bool = False) -> dict[str, Any]:
     """The collector's per-series rows (tier, SLA, frozen) keyed by series id,
     when the catalog describes the same lake the collector watches. Empty on
     any failure: the catalog then judges freshness itself."""
@@ -510,18 +521,25 @@ def _collector_verdicts(base: str) -> dict[str, Any]:
             return {}
         from forven.dataeng import collector
 
-        return collector.get_snapshot().by_id()
+        return collector.get_snapshot(refresh=refresh).by_id()
     except Exception as exc:
         log.debug("catalog: collector snapshot unavailable: %s", exc)
         return {}
 
 
-def build_snapshot(*, root: Path | str | None = None, catalog: Any = None, now: object | None = None) -> Snapshot:
+def build_snapshot(
+    *,
+    root: Path | str | None = None,
+    catalog: Any = None,
+    now: object | None = None,
+    refresh_verdicts: bool = False,
+) -> Snapshot:
     """Build a snapshot synchronously (no quality scoring)."""
     from forven.dataeng.consumers import get_consumer_index
 
     base = str(Path(root) if root is not None else lake_root())
     started = time.monotonic()
+    wall_now = time.time()
     series = enumerate_series(root=base)
     catalog = catalog or catalog_for(base)
     try:
@@ -538,12 +556,11 @@ def build_snapshot(*, root: Path | str | None = None, catalog: Any = None, now: 
         cached_quality = {}
     registry = registry_rows(catalog)
     resolver = ConsumerResolver(index, series)
-    verdicts = _collector_verdicts(base)
+    verdicts = _collector_verdicts(base, refresh=refresh_verdicts)
     asset_memo: dict = {}
     rows: list[dict[str, Any]] = []
     consumers: dict[str, SeriesConsumerInfo] = {}
     due = 0
-    wall_now = time.time()
     for item in series:
         verdict = verdicts.get(item.id)
         if verdict is not None:
@@ -585,6 +602,7 @@ def build_snapshot(*, root: Path | str | None = None, catalog: Any = None, now: 
         quality_due=due,
         consumers=consumers,
         quality=cached_quality,
+        wall_built_at=wall_now,
     )
     log.debug("catalog snapshot: %d series in %.2fs (%d quality due)", len(rows), time.monotonic() - started, due)
     return snapshot
@@ -650,7 +668,7 @@ _dirty: set[str] = set()
 _workers: dict[str, threading.Thread] = {}
 
 
-def invalidate(root: Path | str | None = None) -> None:
+def invalidate(root: Path | str | None = None, *, shared: bool = True) -> None:
     """Mark snapshots stale after a lake write (cheap; the next read rebuilds
     before answering)."""
     with _state_lock:
@@ -658,6 +676,12 @@ def invalidate(root: Path | str | None = None) -> None:
             _dirty.update(_snapshots)
         else:
             _dirty.add(str(Path(root)))
+    try:
+        from forven.dataeng import collector
+
+        collector.invalidate_snapshot(shared=shared)
+    except Exception:
+        pass
 
 
 # A finished download/refresh/delete changes the lake: the next read rebuilds.
@@ -723,28 +747,39 @@ def _ensure_worker(key: str) -> None:
     thread.start()
 
 
+def _shared_invalidated_at() -> float:
+    try:
+        from forven.dataeng import collector
+
+        return collector._lake_invalidated_at()
+    except Exception:
+        return 0.0
+
+
 def get_snapshot(*, root: Path | str | None = None, force: bool = False) -> Snapshot:
     """The current snapshot. The first call (or ``force``) builds one
     synchronously; later calls return immediately and refresh in the
     background once it is stale."""
     key = str(Path(root) if root is not None else lake_root())
+    shared_mark = _shared_invalidated_at()
     with _state_lock:
         snapshot = _snapshots.get(key)
-        # A snapshot marked dirty by a finished job is rebuilt before answering,
-        # so an action's result shows on the very next read; one that merely
-        # aged past the TTL refreshes in the background.
-        dirty = key in _dirty
+        # A snapshot marked dirty by a finished job (in this process or another
+        # worker) is rebuilt before answering, so an action's result shows on
+        # the very next read; one that merely aged past the TTL refreshes in
+        # the background.
+        dirty = key in _dirty or (snapshot is not None and snapshot.wall_built_at < shared_mark)
         stale = snapshot is None or time.monotonic() - snapshot.built_at > SNAPSHOT_TTL_SECONDS
         lock = _build_locks.setdefault(key, threading.Lock())
     if snapshot is None or force or dirty:
         with lock:
             with _state_lock:
                 current = _snapshots.get(key)
-                still_dirty = key in _dirty
+                still_dirty = key in _dirty or (current is not None and current.wall_built_at < shared_mark)
             if current is None or force or still_dirty:
                 with _state_lock:
                     _dirty.discard(key)
-                current = build_snapshot(root=key)
+                current = build_snapshot(root=key, refresh_verdicts=bool(force or still_dirty))
                 _store(key, current)
         if current.quality_due:
             _ensure_worker(key)

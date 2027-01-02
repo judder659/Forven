@@ -10,6 +10,19 @@ afterEach(() => {
 });
 
 describe('backend identity', () => {
+    it('uses the local backend and OS browser handoff in a Tauri webview', async () => {
+        vi.stubEnv('VITE_API_BASE', '');
+        const invoke = vi.fn().mockResolvedValue(undefined);
+        vi.stubGlobal('__TAURI__', { core: { invoke } });
+        const { API_BASE } = await import('../lib/api/core');
+        const { isInTauri, openExternal } = await import('../lib/external-open');
+        expect(API_BASE).toBe('http://127.0.0.1:8003/api');
+        expect(isInTauri()).toBe(true);
+        await expect(openExternal('https://provider.invalid/authorize')).resolves.toBe(true);
+        expect(invoke).toHaveBeenCalledOnce();
+        expect(invoke).toHaveBeenCalledWith('plugin:opener|open_url', { url: 'https://provider.invalid/authorize' });
+    });
+
     it('honors a configured relative proxy', async () => {
         vi.stubEnv('VITE_API_BASE', '/api');
         vi.resetModules();

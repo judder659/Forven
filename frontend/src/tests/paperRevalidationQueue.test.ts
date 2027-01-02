@@ -20,6 +20,42 @@ function data(status: PaperRevalidation['status'] = 'running', id = 'S/01'): Pap
 describe('paper revalidation queue', () => {
 	afterEach(() => { cleanup(); get.mockReset(); retry.mockReset(); });
 
+	it('keeps the queue link target while loading and shows Manual mode guidance', async () => {
+		const waiting = data('retry');
+		Object.assign(waiting.items[0], {
+			action: 'Manual mode pauses automatic paper rechecks. Review System mode in Settings → Automation.',
+			automatic_paused: true, next_attempt_at: '2026-12-30T02:00:00Z',
+		});
+		let finish!: (value: PaperRevalidationOverview) => void;
+		get.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+		const view = render(PaperRevalidationQueue);
+		expect(view.container.querySelector('#paper-rechecks')).toBeInTheDocument();
+		finish(waiting);
+		await fireEvent.click(await screen.findByRole('button', { name: /View all/ }));
+		expect(await screen.findByText(/Manual mode pauses automatic paper rechecks/)).toBeVisible();
+		expect(screen.queryByText(/Next attempt/)).toBeNull();
+	});
+
+	it('keeps a damaged research policy on hold until a reviewed cutoff is available', async () => {
+		const broken = data('held');
+		Object.assign(broken.items[0], {
+			reason_code: 'holdout_configuration', message: 'The research cutoff could not be verified.',
+			action: 'Restore the saved research holdout.', retry_token: null,
+		});
+		const repaired = structuredClone(broken);
+		repaired.items[0].action = 'Review the restored cutoff of 2026-01-01 UTC before rechecking in paper.';
+		repaired.items[0].retry_token = 'repaired-policy';
+		get.mockResolvedValueOnce(data()).mockResolvedValueOnce(broken).mockResolvedValueOnce(repaired);
+		render(PaperRevalidationQueue);
+		await fireEvent.click(await screen.findByRole('button', { name: /Needs review/ }));
+		expect(await screen.findByText('Restore the saved research holdout.')).toBeTruthy();
+		expect(screen.queryByRole('button', { name: /Recheck saved settings/ })).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh rechecks' }));
+		expect(await screen.findByText(/2026-01-01 UTC/)).toBeTruthy();
+		expect(screen.getByRole('button', { name: /Recheck saved settings/ })).toBeTruthy();
+		expect(retry).not.toHaveBeenCalled();
+	});
+
 	it('offers a single targeted recheck only with a current held token and refreshes that page', async () => {
 		const held = data('held');
 		held.items[0].retry_token = 'current-review';

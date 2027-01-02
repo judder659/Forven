@@ -18,6 +18,7 @@ from typing import Any, Iterable
 from fastapi import HTTPException
 
 from forven.dataeng import collector, jobs, lake, sla
+from forven.scheduler_status import normalize_scheduler_status, scheduler_status_failed
 
 log = logging.getLogger("forven.api.data_sla")
 
@@ -372,7 +373,8 @@ def _hyperliquid_funding_job() -> dict[str, Any]:
 
         with get_db() as conn:
             row = conn.execute(
-                "SELECT last_run_at, last_status, last_error FROM scheduler_jobs WHERE id = 'forven-data-hl-venue-collect'"
+                "SELECT enabled, last_run_at, last_status, last_error FROM scheduler_jobs "
+                "WHERE id = 'forven-data-hl-venue-collect'"
             ).fetchone()
     except Exception:
         return {}
@@ -424,9 +426,10 @@ def get_venues() -> dict[str, Any]:
         elif key == "hyperliquid":
             info = _collector_venue(store, "hyperliquid")
             job = _hyperliquid_funding_job()
-            if job.get("last_status") == "ok":
+            job_status = normalize_scheduler_status(job.get("last_status")) if job.get("enabled") else ""
+            if job_status == "ok":
                 info["last_success_at"] = _latest(info["last_success_at"], _iso(job.get("last_run_at")))
-            elif job.get("last_status") == "error":
+            elif scheduler_status_failed(job_status):
                 info["last_failure_at"] = _latest(info["last_failure_at"], _iso(job.get("last_run_at")))
                 info["last_error"] = info["last_error"] or job.get("last_error")
                 info["consecutive_failures"] = max(1, info["consecutive_failures"])

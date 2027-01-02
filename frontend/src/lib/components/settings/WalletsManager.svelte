@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import {
+		getSettings,
 		listWallets,
 		createSubaccount,
 		registerWallet,
@@ -9,18 +10,30 @@
 		classTransfer,
 		type WalletsSnapshot,
 	} from '$lib/api';
+	import { ApiError } from '$lib/api/core';
+	import { walletSettingsWrites } from '$lib/settings/dirty';
+	import { effectiveMainnet } from '$lib/settings/effective';
 	import { addToast } from '$lib/stores/processTracker';
 	import ConfirmDialog, { type ConfirmDialogSpec } from '$lib/components/ConfirmDialog.svelte';
 
-	/** True when fund moves hit Hyperliquid mainnet (real money). */
-	export let onMainnet = false;
+	/** Account changes remount this panel. Network changes require a fresh read too. */
+	export let onMainnet: boolean | null | undefined = undefined;
 
 	// Fund moves are confirmed in a dialog that names the network first.
 	let pendingMove: (ConfirmDialogSpec & { run: () => Promise<void> }) | null = null;
-	$: networkLabel = onMainnet ? 'Mainnet (real money)' : 'Testnet';
+	let verifiedMainnet: boolean | null = null;
+	$: networkLabel = verifiedMainnet === null ? 'Network unknown' : verifiedMainnet ? 'Mainnet (real money)' : 'Testnet';
 
 	let snapshot: WalletsSnapshot | null = null;
 	let loading = true;
+	let loadError = '';
+	let mounted = false;
+	let walletRead = 0;
+	let loadedNetwork: boolean | null | undefined | 'unread' = 'unread';
+	let changingWalletSettings = false;
+	type WalletReview = { read: number; scope: string; testnet: boolean };
+	$: verifiedScope = snapshot && typeof snapshot.wallet_scope === 'string' && snapshot.wallet_scope.trim()
+		&& verifiedMainnet !== null && snapshot.testnet === !verifiedMainnet ? snapshot.wallet_scope : null;
 
 	// Create sub-account
 	let createName = '';
@@ -53,26 +66,104 @@
 	let confirmRemove: string | null = null;
 	let removing = false;
 
-	async function load() {
-		loading = true;
+	function clearWallets(): void {
+		snapshot = null;
+		verifiedMainnet = null;
+		createName = '';
+		regLabel = '';
+		regAddress = '';
+		pendingMove = null;
+		confirmRemove = null;
+		transferLabel = null;
+		transferAmount = null;
+		transferError = null;
+		classLabel = null;
+		classAmount = null;
+		classError = null;
+	}
+
+	function walletReview(): WalletReview | null {
+		if (!mounted || loading || changingWalletSettings || !snapshot || loadedNetwork !== onMainnet
+			|| verifiedMainnet === null || snapshot.testnet !== !verifiedMainnet || !verifiedScope) return null;
+		return { read: walletRead, scope: verifiedScope, testnet: snapshot.testnet };
+	}
+
+	function reviewCurrent(review: WalletReview): boolean {
+		return walletRead === review.read && walletReview()?.scope === review.scope;
+	}
+
+	async function verifyReview(review: WalletReview, movesFunds = false): Promise<boolean> {
+		if (!reviewCurrent(review)) return false;
 		try {
-			snapshot = await listWallets();
-		} catch (e: any) {
-			addToast(`Wallets load failed: ${e.message}`, 'error');
+			const current = await listWallets(true);
+			if (!reviewCurrent(review)) return false;
+			if (current.wallet_scope === review.scope && current.testnet === review.testnet
+				&& (!movesFunds || current.can_transfer === true)) return true;
+			invalidateWallets('The wallet or network changed. Refresh and review the action again.');
+		} catch (error) {
+			if (reviewCurrent(review)) invalidateWallets(error instanceof Error ? error.message : 'Could not verify the wallet.');
+		}
+		return false;
+	}
+
+	function invalidateWallets(error: string): void {
+		walletRead++;
+		clearWallets();
+		loading = false;
+		loadError = error;
+	}
+
+	function disconnected(): void {
+		invalidateWallets('Forven disconnected. Refresh to verify the current account.');
+	}
+
+	function clearAfterWriteRefusal(error: unknown): void {
+		if (error instanceof ApiError && [401, 403, 409].includes(error.status)) invalidateWallets(error.message);
+	}
+
+	async function load(): Promise<void> {
+		if (!mounted || changingWalletSettings) return;
+		const request = ++walletRead;
+		loadedNetwork = onMainnet;
+		loading = true;
+		loadError = '';
+		clearWallets();
+		try {
+			const [result, settings] = await Promise.all([listWallets(), getSettings()]);
+			if (request !== walletRead) return;
+			const savedWallet = settings.hyperliquid_wallet?.trim().toLowerCase();
+			if (savedWallet !== undefined && (result.master_wallet?.trim().toLowerCase() ?? '') !== savedWallet) {
+				throw new Error('The wallet report and settings disagree. Refresh to verify the current account.');
+			}
+			// Both the page and the panel's own refresh must respect a network hold.
+			const mainnet = onMainnet === null ? null : effectiveMainnet(settings) ?? null;
+			if (mainnet !== null && result.testnet === mainnet) {
+				throw new Error('The wallet report and settings disagree about the network. Refresh to verify the current account.');
+			}
+			verifiedMainnet = mainnet;
+			snapshot = result;
+		} catch (error) {
+			if (request === walletRead) loadError = error instanceof Error ? error.message : 'Refresh to try again.';
 		} finally {
-			loading = false;
+			if (request === walletRead) loading = false;
 		}
 	}
 
 	async function handleCreate() {
-		if (creating || !createName.trim()) return;
+		const review = walletReview();
+		const name = createName.trim();
+		if (!review || creating || !name) return;
 		creating = true;
 		try {
-			const result = await createSubaccount(createName.trim());
+			if (!await verifyReview(review) || !reviewCurrent(review)) return;
+			const result = await createSubaccount(name, review.scope);
+			if (!reviewCurrent(review)) return;
 			addToast(`Sub-account '${result.label}' created and registered`, 'success');
 			createName = '';
 			await load();
 		} catch (e: any) {
+			if (!reviewCurrent(review)) return;
+			clearAfterWriteRefusal(e);
 			addToast(`Create failed: ${e.message}`, 'error', undefined, 10_000);
 		} finally {
 			creating = false;
@@ -80,15 +171,20 @@
 	}
 
 	async function handleRegister(label: string, address: string) {
-		if (registering) return;
+		const review = walletReview();
+		if (!review || registering) return;
 		registering = true;
 		try {
-			const result = await registerWallet(label, address);
+			if (!await verifyReview(review) || !reviewCurrent(review)) return;
+			const result = await registerWallet(label, address, review.scope);
+			if (!reviewCurrent(review)) return;
 			addToast(`Wallet '${result.label}' registered`, 'success');
 			regLabel = '';
 			regAddress = '';
 			await load();
 		} catch (e: any) {
+			if (!reviewCurrent(review)) return;
+			clearAfterWriteRefusal(e);
 			addToast(`Register failed: ${e.message}`, 'error');
 		} finally {
 			registering = false;
@@ -96,14 +192,20 @@
 	}
 
 	async function handleRemove(label: string) {
-		if (removing) return;
+		const review = walletReview();
+		if (!review || removing || confirmRemove !== label) return;
 		confirmRemove = null;
 		removing = true;
 		try {
-			await removeWallet(label);
+			if (!await verifyReview(review) || !reviewCurrent(review)) return;
+			const result = await removeWallet(label, review.scope);
+			if (!reviewCurrent(review)) return;
+			if (result.removed !== true) throw new Error('Removal was not confirmed. Refresh before trying again.');
 			addToast(`Wallet '${label}' removed`, 'success');
 			await load();
 		} catch (e: any) {
+			if (!reviewCurrent(review)) return;
+			clearAfterWriteRefusal(e);
 			addToast(`Remove failed: ${e.message}`, 'error', undefined, 8000);
 		} finally {
 			removing = false;
@@ -111,12 +213,14 @@
 	}
 
 	function requestTransfer(label: string) {
-		if (transferring || !transferAmount || transferAmount <= 0) return;
+		const review = walletReview();
+		if (!review || !snapshot?.can_transfer || transferring || !transferAmount || transferAmount <= 0) return;
 		const amount = transferAmount;
-		const deposit = transferDirection === 'deposit';
+		const direction = transferDirection;
+		const deposit = direction === 'deposit';
 		pendingMove = {
 			title: deposit ? `Send ${fmtUsd(amount)} to '${label}'?` : `Withdraw ${fmtUsd(amount)} from '${label}'?`,
-			warn: onMainnet ? 'This moves real funds on Hyperliquid mainnet.' : undefined,
+			warn: verifiedMainnet ? 'This moves real funds on Hyperliquid mainnet.' : undefined,
 			rows: [
 				['Network', networkLabel],
 				['From', deposit ? 'Master wallet' : label],
@@ -124,17 +228,19 @@
 				['Amount', fmtUsd(amount)],
 			],
 			cta: deposit ? 'Send funds' : 'Withdraw funds',
-			danger: onMainnet,
-			run: () => handleTransfer(label),
+			danger: verifiedMainnet === true,
+			run: () => handleTransfer(label, amount, direction, review),
 		};
 	}
 
 	function requestClassTransfer(wallet: string) {
-		if (classBusy || !classAmount || classAmount <= 0) return;
+		const review = walletReview();
+		if (!review || !snapshot?.can_transfer || classBusy || !classAmount || classAmount <= 0) return;
 		const amount = classAmount;
+		const toPerp = classToPerp;
 		pendingMove = {
 			title: `Move ${fmtUsd(amount)} ${classToPerp ? 'spot → perp' : 'perp → spot'}?`,
-			warn: onMainnet ? 'This moves real funds on Hyperliquid mainnet.' : undefined,
+			warn: verifiedMainnet ? 'This moves real funds on Hyperliquid mainnet.' : undefined,
 			rows: [
 				['Network', networkLabel],
 				['Wallet', wallet === 'master' ? 'Master wallet' : wallet],
@@ -142,23 +248,26 @@
 				['Amount', fmtUsd(amount)],
 			],
 			cta: 'Move funds',
-			danger: onMainnet,
-			run: () => handleClassTransfer(wallet),
+			danger: verifiedMainnet === true,
+			run: () => handleClassTransfer(wallet, amount, toPerp, review),
 		};
 	}
 
 	async function runPendingMove() {
 		const move = pendingMove;
 		pendingMove = null;
-		if (move) await move.run();
+		await move?.run();
 	}
 
-	async function handleTransfer(label: string) {
-		if (transferring || !transferAmount || transferAmount <= 0) return;
+	async function handleTransfer(label: string, amount: number, direction: 'deposit' | 'withdraw', review: WalletReview) {
+		if (transferring) return;
 		transferring = true;
 		transferError = null;
 		try {
-			const result = await transferWallet(label, transferAmount, transferDirection);
+			if (!await verifyReview(review, true) || !reviewCurrent(review)) return;
+			const result = await transferWallet(label, amount, direction, review.scope);
+			if (!reviewCurrent(review)) return;
+			if (result.status !== 'ok') throw new Error('The transfer was not confirmed. Refresh before trying again.');
 			addToast(
 				`$${result.amount_usd.toLocaleString()} ${result.deposit ? 'deposited to' : 'withdrawn from'} '${label}'`,
 				'success'
@@ -167,27 +276,34 @@
 			transferAmount = null;
 			await load();
 		} catch (e: any) {
+			if (!reviewCurrent(review)) return;
 			transferError = String(e.message || e);
+			clearAfterWriteRefusal(e);
 		} finally {
 			transferring = false;
 		}
 	}
 
-	async function handleClassTransfer(wallet: string) {
-		if (classBusy || !classAmount || classAmount <= 0) return;
+	async function handleClassTransfer(wallet: string, amount: number, toPerp: boolean, review: WalletReview) {
+		if (classBusy) return;
 		classBusy = true;
 		classError = null;
 		try {
-			await classTransfer(wallet === 'master' ? null : wallet, classAmount, classToPerp);
+			if (!await verifyReview(review, true) || !reviewCurrent(review)) return;
+			const result = await classTransfer(wallet === 'master' ? null : wallet, amount, toPerp, review.scope);
+			if (!reviewCurrent(review)) return;
+			if (result.status !== 'ok') throw new Error('The transfer was not confirmed. Refresh before trying again.');
 			addToast(
-				`$${classAmount.toLocaleString()} moved to ${classToPerp ? 'perp' : 'spot'} on '${wallet}'`,
+				`$${amount.toLocaleString()} moved to ${toPerp ? 'perp' : 'spot'} on '${wallet}'`,
 				'success'
 			);
 			classLabel = null;
 			classAmount = null;
 			await load();
 		} catch (e: any) {
+			if (!reviewCurrent(review)) return;
 			classError = String(e.message || e);
+			clearAfterWriteRefusal(e);
 		} finally {
 			classBusy = false;
 		}
@@ -216,7 +332,27 @@
 		return `$${v.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
 	}
 
-	onMount(load);
+	$: if (mounted && !changingWalletSettings && onMainnet !== loadedNetwork) void load();
+
+	onMount(() => {
+		mounted = true;
+		const unsubscribe = walletSettingsWrites.subscribe((count) => {
+			const pending = count > 0;
+			if (changingWalletSettings === pending) return;
+			changingWalletSettings = pending;
+			if (pending) invalidateWallets('Exchange settings are being saved. Wallets will be verified after the save.');
+			else void load();
+		});
+		window.addEventListener('forven:disconnected', disconnected);
+		window.addEventListener('forven:reconnected', load);
+		return () => {
+			mounted = false;
+			walletRead++;
+			unsubscribe();
+			window.removeEventListener('forven:disconnected', disconnected);
+			window.removeEventListener('forven:reconnected', load);
+		};
+	});
 </script>
 
 <section class="rounded-md border border-sc-line bg-sc-panel">
@@ -225,22 +361,27 @@
 			<h3 class="flex items-center gap-2 text-[13px] font-semibold text-sc-ink2">
 				Wallets &amp; sub-accounts
 				<span
-					class="rounded border px-1.5 py-0.5 font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] {onMainnet ? 'border-red-800 bg-red-950/30 text-red-300' : 'border-sc-line2 text-sc-ink3'}"
+					class="rounded border px-1.5 py-0.5 font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] {verifiedMainnet ? 'border-red-800 bg-red-950/30 text-red-300' : 'border-sc-line2 text-sc-ink3'}"
 					data-testid="wallets-network"
-				>{onMainnet ? 'Mainnet' : 'Testnet'}</span>
+				>{verifiedMainnet === null ? 'Network unknown' : verifiedMainnet ? 'Mainnet' : 'Testnet'}</span>
 			</h3>
 			<p class="mt-0.5 text-xs text-sc-ink3">
 				Master balances, named sub-account wallets (Bot Factory isolation), funding, and spot ⇄ perp moves.
 			</p>
 		</div>
-		<button on:click={load} disabled={loading} class="terminal-button text-[12px]">
+		<button on:click={load} disabled={loading || changingWalletSettings} class="terminal-button text-[12px]">
 			{loading ? 'Refreshing…' : 'Refresh'}
 		</button>
 	</header>
 
-	{#if loading && !snapshot}
+	{#if loading}
 		<div class="px-4 py-8 text-center font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Loading wallets…</div>
+	{:else if loadError}
+		<p role="alert" class="px-4 py-3 text-sm text-amber-300">Wallets unavailable. {loadError}</p>
 	{:else if snapshot}
+		{#if !verifiedScope}
+			<p role="alert" class="px-4 py-3 text-sm text-amber-300">Wallet actions require a verified account and network.</p>
+		{/if}
 		<!-- Master wallet -->
 		<div class="border-b border-sc-line px-4 py-3">
 			<div class="flex flex-wrap items-center gap-x-6 gap-y-2">
@@ -261,7 +402,7 @@
 						<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Spot USDC</div>
 						<div class="text-sm font-bold text-sc-ink">{fmtUsd(snapshot.master.spot_usd)}</div>
 					</div>
-					{#if snapshot.can_transfer}
+					{#if snapshot.can_transfer && verifiedScope}
 						<button on:click={() => toggleClassForm('master')} class="terminal-button text-[12px]">
 							Spot ⇄ Perp
 						</button>
@@ -322,7 +463,7 @@
 								<td class="px-4 py-2.5 text-sc-ink3">—</td>
 								<td class="px-4 py-2.5 text-xs text-sc-ink3">pipeline {book.label}s</td>
 								<td class="px-4 py-2.5 text-right whitespace-nowrap text-xs">
-									{#if snapshot.can_transfer}
+									{#if snapshot.can_transfer && verifiedScope}
 										<button on:click={() => toggleTransferForm(book.label)} class="terminal-button px-2 py-1 text-[12px]">Fund</button>
 										<button on:click={() => toggleClassForm(book.label)} class="ml-1 terminal-button px-2 py-1 text-[12px]">Spot⇄Perp</button>
 									{/if}
@@ -377,22 +518,22 @@
 							<tr class="border-b border-sc-line hover:bg-sc-panel2 transition-colors">
 								<td class="px-4 py-2.5 font-bold text-sc-ink">{wallet.label}</td>
 								<td class="px-4 py-2.5 font-mono text-xs text-sc-ink2" title={wallet.address}>{shortAddr(wallet.address)}</td>
-								<td class="px-4 py-2.5 text-sc-ink">{fmtUsd(wallet.perp_usd ?? wallet.equity_usd)}</td>
+								<td class="px-4 py-2.5 text-sc-ink">{fmtUsd(wallet.perp_usd)}</td>
 								<td class="px-4 py-2.5 text-sc-ink">{fmtUsd(wallet.spot_usd)}</td>
 								<td class="px-4 py-2.5 {wallet.open_trades > 0 ? 'text-emerald-400' : 'text-sc-ink3'}">{wallet.open_trades}</td>
 								<td class="px-4 py-2.5 text-xs text-sc-ink2">{wallet.bots.length ? wallet.bots.join(', ') : '—'}</td>
 								<td class="px-4 py-2.5 text-right whitespace-nowrap text-xs">
-									{#if snapshot.can_transfer}
+									{#if snapshot.can_transfer && verifiedScope}
 										<button on:click={() => toggleTransferForm(wallet.label)} class="terminal-button px-2 py-1 text-[12px]">Fund</button>
 										<button on:click={() => toggleClassForm(wallet.label)} class="ml-1 terminal-button px-2 py-1 text-[12px]">Spot⇄Perp</button>
 									{/if}
 									{#if confirmRemove === wallet.label}
-										<button on:click={() => handleRemove(wallet.label)} disabled={removing} class="ml-1 terminal-button-danger px-2 py-1 text-[12px]">{removing ? '…' : 'Confirm'}</button>
+										<button on:click={() => handleRemove(wallet.label)} disabled={!verifiedScope || removing} class="ml-1 terminal-button-danger px-2 py-1 text-[12px]">{removing ? '…' : 'Confirm'}</button>
 										<button on:click={() => (confirmRemove = null)} class="ml-1 terminal-button px-2 py-1 text-[12px]">×</button>
 									{:else}
 										<button
 											on:click={() => (confirmRemove = wallet.label)}
-											disabled={wallet.open_trades > 0 || wallet.bots.length > 0}
+											disabled={!verifiedScope || wallet.open_trades > 0 || wallet.bots.length > 0}
 											title={wallet.open_trades > 0 || wallet.bots.length > 0 ? 'In use — close trades / detach bots first' : 'Remove registration'}
 											class="ml-1 px-2 py-1 text-[12px] text-sc-ink3 transition-colors hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-40"
 										>Remove</button>
@@ -468,7 +609,7 @@
 							<span class="text-sc-ink2">{fmtUsd(sub.equity_usd)}</span>
 							<button
 								on:click={() => handleRegister(sub.name || sub.address.slice(2, 10).toLowerCase(), sub.address)}
-								disabled={registering}
+								disabled={!verifiedScope || registering}
 								class="terminal-button px-2 py-0.5 text-[12px]"
 							>Register</button>
 						</div>
@@ -488,9 +629,9 @@
 				<div class="flex items-end gap-2">
 					<div class="flex min-w-0 flex-1 flex-col gap-1">
 						<label for="sub-name" class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Name (becomes the wallet label)</label>
-						<input id="sub-name" bind:value={createName} placeholder="botfund" class="terminal-input" />
+						<input id="sub-name" bind:value={createName} disabled={creating} placeholder="botfund" class="terminal-input" />
 					</div>
-					<button on:click={handleCreate} disabled={creating || !createName.trim()} class="terminal-button-primary text-[12px]">
+					<button on:click={handleCreate} disabled={!verifiedScope || creating || !createName.trim()} class="terminal-button-primary text-[12px]">
 						{creating ? 'Creating…' : 'Create'}
 					</button>
 				</div>
@@ -503,15 +644,15 @@
 				<div class="flex items-end gap-2">
 					<div class="flex w-32 flex-col gap-1">
 						<label for="reg-label" class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Label</label>
-						<input id="reg-label" bind:value={regLabel} placeholder="botfund" class="terminal-input" />
+						<input id="reg-label" bind:value={regLabel} disabled={registering} placeholder="botfund" class="terminal-input" />
 					</div>
 					<div class="flex min-w-0 flex-1 flex-col gap-1">
 						<label for="reg-addr" class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Address</label>
-						<input id="reg-addr" bind:value={regAddress} placeholder="0x…" class="terminal-input font-mono" />
+						<input id="reg-addr" bind:value={regAddress} disabled={registering} placeholder="0x…" class="terminal-input font-mono" />
 					</div>
 					<button
 						on:click={() => handleRegister(regLabel, regAddress)}
-						disabled={registering || !regLabel.trim() || !regAddress.trim()}
+						disabled={!verifiedScope || registering || !regLabel.trim() || !regAddress.trim()}
 						class="terminal-button text-[12px]"
 					>{registering ? '…' : 'Register'}</button>
 				</div>

@@ -120,14 +120,16 @@ def test_bot_pid_probe_tolerates_windows_access_denied(monkeypatch):
 
 def test_bot_process_pending_tasks_bootstrap_dispatches_strategy_developer_research_without_llm(forven_db, monkeypatch):
     from forven.db import get_db
+    from forven.system_pause import set_system_mode
 
+    set_system_mode("auto")
     bot = ForvenBot(agent_id=None)
 
     with get_db() as conn:
         conn.execute(
             """
             INSERT INTO tasks (id, type, payload, status, priority, created_at)
-            VALUES (?, 'brain_invoke', ?, 'running', 1, ?)
+            VALUES (?, 'brain_invoke', ?, 'pending', 1, ?)
             """,
             (
                 501,
@@ -145,10 +147,12 @@ def test_bot_process_pending_tasks_bootstrap_dispatches_strategy_developer_resea
         raise AssertionError("bootstrap should not invoke the Brain LLM")
 
     monkeypatch.setattr(bot, "_maybe_recover_stale_tasks", _noop_recovery)
-    monkeypatch.setattr("forven.db.claim_pending_tasks", lambda *args, **kwargs: [{"id": 501, "payload": '{"source":"bootstrap","message":"Forven just started."}'}])
     monkeypatch.setattr("forven.brain.assign_research_cycle", lambda: delegated.append("research"))
     monkeypatch.setattr("forven.agents.runner._call_with_tools", _unexpected_call)
 
+    # Exercise the real claim and exclude list on both the initial poll and
+    # the next poll. A completed bootstrap must never be delegated twice.
+    asyncio.run(bot._process_pending_tasks())
     asyncio.run(bot._process_pending_tasks())
 
     assert delegated == ["research"]

@@ -13,6 +13,8 @@ def _trade(pnl=None, close_reason=None, **extra):
         "symbol": "BTC/USDT",
         "side": "long",
         "pnl": pnl,
+        "net_pnl_usd": pnl,
+        "measurement_status": "complete" if pnl is not None else "unavailable",
         "close_reason": close_reason,
     }
     row.update(extra)
@@ -97,15 +99,19 @@ def test_summary_realized_pnl_win_rate_and_open_count():
 
     assert row["closed_count"] == 3
     assert row["open_count"] == 2
-    assert row["realized_pnl_usd"] == 6.0
-    # 1 win out of 3 closed trades (rounded to 4 decimals server-side).
-    assert abs(row["win_rate_pct"] - (1 / 3) * 100.0) < 1e-3
+    assert row["realized_pnl_usd"] is None
+    assert row["measured_net_pnl_usd"] == 6.0 and row["measurement_status"] == "partial"
+    # One win out of two measured closes. The third has no usable receipt.
+    assert row["win_rate_pct"] == 50.0
 
     totals = summary["totals"]
     assert totals["session_count"] == 1
     assert totals["closed_count"] == 3
     assert totals["open_count"] == 2
-    assert totals["realized_pnl_usd"] == 6.0
+    assert totals["realized_pnl_usd"] is None
+    assert totals["measured_net_pnl_usd"] == 6.0
+    assert totals["measured_count"] == 2 and totals["incomplete_count"] == 1
+    assert totals["win_rate_pct"] == 50.0
 
 
 def test_summary_aggregates_across_sessions():

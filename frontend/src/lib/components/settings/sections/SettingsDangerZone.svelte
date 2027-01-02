@@ -26,6 +26,18 @@
 	let loadError: string | null = null;
 
 	let confirmOpen = false;
+	let opener: HTMLButtonElement;
+	let reviewedKeep: string[] = [];
+	let reviewedWipe: string[] = [];
+
+	function showReview(dialog: HTMLDialogElement) {
+		dialog.showModal?.();
+		dialog.querySelector('button')?.focus();
+		return { destroy() {
+			dialog.close?.();
+			opener?.focus();
+		} };
+	}
 	let confirmText = '';
 	let resetting = false;
 	let resultMessage: string | null = null;
@@ -53,7 +65,7 @@
 	// away for anything that could reach the API. Compared case-sensitively: the
 	// backend Literal is exact, so accepting 'factory reset' here would arm the
 	// button for a request the server then 422s.
-	$: confirmArmed = confirmText.trim() === FACTORY_RESET_PHRASE;
+	$: confirmArmed = confirmText === FACTORY_RESET_PHRASE;
 
 	function toggleKeep(id: string, checked: boolean): void {
 		keep = { ...keep, [id]: checked };
@@ -63,10 +75,13 @@
 		confirmText = '';
 		resultError = null;
 		resultMessage = null;
+		reviewedKeep = [...keepIds];
+		reviewedWipe = [...wipeLabels];
 		confirmOpen = true;
 	}
 
 	function cancelConfirm(): void {
+		if (resetting) return;
 		confirmOpen = false;
 	}
 
@@ -76,7 +91,7 @@
 		resultError = null;
 		resultMessage = null;
 		try {
-			const res = await performFactoryReset(keepIds);
+			const res = await performFactoryReset(reviewedKeep);
 			const wiped = (res.wiped ?? []).join(', ') || 'nothing';
 			const kept = (res.kept ?? []).join(', ') || 'nothing';
 			resultMessage = `Factory reset complete. Wiped: ${wiped}. Kept: ${kept}.`;
@@ -132,6 +147,7 @@
 
 			<button
 				type="button"
+				bind:this={opener}
 				on:click={openConfirm}
 				disabled={categories.length === 0}
 				class="terminal-button-danger text-[12px]"
@@ -143,16 +159,14 @@
 		{#if resultMessage}
 			<p class="text-xs text-emerald-400">{resultMessage}</p>
 		{/if}
-		{#if resultError}
-			<p class="text-xs text-red-400">{resultError}</p>
-		{/if}
 	</div>
 </div>
 
 {#if confirmOpen}
-	<div
-		class="fixed inset-0 z-50 flex items-center justify-center bg-sc-bg/80 p-4"
-		role="dialog"
+	<dialog
+		use:showReview
+		on:cancel|preventDefault={cancelConfirm}
+		class="m-auto w-[calc(100%_-_2rem)] max-w-md bg-transparent p-0 backdrop:bg-sc-bg/80"
 		aria-modal="true"
 		aria-labelledby="factory-reset-title"
 	>
@@ -162,7 +176,7 @@
 			</h2>
 			<p class="text-xs text-sc-ink2">
 				This will permanently wipe:
-				<strong class="text-red-400">{wipeLabels.join(', ') || 'nothing'}</strong>. This action
+				<strong class="text-red-400">{reviewedWipe.join(', ') || 'nothing'}</strong>. This action
 				cannot be undone.
 			</p>
 			<label class="block text-xs text-sc-ink3">
@@ -174,9 +188,11 @@
 					autocomplete="off"
 				/>
 			</label>
+			{#if resultError}<p role="alert" class="text-xs text-red-400">{resultError}</p>{/if}
 			<div class="flex justify-end gap-2">
 				<button
 					type="button"
+					disabled={resetting}
 					on:click={cancelConfirm}
 					class="terminal-button text-[12px]"
 				>
@@ -192,5 +208,5 @@
 				</button>
 			</div>
 		</div>
-	</div>
+	</dialog>
 {/if}

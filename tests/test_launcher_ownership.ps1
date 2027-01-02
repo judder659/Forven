@@ -18,6 +18,12 @@ function Test-Row {
         CreationDate=([datetime]'2026-01-01T00:00:00Z').AddSeconds($Time)
     }
 }
+# Use the batch entry point's actual command with cmd's script directory
+# expansion. A relative -File path cannot establish checkout ownership.
+$batchCommand = Get-Content -LiteralPath (Join-Path $repo 'start_all.bat') |
+    Where-Object { $_ -match '^powershell(?:\.exe)?\s+.*-File\s+' }
+$supervisorCommand = $batchCommand.Replace('%~dp0', $script:RepoRoot + '\')
+Test-Expected ($supervisorCommand.Contains('"' + $script:RepoRoot + '\start_all.ps1"')) 'Batch script paths containing spaces must stay quoted.'
 $script:rows = @(
     (Test-Row 49010 4 'python.exe' '"C:\QA Space\Forven\.venv\Scripts\python.exe" -m forven.api --port 49001' 10)
     (Test-Row 49011 49010 'python.exe' '"C:\Python\python.exe" -m forven.api --port 49001' 11)
@@ -32,8 +38,9 @@ $script:rows = @(
     (Test-Row 49020 4 'python.exe' '"C:\QA Space\Forven\.venv\Scripts\python.exe" -m forven daemon start')
     (Test-Row 49021 4 'python.exe' '"C:\QA Space\Forven\.venv\Scripts\python.exe" -m forven lab worker')
     (Test-Row 49022 4 'python.exe' '"C:\Other\python.exe" -c "from multiprocessing.spawn import spawn_main"')
-    (Test-Row 49023 4 'powershell.exe' 'powershell.exe -File "C:\QA Space\Forven\start_all.ps1"')
+    (Test-Row 49023 4 'powershell.exe' $supervisorCommand)
     (Test-Row 49024 4 'powershell.exe' 'powershell.exe -File "C:\QA Space\Forven\watchdog.ps1"')
+    (Test-Row 49025 4 'powershell.exe' 'powershell.exe -File ".\start_all.ps1"')
 )
 function Get-CimInstance {
     param($ClassName, $Filter, $ErrorAction)
@@ -72,6 +79,7 @@ foreach ($name in @('launcher.ps1','start_all.ps1','watchdog.ps1','scripts/launc
     }
 }
 $owned = @(Get-LauncherOwnedProcesses -Root $script:RepoRoot)
+Test-Expected (@($owned | Where-Object { $_.Id -eq 49023 -and $_.Role -eq 'supervisor' }).Count -eq 1) 'Desktop controls could not identify the batch supervisor.'
 Test-Expected ((@($owned.Id | Sort-Object) -join ',') -eq '49010,49011,49012,49015,49016,49018,49020,49021,49023,49024') 'Wrong checkout, stale child, diagnostic command or service roles misidentified.'
 $script:listeners = @(49014)
 $blocked = $false

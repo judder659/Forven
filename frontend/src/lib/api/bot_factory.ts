@@ -635,6 +635,7 @@ export interface BotArenaListItem {
 	window_start: string;
 	window_end: string;
 	bots: number;
+	running: number;
 }
 
 export interface BotArenaStarted {

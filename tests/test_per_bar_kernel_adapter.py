@@ -8,6 +8,9 @@ of the divergent legacy slow path.
 
 from __future__ import annotations
 
+import csv
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
@@ -39,6 +42,20 @@ def _frame(n: int = 400, seed: int = 4) -> pd.DataFrame:
         {"open": openp, "high": high, "low": low, "close": close, "volume": 1000.0},
         index=idx,
     )
+
+
+def _soak_frame() -> pd.DataFrame:
+    """Replay the exact inputs used to establish both release trade digests."""
+    # Captured from _frame(n=400, seed=4). A seed does not pin the last bits of
+    # NumPy's CPU-specific exp implementations. Preserve every input float and
+    # continue to compute the trades from scratch on each execution path.
+    path = Path(__file__).parent / "fixtures" / "release_soak_ohlc.csv"
+    with path.open(encoding="ascii", newline="") as source:
+        reader = csv.reader(source)
+        columns = next(reader)
+        prices = [[float(value) for value in row] for row in reader]
+    index = pd.date_range("2024-01-01", periods=400, freq="1h", tz="UTC")
+    return pd.DataFrame(prices, columns=columns, index=index).assign(volume=1000.0)
 
 
 class _PerBarSMA(BaseStrategy):

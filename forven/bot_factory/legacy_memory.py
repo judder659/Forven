@@ -2,12 +2,43 @@
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import datetime, timezone
 from itertools import groupby
 from pathlib import Path
+import re
 import sqlite3
 from typing import Iterator
 
 from forven.util import assert_db_access_allowed
+
+_EPOCH_TEXT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+_MILLISECONDS_THRESHOLD = 100_000_000_000
+
+
+def normalize_timestamp(value: object) -> str:
+    """Keep ISO stamps and render legacy Unix seconds or milliseconds in UTC."""
+    if isinstance(value, str):
+        if not value:
+            return ""
+        try:
+            datetime.fromisoformat(value)
+        except ValueError:
+            value = value.strip()
+            if not _EPOCH_TEXT.fullmatch(value):
+                return ""
+        else:
+            return value
+    elif isinstance(value, bool) or not isinstance(value, (int, float)):
+        return ""
+
+    try:
+        epoch = float(value)
+        # Millisecond timestamps for modern observations have at least 12 digits.
+        if abs(epoch) >= _MILLISECONDS_THRESHOLD:
+            epoch /= 1000
+        return datetime.fromtimestamp(epoch, timezone.utc).isoformat()
+    except (OSError, OverflowError, ValueError):
+        return ""
 
 
 def documents(path: Path, bot_id: str) -> Iterator[tuple[str, str, dict]]:
@@ -46,12 +77,19 @@ def documents(path: Path, bot_id: str) -> Iterator[tuple[str, str, dict]]:
         for key, group in groupby(rows, lambda row: row[0]):
             meta = {}
             for _, name, string, integer, number, flag in group:
-                if not name or name in meta or sum(x is not None for x in (string, integer, number, flag)) != 1:
+                if not name or name in meta:
+                    raise ValueError("Unsupported memory metadata")
+                populated = sum(x is not None for x in (string, integer, number, flag))
+                if name == "timestamp" and populated == 0:
+                    meta[name] = None
+                    continue
+                if populated != 1:
                     raise ValueError("Unsupported memory metadata")
                 meta[name] = bool(flag) if flag is not None else next(
                     x for x in (string, integer, number) if x is not None
                 )
             text = meta.pop("chroma:document", None)
-            if meta.get("bot_id") != bot_id or not isinstance(text, str) or not meta.get("timestamp"):
+            if meta.get("bot_id") != bot_id or not isinstance(text, str):
                 raise ValueError("Incomplete or mixed memory records")
+            meta["timestamp"] = normalize_timestamp(meta.get("timestamp"))
             yield key, text, meta

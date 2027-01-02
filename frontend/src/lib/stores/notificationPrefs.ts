@@ -40,12 +40,16 @@ export function badgeEnabled(prefs: NotificationPrefs, href: string): boolean {
 }
 
 let loadPromise: Promise<void> | null = null;
+let writes: Promise<void> = Promise.resolve();
+let pendingWrites = 0;
+let revision = 0;
 
 export function loadNotificationPrefs(): Promise<void> {
 	if (!loadPromise) {
+		const read = revision;
 		loadPromise = getNotificationPreferences()
 			.then((stored) => {
-				if (stored && typeof stored === 'object') {
+				if (read === revision && pendingWrites === 0 && stored && typeof stored === 'object' && !Array.isArray(stored)) {
 					notificationPrefs.set({ ...defaultNotificationPrefs(), ...stored });
 				}
 			})
@@ -63,29 +67,33 @@ export function loadNotificationPrefs(): Promise<void> {
  * Save some switches. Applied immediately (optimistic) and rolled back if the
  * backend refuses, so the caller can surface the error.
  */
-export async function setNotificationPrefs(updates: Record<string, boolean>): Promise<void> {
-	const keys = Object.keys(updates);
-	const previous = get(notificationPrefs);
-	notificationPrefs.update((current) => ({ ...current, ...updates }));
-	try {
-		const saved = (await updateNotificationPreferences(updates)) as NotificationPrefs | null;
-		// Take the backend's (coerced) value for the keys this call wrote only:
-		// another switch flipped meanwhile keeps its own in-flight value.
-		if (saved && typeof saved === 'object') {
+export function setNotificationPrefs(updates: Record<string, boolean>): Promise<void> {
+	const submitted = { ...updates };
+	revision++;
+	pendingWrites++;
+	const write = writes.then(async () => {
+		const previous = get(notificationPrefs);
+		notificationPrefs.update((current) => ({ ...current, ...submitted }));
+		try {
+			const saved = await updateNotificationPreferences(submitted);
+			if (!saved || Object.entries(submitted).some(([key, value]) => saved[key] !== value)) {
+				throw new Error('The server did not confirm the notification preferences.');
+			}
+			notificationPrefs.update((current) => ({ ...current, ...saved }));
+		} catch (error) {
 			notificationPrefs.update((current) => {
 				const next = { ...current };
-				for (const key of keys) if (key in saved) next[key] = saved[key];
+				for (const key of Object.keys(submitted)) next[key] = previous[key];
 				return next;
 			});
+			throw error;
 		}
-	} catch (error) {
-		notificationPrefs.update((current) => {
-			const next = { ...current };
-			for (const key of keys) next[key] = previous[key];
-			return next;
-		});
-		throw error;
-	}
+	}).finally(() => {
+		revision++;
+		pendingWrites--;
+	});
+	writes = write.catch(() => {});
+	return write;
 }
 
 /** Every catalog switch back to its default (Discord transport untouched). */

@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field
 
 DEFAULT_REGIME_TIMEFRAME = "1h"
 DEFAULT_EXECUTION_TIMEFRAME = "15m"
+WORKER_STATUS_META_KEY = "lab_worker_status"
+PIPELINE_PROGRESS_META_KEY = "pipeline_progress"
 
 
 class LabJobState(str, Enum):

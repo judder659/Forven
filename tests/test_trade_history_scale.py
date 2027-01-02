@@ -2,27 +2,29 @@
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
 
 import pytest
 
 from forven import db, scanner, trade_accounting
+from forven.api_domains import live_fleet, trading_journal
 
 
 def _history() -> None:
     with db.get_db() as conn:
         conn.executemany(
             """INSERT INTO trades (id, strategy, strategy_id, asset, direction, entry_price, size, leverage,
-                                   pnl_usd, status, execution_type, opened_at, created_at, signal_data)
-               VALUES (?, ?, ?, ?, ?, 100, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                   pnl_usd, status, execution_type, opened_at, created_at, signal_data, fees_pct)
+               VALUES (?, ?, ?, ?, ?, 100, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
             [
                 (f"T{i:03}", f"S{i:03}", f"S{i:03}", "BTC" if i % 2 else "ETH",
                  "long" if i % 2 else "short", i % 3 + 1, i % 2 + 1, None if i % 5 == 0 else i % 3 - 1,
                  ("FAILED", "OPEN", "CLOSED", "CLOSED")[i % 4],
                  ("live", "paper", "paper_challenger")[i % 3],
                  None if i % 7 == 0 else f"2025-01-{i % 23 + 1:02}T00:00:00Z",
-                 f"2025-01-{i % 21 + 1:02}T00:00:00Z", '{"metadata":"' + "x" * 1024 + '"}')
+                 f"2025-01-{i % 21 + 1:02}T00:00:00Z", '{"funding_usd":0,"metadata":"' + "x" * 1024 + '"}')
                 for i in range(96)
             ],
         )
@@ -53,8 +55,42 @@ def test_ledger_reads_only_price_filtered_closed_rows_once(
         rows = conn.execute("SELECT id, pnl_usd FROM trades WHERE status='CLOSED' AND asset='ETH'").fetchall()
     assert calls == Counter(row["id"] for row in rows)
     assert stats["closed_count"] == len(rows)
-    assert stats["net_pnl"] == sum(row["pnl_usd"] or 0 for row in rows)
+    assert stats["net_pnl"] is None
+    assert stats["incomplete_count"] == sum(row["pnl_usd"] is None for row in rows)
+    assert stats["measured_net_pnl_usd"] == sum(row["pnl_usd"] or 0 for row in rows)
     assert stats["total"] == 48
+
+
+def test_desk_prices_only_its_page_and_fleet_prices_once_across_windows(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _history()
+    with db.get_db() as conn:
+        conn.execute("UPDATE trades SET status='CLOSED',closed_at='2025-01-24T00:00:00Z'")
+        ids = [row[0] for row in conn.execute("SELECT id FROM trades WHERE execution_type='live'")]
+
+    calls: Counter[str] = Counter()
+
+    def price_once(tid: str, value: float | None) -> float | None:
+        calls[tid] += 1
+        return value
+
+    @contextmanager
+    def traced() -> Iterator[sqlite3.Connection]:
+        with db.get_db() as conn:
+            conn.create_function("price_once", 2, price_once)
+            yield conn
+
+    monkeypatch.setattr(trading_journal, "get_db", traced)
+    monkeypatch.setattr(trade_accounting, "net_pnl_sql", lambda: "price_once(id, pnl_usd)")
+    desk = trading_journal.build_fills(limit=5)
+    assert desk["truncated"] and len(desk["fills"]) == 5
+    assert calls.total() == 6  # Page plus the single lookahead for truncation.
+    calls.clear()
+    with traced() as conn:
+        windows = live_fleet._realized(conn, datetime(2025, 1, 25, tzinfo=timezone.utc))
+    assert all(row["closed"] == len(ids) for row in windows.values())
+    assert calls == Counter(ids)
 
 
 def test_recent_and_deep_pages_seek_in_time_order_without_sorting_the_ledger(
@@ -84,6 +120,8 @@ def test_recent_and_deep_pages_seek_in_time_order_without_sorting_the_ledger(
         assert [t["id"] for t in page] == [row[0] for row in conn.execute(
             "SELECT id FROM trades NOT INDEXED ORDER BY COALESCE(opened_at,created_at) DESC, id DESC LIMIT 8 OFFSET 75"
         )]
+        # EXPLAIN prepares the same receipt-aware SQL on a new connection.
+        trade_accounting.install_report_clock(conn)
         plans = [
             " ".join(row["detail"] for row in conn.execute("EXPLAIN QUERY PLAN " + sql))
             for sql in statements
@@ -105,7 +143,13 @@ def test_all_ledger_sorts_and_filtered_page_boundaries_return_the_same_complete_
                 ).fetchall()
                 actual = db.get_all_trades(sort=key, sort_dir=order, execution_type="paper", asset="BTC",
                                            offset=12, limit=9)
-                assert actual == [dict(row) for row in expected], (key, order)
+                annotated = []
+                for row in expected:
+                    closed = row["status"] == "CLOSED"
+                    net = row["pnl_usd"] if closed else None
+                    status = "no_closes" if not closed else "unavailable" if net is None else "complete"
+                    annotated.append({**dict(row), "net_pnl_usd": net, "measurement_status": status})
+                assert actual == annotated, (key, order)
 
 
 @pytest.mark.parametrize("search", [None, "T0"])

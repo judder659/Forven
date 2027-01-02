@@ -30,31 +30,35 @@ semantic change remains the engine-version mechanism's job — a change that
 big warrants a BACKTEST_ENGINE_VERSION bump (see the v2 log entry, which was
 exactly such a data re-baseline).
 
-Fingerprints are TTL-cached: computing one reads the tail of each stream
-file, and the staleness check sits on gate-evaluation paths.
+The cache rechecks stream paths and file revisions on every read. Its time
+limit bounds reuse even if the files have not changed.
 """
 
 from __future__ import annotations
 
+from copy import deepcopy
+from functools import lru_cache
 import hashlib
 import json
 import logging
 import math
 import time
-from typing import Any
+from typing import Any, Literal, TypeGuard
 
 from forven.engine_provenance import DATA_FINGERPRINT_KEY, artifact_data_fingerprint
 
 log = logging.getLogger("forven.data_provenance")
 
 DATA_FINGERPRINT_DETAIL_KEY = "data_fingerprint_detail"
+DATA_FINGERPRINT_VERSION_KEY = "data_fingerprint_version"
+_FINGERPRINT_VERSION = 1
 # The dataset identity dict (checksum/rows/span/market/as_of) that api_core
 # stamps; it once lived under DATA_FINGERPRINT_KEY and shadowed the hash.
 DATA_IDENTITY_KEY = "data_identity"
 
 _TAIL_ROWS = 1500
 _CACHE_TTL_SECONDS = 600.0
-_cache: dict[tuple[str, str], tuple[float, str, dict]] = {}
+_Revision = tuple[tuple[str, str, int, int, int, int, int], ...]
 
 
 def _quantize_cadence_hours(hours: float) -> float:
@@ -121,30 +125,51 @@ def stream_semantics(symbol: str, timeframe: str) -> dict[str, Any]:
             scale = _scale_bucket(pd.to_numeric(tail[value_col], errors="coerce")) if value_col else "empty"
             out[key] = {"cadence_h": cadence, "scale": scale}
         except Exception:
-            # A transiently unreadable stream must not distinguish itself from
-            # absence: both mean "no usable semantics right now".
+            # A selected stream that cannot be read is an infrastructure
+            # failure. It cannot attest to evidence collected without it.
             log.debug("stream semantics unreadable for %s %s %s", symbol, timeframe, key, exc_info=True)
-            out[key] = "absent"
+            raise
     return out
 
 
-def data_fingerprint(symbol: str, timeframe: str) -> tuple[str, dict[str, Any]]:
-    """(stable short hash, semantics detail) for a symbol/timeframe, TTL-cached."""
-    cache_key = (str(symbol or "").strip().upper(), str(timeframe or "1h").strip().lower())
-    now = time.monotonic()
-    hit = _cache.get(cache_key)
-    if hit is not None and (now - hit[0]) < _CACHE_TTL_SECONDS:
-        return hit[1], hit[2]
-    semantics = stream_semantics(cache_key[0], cache_key[1])
-    digest = hashlib.sha1(
-        json.dumps(semantics, sort_keys=True, separators=(",", ":")).encode("utf-8")
+def _semantics_digest(semantics: dict[str, Any]) -> str:
+    """Use the original v1 encoding for both stored and current stream maps."""
+    return hashlib.sha1(
+        json.dumps(semantics, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     ).hexdigest()[:12]
-    _cache[cache_key] = (now, digest, semantics)
-    return digest, semantics
+
+
+def _source_revision(symbol: str, timeframe: str) -> _Revision:
+    from forven.dataeng.hub import _available_enrichment_specs
+
+    files = []
+    for spec in _available_enrichment_specs(symbol, timeframe, include_macro=False, exclude_streams=set()):
+        st = spec.path.stat()
+        files.append((spec.stream, str(spec.path), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return tuple(files)
+
+
+@lru_cache(maxsize=256)
+def _cached_fingerprint(
+    symbol: str, timeframe: str, revision: _Revision, period: int,
+) -> tuple[str, dict[str, Any]]:
+    detail = stream_semantics(symbol, timeframe)
+    if revision != _source_revision(symbol, timeframe):
+        raise RuntimeError("Data changed during provenance verification. Retry the check.")
+    return _semantics_digest(detail), detail
+
+
+def data_fingerprint(symbol: str, timeframe: str) -> tuple[str, dict[str, Any]]:
+    """Reuse a projection only while the same stream revisions are available."""
+    asset = str(symbol or "").strip().upper()
+    bars = str(timeframe or "1h").strip().lower()
+    revision = _source_revision(asset, bars)
+    digest, detail = _cached_fingerprint(asset, bars, revision, int(time.monotonic() // _CACHE_TTL_SECONDS))
+    return digest, deepcopy(detail)
 
 
 def clear_fingerprint_cache() -> None:
-    _cache.clear()
+    _cached_fingerprint.cache_clear()
 
 
 def stamp_data_fingerprint(config: dict | None, symbol: str, timeframe: str) -> dict:
@@ -166,31 +191,123 @@ def stamp_data_fingerprint(config: dict | None, symbol: str, timeframe: str) -> 
         digest, semantics = data_fingerprint(symbol, timeframe)
         stamped[DATA_FINGERPRINT_KEY] = digest
         stamped[DATA_FINGERPRINT_DETAIL_KEY] = semantics
+        stamped[DATA_FINGERPRINT_VERSION_KEY] = _FINGERPRINT_VERSION
     except Exception:
         log.debug("data fingerprint stamping failed for %s %s", symbol, timeframe, exc_info=True)
     return stamped
 
 
-def is_stale_data_artifact(config: object, symbol: str, timeframe: str) -> bool:
-    """True only when the artifact carries an EXPLICIT stamp that mismatches
-    the current data semantics for its symbol/timeframe. Unstamped artifacts
-    are never stale; a fingerprint-computation fault is never staleness."""
+_STRICT_SCALE_STREAMS = frozenset({"funding_rate"})
+
+
+def _scale_exp(value: object) -> int | None:
+    if isinstance(value, str) and value.startswith("e"):
+        try:
+            exponent = int(value[1:])
+        except ValueError:
+            return None
+        return exponent if value == f"e{exponent}" else None
+    return None
+
+
+def _valid_stream_detail(detail: object) -> TypeGuard[dict[str, Any]]:
+    """Require the writer's v1 shape before comparing values (True == 1.0 in Python)."""
+    if not isinstance(detail, dict):
+        return False
+    for name, entry in detail.items():
+        if not isinstance(name, str) or not name.strip():
+            return False
+        if entry == "absent":
+            continue
+        if not isinstance(entry, dict) or entry.keys() != {"cadence_h", "scale"}:
+            return False
+        hours = entry["cadence_h"]
+        if type(hours) not in (int, float) or hours < 0 or not math.isfinite(hours):
+            return False
+        if entry["scale"] != "empty" and _scale_exp(entry["scale"]) is None:
+            return False
+    return True
+
+
+def _details_semantically_equivalent(stamped_detail: object, current_detail: object) -> bool:
+    """True when two stream-semantics maps differ only by a 1-decade p99 regime
+    drift on non-funding market streams (e.g. basis moving 10.5 bps -> 9.5 bps
+    across the 1e-3 boundary). Stream presence/absence, cadence changes, any
+    funding_rate scale change, and >=2-decade unit rescales remain stale."""
+    if not _valid_stream_detail(stamped_detail) or not _valid_stream_detail(current_detail):
+        return False
+    if set(stamped_detail.keys()) != set(current_detail.keys()):
+        return False
+    for key, old_val in stamped_detail.items():
+        new_val = current_detail.get(key)
+        if old_val == new_val:
+            continue
+        if not isinstance(old_val, dict) or not isinstance(new_val, dict):
+            return False
+        if old_val["cadence_h"] != new_val["cadence_h"]:
+            return False
+        if key in _STRICT_SCALE_STREAMS:
+            return False
+        old_exp = _scale_exp(old_val.get("scale"))
+        new_exp = _scale_exp(new_val.get("scale"))
+        if old_exp is None or new_exp is None or abs(old_exp - new_exp) > 1:
+            return False
+    return True
+
+
+DataArtifactStatus = Literal["unstamped", "unavailable", "conflicting", "current", "equivalent", "stale"]
+
+
+def data_artifact_status(config: object, symbol: str, timeframe: str) -> DataArtifactStatus:
+    """Reject conflicting v1 evidence before considering allowed scale drift.
+
+    Legacy unstamped records retain their prior treatment. A digest-only
+    record can match exactly but cannot claim semantic equivalence.
+    """
+    if isinstance(config, (str, bytes, bytearray)):
+        try:
+            config = json.loads(config)
+        except (ValueError, TypeError):
+            return "unavailable"
     stamped = artifact_data_fingerprint(config)
+    if isinstance(config, dict):
+        version = config.get(DATA_FINGERPRINT_VERSION_KEY, _FINGERPRINT_VERSION)
+        if type(version) is not int or version != _FINGERPRINT_VERSION:
+            return "conflicting"
+        if stamped is None and (DATA_FINGERPRINT_DETAIL_KEY in config or DATA_FINGERPRINT_VERSION_KEY in config):
+            return "conflicting"
     if stamped is None:
-        return False
+        return "unstamped"
+    detail = None
+    if isinstance(config, dict) and DATA_FINGERPRINT_DETAIL_KEY in config:
+        detail = config[DATA_FINGERPRINT_DETAIL_KEY]
+        try:
+            if not _valid_stream_detail(detail) or _semantics_digest(detail) != stamped:
+                return "conflicting"
+        except (ValueError, TypeError, OverflowError):
+            return "conflicting"
     try:
-        current, _ = data_fingerprint(symbol, timeframe)
+        current, current_detail = data_fingerprint(symbol, timeframe)
     except Exception:
-        return False
-    return stamped != current
+        return "unavailable"
+    if stamped == current:
+        return "current"
+    return "equivalent" if _details_semantically_equivalent(detail, current_detail) else "stale"
+
+
+def is_stale_data_artifact(config: object, symbol: str, timeframe: str) -> bool:
+    """An unavailable read is not a measured change in stream semantics."""
+    return data_artifact_status(config, symbol, timeframe) in {"stale", "conflicting", "unavailable"}
 
 
 __all__ = [
     "DATA_FINGERPRINT_KEY",
     "DATA_FINGERPRINT_DETAIL_KEY",
+    "DATA_FINGERPRINT_VERSION_KEY",
     "DATA_IDENTITY_KEY",
     "artifact_data_fingerprint",
     "clear_fingerprint_cache",
+    "data_artifact_status",
     "data_fingerprint",
     "is_stale_data_artifact",
     "stamp_data_fingerprint",

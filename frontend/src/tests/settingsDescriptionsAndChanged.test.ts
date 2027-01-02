@@ -116,7 +116,7 @@ describe('What the assistant knows about you', () => {
 			body: 'notes',
 		};
 		profileApi.getProfile.mockResolvedValue(loaded);
-		profileApi.putProfile.mockResolvedValue(loaded);
+		profileApi.putProfile.mockResolvedValue({ ...loaded, structured: { ...loaded.structured, name: 'Jo B' } });
 		render(AssistantProfileBlock, {});
 		await flush();
 
@@ -131,7 +131,62 @@ describe('What the assistant knows about you', () => {
 		save.click();
 		await flush();
 		expect(profileApi.putProfile).toHaveBeenCalledWith(
-			expect.objectContaining({ structured: expect.objectContaining({ name: 'Jo B', rules: ['no live without a backtest'] }) }),
+			{ structured: { name: 'Jo B', preferences: {} } },
 		);
+	});
+
+	it('keeps an existing profile edit when the write returns the old value', async () => {
+		const loaded = { exists: true, parse_error: null, structured: { name: 'Jo', preferences: {} }, body: 'notes' };
+		profileApi.getProfile.mockResolvedValue(loaded);
+		profileApi.putProfile.mockResolvedValue(loaded);
+		render(AssistantProfileBlock, {});
+		await flush();
+		const name = target.querySelector<HTMLInputElement>('input[placeholder="Your name"]')!;
+		name.value = 'Jo B';
+		name.dispatchEvent(new Event('input'));
+		await flush();
+		target.querySelector<HTMLButtonElement>('[data-testid="assistant-profile-save"]')!.click();
+		await flush();
+		expect(name.value).toBe('Jo B');
+		expect(target.textContent).toContain('did not confirm the profile changes');
+		expect(target.textContent).not.toContain('Saved.');
+	});
+
+	it('clears old text and optional numbers without re-sending unrelated preferences', async () => {
+		const loaded = {
+			exists: true,
+			parse_error: null,
+			structured: {
+				name: 'Jo', timezone: 'UTC', starting_capital_usd: 1000,
+				preferences: { risk_appetite: 'balanced', notification_channels: ['email'] },
+			},
+			body: 'notes',
+		};
+		profileApi.getProfile.mockResolvedValueOnce(loaded);
+		let finish!: (value: unknown) => void;
+		profileApi.putProfile.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+		render(AssistantProfileBlock, {});
+		await flush();
+		const name = target.querySelector<HTMLInputElement>('input[placeholder="Your name"]')!;
+		const startingCapital = target.querySelector<HTMLInputElement>('input[type="number"]')!;
+		const riskAppetite = target.querySelector<HTMLSelectElement>('select')!;
+		for (const input of [name, startingCapital]) {
+			input.value = '';
+			input.dispatchEvent(new Event('input'));
+		}
+		riskAppetite.value = '';
+		riskAppetite.dispatchEvent(new Event('change'));
+		await flush();
+		target.querySelector<HTMLButtonElement>('[data-testid="assistant-profile-save"]')!.click();
+		await flush();
+		expect(name.matches(':disabled')).toBe(true);
+		expect(profileApi.putProfile).toHaveBeenCalledWith({
+			structured: { name: '', starting_capital_usd: null, preferences: { risk_appetite: '' } },
+		});
+		finish({ ...loaded, structured: { ...loaded.structured, name: null, starting_capital_usd: null, preferences: { risk_appetite: null } } });
+		await flush();
+		expect(name.matches(':disabled')).toBe(false);
+		expect(name.value).toBe('');
+		expect(target.textContent).toContain('Saved.');
 	});
 });

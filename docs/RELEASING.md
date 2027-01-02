@@ -65,6 +65,11 @@ PR titles become the release notes, so write them as plain sentences a user woul
 To write a release's notes by hand instead, commit `docs/release-notes/vX.Y.Z.md` (same
 `New:` / `Fixes:` / `Safety:` layout, see `v0.2.0.md`) before the release runs.
 
+When a weekly release or hotfix first requires APSW, the publisher adds a maintenance
+notice to the in-app notes and links the versioned [upgrade guide](UPGRADE.md)
+and [v1.2.0 helper](../scripts/prepare_v12_update.py) on the release page.
+Check both links in the preview, including for handwritten notes.
+
 ## Urgent hotfix
 
 Actions → Release → Run workflow → kind `hotfix`, tick `urgent`. It tags the newest main
@@ -94,7 +99,7 @@ Weekly and hotfix announcements continue to use the standard summary.
 
 The in-app updater checks the target Python requirements before fast-forwarding.
 If the running environment cannot support the target, follow the
-[maintenance procedure](UPGRADE.md) with a fresh environment. The launcher
+[maintenance procedure](UPGRADE.md). The launcher
 does not replace Python packages underneath a running backend.
 
 After the fast-forward, the launcher rechecks Python dependencies. If dashboard
@@ -103,8 +108,13 @@ stops Vite to switch directories. Preparation failures leave the running service
 alone. Inspect launcher logs and the actual checkout before retrying. The dashboard
 requires a different backend boot on the same installation, the exact target commit
 and, on Stable, its release tag. Verify account state, health and jobs separately.
-An older launcher still runs its original update logic until replaced. Use the
-maintenance procedure for the 1.0.0 migration.
+An older launcher still runs its original update logic until replaced. Include
+the [maintenance procedure](UPGRADE.md) in the release notes. Stock v1.2.0
+environments lack APSW, so their in-app update stops before the fast-forward.
+Rehearse the [one-time preparation](UPGRADE.md#prepare-a-v120-git-installation)
+on a stopped, disposable v1.2.0 checkout. Check that only the pinned APSW wheel
+was added, a second run leaves packages unchanged, and the original updater
+accepts the reviewed release. Keep the fresh installation path for other cases.
 
 Source downloads without git history (Download ZIP) get their version from
 `forven/_release_version.txt`, which git fills in when it builds the archive.
@@ -134,29 +144,29 @@ The parity check reads all six shipped BTC and ETH price files. It compares clos
 
 The dependency check fails if the frozen manifest, active dependencies, installed packages or import path still include orjson. A successful `pip check` alone only confirms consistency. Review the [security disclosure](https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/) and rerun the dependency audit on every release target. Keep the release on hold until the affected dependency paths are resolved.
 
-## 1.0.0 recovery rehearsal
+## Upgrade and rollback rehearsal
 
-Keep the 1.0.0 candidate off main until the release owner has reviewed the version, recovery evidence and rollout plan. Follow the manual major release procedure above.
-
-Run the rehearsal in a clean clone with the test dependencies and local history for v0.6.0. The script extracts both versions into temporary directories, sets private test homes and uses only synthetic records. It never starts a daemon or connects to a venue.
+Use a clean clone with the test dependencies and full release history. Run the rehearsal for each supported starting point. Each invocation extracts both versions into temporary directories, sets private test homes and uses synthetic records. It never starts a daemon or connects to a venue.
 
 ```bash
 git status --short
 git rev-parse HEAD
-python scripts/release_recovery.py
-python -m pytest -q tests/test_managed_backups.py tests/test_harden_data_ops.py
+for base in v0.6.0 v0.7.0 v1.0.0 v1.1.0 v1.2.0; do
+  python -I scripts/release_recovery.py --base "$base" || exit 1
+done
+python -m pytest -q tests/test_managed_backups.py tests/test_harden_data_ops.py tests/test_direct_backups.py
 ```
 
-The rehearsal checks both SQLite databases, a synthetic authentication file without credentials, a placeholder in the bot memory tree, and saved results and a Parquet file under external directory overrides. It verifies file preservation only for bot memory and authentication. Reconnecting a provider and querying real collections need separate validation.
+Before committing a trusted checkout, add `--working-tree` to test the pending edits. Repeat without that flag on the release commit. The script checks both workspace databases, legacy observation import, SQLite bot memory, settings, portfolio receipts, custom source and external market and result paths. The 1.x cases also exercise pending named migrations where the bulk schema version is unchanged. Authentication uses a synthetic file with no credentials. Provider access needs separate verification.
 
 The rehearsal should report five successful stages. An unexpected count, source change, settings difference, schema mismatch, integrity failure or missing phase blocks release.
 
 | Stage | Code | Expected evidence |
 | --- | --- | --- |
-| Original | v0.6.0 | 5,001 results, original workspace note, settings and custom source |
+| Original | Selected base | 5,001 results, original workspace note, settings and custom source |
 | Upgrade | Candidate | Original files verified before adding one result and editing the source, settings and note |
 | Restore | Candidate | 5,002 results and the edited files recovered from a separate snapshot |
-| Rollback | v0.6.0 | 5,001 results and the original files in a fresh directory |
+| Rollback | Selected base | 5,001 results and the original files in a fresh directory |
 | Forward | Candidate | The independent newer snapshot still contains 5,002 results and the edits |
 
 The extra record proves that newer work survives **in the separate candidate snapshot**. It is absent from the rolled-back copy. This drill does not merge databases, run a custom strategy, restore credentials or reconcile external activity.

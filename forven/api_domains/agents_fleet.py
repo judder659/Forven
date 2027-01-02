@@ -13,8 +13,8 @@ Time bases:
 - A run counts in the window by when it FINISHED. Rows are selected by the
   indexed ``created_at`` with a margin: reading ``completed_at`` across the whole
   table walks every run's output blob (about a second on 25k rows).
-- Spend comes from ``agent_spend_daily`` (UTC days), the only ledger that also
-  carries Brain cycles.
+- Spend comes from call receipts, plus legacy usage and unresolved reservations.
+  The rolling window is shared with yield. Calendar totals are UTC.
 """
 
 from __future__ import annotations
@@ -25,9 +25,12 @@ from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from forven.db import format_prefixed_id, get_db, kv_get
+from forven.agent_spend import Spend, attach_task_usage, daily_spend, summarize, utc_now, window_params
+from forven.db import format_prefixed_id, get_db, kv_get, unresolved_agent_call
 from forven.operational_privacy import log_text, log_view
-from forven.roster import LIVE_AGENTS
+from forven.research_missions.brain_missions import assignment_hold
+from forven.roster import LIVE_AGENTS, SKEPTIC_ID, is_experiment_review
+from forven.scheduler_status import SCHEDULER_FAILURE_STATUSES
 from forven.task_timeouts import REAPER_GRACE_MINUTES, resolve_agent_task_timeout_seconds
 
 WINDOWS: dict[str, int] = {"24h": 24, "7d": 24 * 7}
@@ -174,20 +177,23 @@ def _resumable_ids(conn: Any, task_ids: Iterable[int]) -> set[int]:
         chunk = ids[start:start + 400]
         keys = [f"agent_checkpoint:{task_id}" for task_id in chunk]
         rows = conn.execute(
-            "SELECT key, "
+            "SELECT t.id, t.agent_id, t.input_data, "
             "COALESCE(json_extract(value, '$.inflight'), 0) AS inflight, "
             "COALESCE(json_array_length(value, '$.messages'), 0) AS messages, "
             "json_type(value, '$.pending_handoff') AS handoff, "
-            "json_type(value, '$.data_preflight') AS preflight "
-            f"FROM kv WHERE key IN ({','.join('?' * len(keys))}) AND json_valid(value)",
+            "json_type(value, '$.data_preflight') AS preflight, "
+            "COALESCE(json_extract(value, '$.billing_preflight'), 0) AS billing "
+            "FROM kv JOIN agent_tasks t ON t.id=CAST(substr(key, instr(key, ':') + 1) AS INTEGER) "
+            f"WHERE key IN ({','.join('?' * len(keys))}) AND json_valid(value)",
             keys,
         ).fetchall()
         for row in rows:
             if row["inflight"]:
                 continue
-            present = row["messages"] > 0 or row["handoff"] not in (None, "null") or row["preflight"] not in (None, "null")
-            if present:
-                resumable.add(int(str(row["key"]).split(":", 1)[1]))
+            present = bool(row["billing"]) or row["messages"] > 0 or row["handoff"] not in (None, "null") or row["preflight"] not in (None, "null")
+            task_id = row["id"]
+            if present and not unresolved_agent_call(conn, task_id) and not assignment_hold(conn, row):
+                resumable.add(task_id)
     return resumable
 
 
@@ -240,32 +246,75 @@ def _group_problems(rows: list[Any], kind: str, resumable: set[int]) -> list[dic
     return ordered
 
 
-def _spend(conn: Any, now: datetime) -> dict[str, dict[str, float]]:
-    since = (now - timedelta(days=_SPEND_DAYS - 1)).date().isoformat()
+def _spend(conn: Any, now: datetime, window_start: datetime) -> tuple[dict, dict]:
+    """Report the displayed rolling window and retain calendar totals for older clients."""
+    since = (now - timedelta(days=_SPEND_DAYS - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    until = now + timedelta(microseconds=1)
     today = now.date().isoformat()
     week = (now - timedelta(days=6)).date().isoformat()
-    out: dict[str, dict[str, float]] = defaultdict(lambda: {"today": 0.0, "d7": 0.0, "d30": 0.0, "tokens_today": 0, "tokens_d7": 0})
-    for row in conn.execute(
-        "SELECT day, agent_id, cost_usd, input_tokens, output_tokens FROM agent_spend_daily WHERE day >= ?",
-        (since,),
-    ).fetchall():
-        entry = out[str(row["agent_id"])]
-        cost = float(row["cost_usd"] or 0.0)
-        tokens = int(row["input_tokens"] or 0) + int(row["output_tokens"] or 0)
-        entry["d30"] += cost
-        if row["day"] >= week:
-            entry["d7"] += cost
-            entry["tokens_d7"] += tokens
-        if row["day"] == today:
-            entry["today"] += cost
-            entry["tokens_today"] += tokens
-    return {agent_id: {k: (round(v, 4) if isinstance(v, float) else v) for k, v in entry.items()} for agent_id, entry in out.items()}
+    periods: dict[str, dict[str, Spend]] = defaultdict(lambda: defaultdict(Spend))
+    totals: dict[str, Spend] = defaultdict(Spend)
+    for (day, agent_id), spend in daily_spend(conn, since, until).items():
+        for key, start in (("today", today), ("d7", week), ("d30", since.date().isoformat())):
+            if day >= start:
+                periods[agent_id][key].include(spend)
+                totals[key].include(spend)
+    for agent_id, spend in summarize(daily_spend(conn, window_start, until)).items():
+        periods[agent_id]["window"] = spend
+        totals["window"].include(spend)
+
+    def describe(data: dict[str, Spend], prefix: str = "") -> dict[str, Any]:
+        details = {key: data[key].details() for key in ("today", "d7", "d30", "window")}
+        result = {f"{prefix}{key}": value["cost_usd"] for key, value in details.items()}
+        result[f"{prefix}details"] = details
+        if not prefix:
+            for key in ("today", "d7", "window"):
+                result[f"tokens_{key}"] = data[key].incoming + data[key].outgoing
+        return result
+
+    # An archived agent's charges still count against the profile budget.
+    return {agent_id: describe(rows) for agent_id, rows in periods.items()}, describe(totals, "spend_")
+
+
+def build_spend(days: int = 30, *, now: datetime | None = None) -> dict[str, Any]:
+    """Daily usage, including unlinked calls and reservations surviving a restart."""
+    current = (now or utc_now()).astimezone(timezone.utc)
+    span = max(1, min(int(days), 3650))
+    since = (current - timedelta(days=span - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    with get_db() as conn:
+        conn.execute("BEGIN")
+        usage = daily_spend(conn, since, current + timedelta(microseconds=1))
+        pending = conn.execute(
+            "SELECT id, task_id, agent_id, provider, model_id, requested_at, state, reason, "
+            "max_cost_microusd / 1000000.0 AS reserved_cost_usd FROM agent_call_reservations "
+            "WHERE state NOT IN ('settled','released') ORDER BY capped DESC, requested_at DESC LIMIT 100"
+        ).fetchall()
+
+    def describe(agent_id: str, spend: Spend) -> dict[str, Any]:
+        return {
+            "agent_id": agent_id, "tasks": spend.tasks,
+            "input_tokens": spend.incoming, "output_tokens": spend.outgoing, **spend.details(),
+        }
+
+    daily = [
+        {"day": day, "updated_at": spend.updated_at, **describe(agent_id, spend)}
+        for (day, agent_id), spend in sorted(usage.items(), reverse=True)
+    ]
+    totals = [describe(agent_id, spend) for agent_id, spend in summarize(usage).items()]
+    return {
+        "days": span, "since": _iso(since), "until": _iso(current), "daily": daily,
+        "totals": sorted(totals, key=lambda a: -(a["cost_usd"] or 0.0)),
+        "outstanding": [dict(row) for row in pending],
+    }
 
 
 def _scheduler_problems(conn: Any) -> list[dict[str, Any]]:
+    placeholders = ", ".join("?" for _ in SCHEDULER_FAILURE_STATUSES)
     rows = conn.execute(
         "SELECT id, name, command, last_status, last_error, last_run_at, running_since, next_run_at "
-        "FROM scheduler_jobs WHERE enabled = 1 AND LOWER(COALESCE(last_status, '')) = 'error'"
+        "FROM scheduler_jobs WHERE enabled = 1 "
+        f"AND LOWER(TRIM(last_status, char(9, 10, 11, 12, 13, 32))) IN ({placeholders})",
+        SCHEDULER_FAILURE_STATUSES,
     ).fetchall()
     return [
         {
@@ -291,30 +340,39 @@ def _autonomy() -> dict[str, Any] | None:
 
 
 def build_fleet(window: str = "24h", *, now: datetime | None = None) -> dict[str, Any]:
+    from forven.api_domains.tasks import fleet_task_rows
+
     window_key = window if window in WINDOWS else "24h"
     hours = WINDOWS[window_key]
-    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    current = (now or utc_now()).astimezone(timezone.utc)
     window_start = current - timedelta(hours=hours)
     bucket_seconds = hours * 3600 / BUCKETS
     select_from = (window_start - _SELECT_MARGIN).date().isoformat()
     settings = _settings()
 
     with get_db() as conn:
+        conn.execute("BEGIN")
         agent_rows = conn.execute(
             "SELECT id, name, role, model, model_id, enabled, visibility, created_at, updated_at FROM agents"
         ).fetchall()
-        open_rows = conn.execute(
-            "SELECT id, display_id, agent_id, type, title, status, created_at, started_at, strategy_id "
-            "FROM agent_tasks WHERE status IN ('pending', 'running', 'paused_manual')"
-        ).fetchall()
-        blocked_rows = conn.execute(
-            "SELECT id, display_id, agent_id, type, title, error, completed_at, strategy_id "
-            "FROM agent_tasks WHERE status = 'blocked' AND dismissed_at IS NULL"
-        ).fetchall()
-        failed_rows = conn.execute(
-            "SELECT id, display_id, agent_id, type, title, error, completed_at, strategy_id "
-            "FROM agent_tasks WHERE status IN ('failed', 'error') AND dismissed_at IS NULL"
-        ).fetchall()
+        run_rows = fleet_task_rows(conn)
+        open_rows = [r for r in run_rows if r["status"] in {
+            "pending", "running", "paused_manual", "mission_pending", "mission_running",
+        }]
+        # Count comparison history in Runs, but never put it in checkpoint
+        # resume/dismiss groups. Even an earlier attempt may gate a later one.
+        blocked_rows = [r for r in run_rows if r["status"] == "blocked"]
+        failed_rows = [r for r in run_rows if r["status"] in FAILED_STATUSES]
+        has_reviews = conn.execute(
+            "SELECT 1 FROM agent_tasks WHERE agent_id=? AND dismissed_at IS NULL LIMIT 1", (SKEPTIC_ID,),
+        ).fetchone() is not None
+
+        def legacy_task(row: Any) -> bool:
+            return (not row["linked"] and str(row["type"]).strip().lower() != "research_comparison"
+                    and not is_experiment_review(row["agent_id"], row["type"]))
+
+        legacy_blocked = [row for row in blocked_rows if legacy_task(row)]
+        legacy_failed = [row for row in failed_rows if legacy_task(row)]
         window_rows = conn.execute(
             "SELECT id, display_id, agent_id, type, title, status, started_at, completed_at, "
             "total_tokens, error, strategy_id FROM agent_tasks "
@@ -329,15 +387,16 @@ def build_fleet(window: str = "24h", *, now: datetime | None = None) -> dict[str
             "FROM tasks WHERE type = 'brain_invoke' AND created_at >= ?",
             (select_from,),
         ).fetchall()
-        resumable = _resumable_ids(conn, (row["id"] for row in blocked_rows))
-        spend = _spend(conn, current)
+        resumable = _resumable_ids(conn, (row["id"] for row in legacy_blocked))
+        spend, spend_totals = _spend(conn, current, window_start)
         scheduler = _scheduler_problems(conn)
         last_rows = {
             str(row["agent_id"]): row
             for row in conn.execute(
                 "SELECT t.id, t.display_id, t.agent_id, t.type, t.title, t.status, t.completed_at, t.error, t.strategy_id "
                 "FROM agent_tasks t JOIN (SELECT agent_id, MAX(id) AS id FROM agent_tasks "
-                "WHERE status NOT IN ('pending', 'running', 'paused_manual') GROUP BY agent_id) latest "
+                "WHERE status NOT IN ('pending', 'running', 'paused_manual', 'mission_pending', 'mission_running', "
+                "'mission_paused') GROUP BY agent_id) latest "
                 "ON latest.id = t.id"
             ).fetchall()
         }
@@ -419,14 +478,14 @@ def build_fleet(window: str = "24h", *, now: datetime | None = None) -> dict[str
         agent_id = str(row["agent_id"] or "")
         entry = open_by_agent[agent_id]
         status = str(row["status"] or "").lower()
-        if status == "running":
+        if status in {"running", "mission_running"}:
             started = _parse_ts(row["started_at"]) or _parse_ts(row["created_at"])
             limit = _timeout_seconds(str(row["type"] or ""), settings) + REAPER_GRACE_MINUTES * 60
             running = {**_task_ref(row), "started_at": _iso(started), "timeout_seconds": limit}
             entry["running"].append(running)
-            if started and (current - started).total_seconds() > limit:
+            if status == "running" and started and (current - started).total_seconds() > limit:
                 stuck.append({**running, "agent_id": agent_id})
-        elif status == "pending":
+        elif status in {"pending", "mission_pending"}:
             entry["pending"] += 1
             created = _stamp(row["created_at"])
             if created and (entry["oldest_pending_at"] is None or created < entry["oldest_pending_at"]):
@@ -434,8 +493,8 @@ def build_fleet(window: str = "24h", *, now: datetime | None = None) -> dict[str
         else:
             entry["paused_manual"] += 1
 
-    blocked_groups = _group_problems(list(blocked_rows), "blocked", resumable)
-    failed_groups = _group_problems(list(failed_rows), "failed", set())
+    blocked_groups = _group_problems(legacy_blocked, "blocked", resumable)
+    failed_groups = _group_problems(legacy_failed, "failed", set())
     blocked_by_agent: dict[str, int] = defaultdict(int)
     for row in blocked_rows:
         blocked_by_agent[str(row["agent_id"] or "")] += 1
@@ -443,6 +502,15 @@ def build_fleet(window: str = "24h", *, now: datetime | None = None) -> dict[str
     for row in failed_rows:
         failed_by_agent[str(row["agent_id"] or "")] += 1
 
+    # Counts for the Runs filters include review-only identities and exclude
+    # Brain's separate queue. Treat IDs as display values during redaction.
+    # Otherwise a valid slug like "new-token" hides its entire numeric row.
+    run_counts: dict[str, dict[str, int]] = {}
+    for key in sorted(open_by_agent.keys() | blocked_by_agent.keys() | failed_by_agent.keys()):
+        counts = run_counts.setdefault(log_view(key), {"running": 0, "blocked": 0, "failed": 0})
+        counts["running"] += len(open_by_agent.get(key, {}).get("running", []))
+        counts["blocked"] += blocked_by_agent.get(key, 0)
+        counts["failed"] += failed_by_agent.get(key, 0)
     agents: list[dict[str, Any]] = []
     for row in agent_rows:
         agent_id = str(row["id"])
@@ -511,8 +579,8 @@ def build_fleet(window: str = "24h", *, now: datetime | None = None) -> dict[str
     ]
     totals = {
         "agents": len(agents),
-        "running": sum(len(agent["running"]) for agent in agents),
-        "pending": sum(agent["pending"] for agent in agents),
+        "running": sum(counts["running"] for counts in run_counts.values()) + len(brain_running),
+        "pending": sum(entry["pending"] for entry in open_by_agent.values()) + brain_pending,
         "paused": sum(1 for agent in agents if not agent["enabled"]),
         "blocked": len(blocked_rows),
         "blocked_resumable": len(resumable),
@@ -521,16 +589,15 @@ def build_fleet(window: str = "24h", *, now: datetime | None = None) -> dict[str
         "ok": sum(agent["window"]["ok"] for agent in agents),
         "failed": sum(agent["window"]["failed"] for agent in agents),
         "tokens": sum(agent["window"]["tokens"] for agent in agents),
-        "spend_today": round(sum(float(agent["spend"]["today"]) for agent in agents), 4),
-        "spend_d7": round(sum(float(agent["spend"]["d7"]) for agent in agents), 4),
-        "spend_d30": round(sum(float(agent["spend"]["d30"]) for agent in agents), 4),
+        **spend_totals,
     }
-    return log_view({
+    fleet = log_view({
         "generated_at": _iso(current),
         "window": window_key,
         "window_start": _iso(window_start),
         "bucket_seconds": bucket_seconds,
         "agents": agents,
+        "has_reviews": has_reviews,
         "totals": totals,
         "attention": {
             "stuck": stuck,
@@ -542,6 +609,8 @@ def build_fleet(window: str = "24h", *, now: datetime | None = None) -> dict[str
         },
         "autonomy": _autonomy(),
     })
+    fleet["run_counts"] = run_counts
+    return fleet
 
 
 def _verdict_text(notes: object) -> str | None:
@@ -561,17 +630,21 @@ def build_yield(days: int = 7, *, now: datetime | None = None) -> dict[str, Any]
     through the graveyard.
     """
     span = max(1, min(int(days or 7), 90))
-    current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    current = (now or utc_now()).astimezone(timezone.utc)
     since = current - timedelta(days=span)
+    until = current + timedelta(microseconds=1)
     with get_db() as conn:
+        conn.execute("BEGIN")
+        params = window_params(conn, since, until)
         rows = conn.execute(
             "SELECT id, stage, origin_agent_id, origin_model, created_at, "
             "CASE WHEN LOWER(COALESCE(stage, '')) IN ('archived', 'rejected') "
             "THEN substr(COALESCE(notes, ''), 1, 600) ELSE '' END AS notes, "
             "substr(COALESCE(status_reason, ''), 1, 200) AS status_reason "
-            "FROM strategies WHERE created_at >= ? AND origin_agent_id IS NOT NULL "
+            "FROM strategies WHERE created_at >= :start AND created_at < :stop "
+            "AND agent_utc_stamp(created_at) >= :since AND agent_utc_stamp(created_at) < :until AND origin_agent_id IS NOT NULL "
             "AND LOWER(COALESCE(stage, '')) <> 'prebuilt' ORDER BY created_at DESC",
-            (since.isoformat(),),
+            params,
         ).fetchall()
         # One pass over gate_rejections (no strategy_id index there): a correlated
         # EXISTS per strategy took ~10 s for a week.
@@ -580,14 +653,13 @@ def build_yield(days: int = 7, *, now: datetime | None = None) -> dict[str, Any]
             for row in conn.execute("SELECT DISTINCT strategy_id FROM gate_rejections WHERE gate = 'gauntlet'").fetchall()
         }
         ideas = conn.execute(
-            "SELECT origin_agent_id, COUNT(*) AS n FROM hypotheses WHERE created_at >= ? "
+            "SELECT origin_agent_id, COUNT(*) AS n FROM hypotheses WHERE created_at >= :start AND created_at < :stop "
+            "AND agent_utc_stamp(created_at) >= :since AND agent_utc_stamp(created_at) < :until "
             "AND origin_agent_id IS NOT NULL AND deleted_at IS NULL GROUP BY origin_agent_id",
-            (since.isoformat(),),
+            params,
         ).fetchall()
-        spend_rows = conn.execute(
-            "SELECT agent_id, SUM(cost_usd) AS cost FROM agent_spend_daily WHERE day >= ? GROUP BY agent_id",
-            ((current - timedelta(days=span - 1)).date().isoformat(),),
-        ).fetchall()
+        spend = summarize(daily_spend(conn, since, until))
+    details = {agent_id: usage.details() for agent_id, usage in spend.items()}
     strategies = [
         {
             "id": row["id"],
@@ -606,7 +678,9 @@ def build_yield(days: int = 7, *, now: datetime | None = None) -> dict[str, Any]
         "since": _iso(since),
         "strategies": strategies,
         "ideas": {str(row["origin_agent_id"]): int(row["n"]) for row in ideas},
-        "spend": {str(row["agent_id"]): round(float(row["cost"] or 0.0), 4) for row in spend_rows},
+        "until": _iso(current),
+        "spend": {agent_id: values["cost_usd"] for agent_id, values in details.items()},
+        "spend_details": details,
     }
 
 
@@ -614,13 +688,16 @@ def recent_runs(limit: int = 40) -> list[dict[str, Any]]:
     """The latest finished runs across every agent, Brain cycles included."""
     cap = max(1, min(int(limit or 40), 200))
     with get_db() as conn:
+        conn.execute("BEGIN")
         rows = conn.execute(
             "SELECT id, display_id, agent_id, type, title, status, started_at, completed_at, total_tokens, "
-            "cost_usd, provider, model_id, substr(COALESCE(error, ''), 1, 300) AS error, strategy_id "
+            "cost_usd, input_tokens, output_tokens, provider, model_id, substr(COALESCE(error, ''), 1, 300) AS error, strategy_id "
             "FROM agent_tasks WHERE status NOT IN ('pending', 'running', 'paused_manual') "
             "ORDER BY id DESC LIMIT ?",
             (cap,),
         ).fetchall()
+        rows = [dict(row) for row in rows]
+        attach_task_usage(conn, rows)
         brain = conn.execute(
             "SELECT id, status, claimed_at, completed_at, substr(COALESCE(error, ''), 1, 300) AS error, "
             "CASE WHEN json_valid(payload) THEN json_extract(payload, '$.source') END AS origin, "
@@ -629,6 +706,8 @@ def recent_runs(limit: int = 40) -> list[dict[str, Any]]:
             "ORDER BY id DESC LIMIT ?",
             (cap,),
         ).fetchall()
+        brain = [{**dict(row), "id": -int(row["id"])} for row in brain]
+        attach_task_usage(conn, brain)
     runs: list[dict[str, Any]] = []
     for row in rows:
         runs.append({
@@ -640,6 +719,7 @@ def recent_runs(limit: int = 40) -> list[dict[str, Any]]:
             "completed_at": _stamp(row["completed_at"]),
             "seconds": _seconds_between(row["started_at"], row["completed_at"]),
             "tokens": int(row["total_tokens"] or 0),
+            "spend_details": row.get("spend_details"),
             "cost_usd": float(row["cost_usd"]) if row["cost_usd"] is not None else None,
             "model": "/".join(part for part in (row["provider"], row["model_id"]) if part),
             "error": row["error"] or None,
@@ -648,8 +728,8 @@ def recent_runs(limit: int = 40) -> list[dict[str, Any]]:
     for row in brain:
         response = _first_line(row["response"])
         runs.append({
-            "id": row["id"],
-            "display_id": format_prefixed_id("B", int(row["id"])),
+            "id": -row["id"],
+            "display_id": format_prefixed_id("B", -row["id"]),
             "title": f"Brain cycle · {row['origin']}" if row["origin"] else "Brain cycle",
             "type": "brain_invoke",
             "strategy_id": None,
@@ -659,9 +739,10 @@ def recent_runs(limit: int = 40) -> list[dict[str, Any]]:
             "started_at": _stamp(row["claimed_at"]),
             "completed_at": _stamp(row["completed_at"]),
             "seconds": _seconds_between(row["claimed_at"], row["completed_at"]),
-            "tokens": 0,
-            "cost_usd": None,
-            "model": "",
+            "tokens": row.get("total_tokens", 0),
+            "spend_details": row.get("spend_details"),
+            "cost_usd": row.get("cost_usd"),
+            "model": "/".join(part for part in (row.get("provider"), row.get("model_id")) if part),
             "error": row["error"] or None,
             "summary": response or None,
         })

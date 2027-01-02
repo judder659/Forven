@@ -1,8 +1,13 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
+	import AgentIcon from '../agents/AgentIcon.svelte';
+	import { decisionEvidence } from './decisionEvidence';
+	import { parseUtc, shortDateTime } from '$lib/utils/forge/time';
+	import { plural } from '$lib/utils/agentsHub/format';
 	import { page } from '$app/stores';
 	import { recallTarget } from '$lib/utils/navigationLinks';
 	import { goto } from '$app/navigation';
+	import { ApiError } from '$lib/api/core';
 	import {
 		getBrainDecisions,
 		recallSimilarSituation,
@@ -23,6 +28,8 @@
 	let error = '';
 	let applied: BrainDecisionsListQuery = { limit: PAGE_SIZE, offset: 0 };
 	let revision = 0;
+	let mounted = false;
+	let routeFilters: string | null = null;
 	$: filtered = Boolean(applied.cycleId || applied.actionType || applied.strategyId || applied.outcome || applied.hours || applied.hasTasks);
 
 	let cycleId = '';
@@ -32,6 +39,7 @@
 	let hasTasks = false;
 	let hours: number | null = null;
 
+	let advanced = false;
 	let selectedId: number | null = null;
 
 	// Recall search state
@@ -41,7 +49,15 @@
 	let recallError = '';
 	let recallResult: BrainRecallResponse | null = null;
 
+	function filterKey(searchParams: URLSearchParams) {
+		return JSON.stringify(['d_cycle', 'd_action', 'd_strategy', 'd_outcome', 'd_has_tasks', 'd_hours'].map(key => searchParams.get(key)));
+	}
+
 	function readFiltersFromUrl(searchParams: URLSearchParams) {
+		if (searchParams.get('tab') !== 'decisions') return;
+		const key = filterKey(searchParams);
+		if (key === routeFilters) return;
+		routeFilters = key;
 		cycleId = searchParams.get('d_cycle') ?? '';
 		actionType = searchParams.get('d_action') ?? '';
 		strategyId = searchParams.get('d_strategy') ?? '';
@@ -49,24 +65,27 @@
 		hasTasks = searchParams.get('d_has_tasks') === '1';
 		const rawHours = searchParams.get('d_hours');
 		hours = rawHours && /^\d+$/.test(rawHours) && Number(rawHours) > 0 && Number(rawHours) <= 8760 ? Number(rawHours) : null;
-		const sel = searchParams.get('d_id');
-		selectedId = sel && recallTarget('decisions', sel) ? Number(sel) : null;
+		advanced = Boolean(cycleId || actionType || strategyId);
+		void loadFirstPage(buildQuery());
 	}
 
-	function writeFiltersToUrl() {
+	$: if (mounted) readFiltersFromUrl($page.url.searchParams);
+
+	function writeFiltersToUrl(query: BrainDecisionsListQuery, drawerId: number | null) {
 		const url = new URL($page.url);
 		const setOrDelete = (key: string, value: string) => {
 			if (value) url.searchParams.set(key, value);
 			else url.searchParams.delete(key);
 		};
-		setOrDelete('d_cycle', cycleId);
-		setOrDelete('d_action', actionType);
-		setOrDelete('d_strategy', strategyId);
-		setOrDelete('d_outcome', outcome);
-		setOrDelete('d_has_tasks', hasTasks ? '1' : '');
-		setOrDelete('d_hours', hours != null ? String(hours) : '');
-		if (selectedId != null) url.searchParams.set('d_id', String(selectedId));
+		setOrDelete('d_cycle', query.cycleId ?? '');
+		setOrDelete('d_action', query.actionType ?? '');
+		setOrDelete('d_strategy', query.strategyId ?? '');
+		setOrDelete('d_outcome', query.outcome ?? '');
+		setOrDelete('d_has_tasks', query.hasTasks ? '1' : '');
+		setOrDelete('d_hours', query.hours != null ? String(query.hours) : '');
+		if (drawerId != null) url.searchParams.set('d_id', String(drawerId));
 		else url.searchParams.delete('d_id');
+		routeFilters = filterKey(url.searchParams);
 		goto(url.pathname + url.search, {
 			replaceState: true,
 			keepFocus: true,
@@ -74,10 +93,10 @@
 		});
 	}
 
-	function buildQuery(extraOffset = 0): BrainDecisionsListQuery {
+	function buildQuery(): BrainDecisionsListQuery {
 		const q: BrainDecisionsListQuery = {
 			limit: PAGE_SIZE,
-			offset: extraOffset
+			offset: 0
 		};
 		if (cycleId.trim()) q.cycleId = cycleId.trim();
 		if (actionType.trim()) q.actionType = actionType.trim();
@@ -88,9 +107,12 @@
 		return q;
 	}
 
-	async function loadFirstPage() {
+	async function loadFirstPage(query: BrainDecisionsListQuery) {
 		const request = ++revision;
-		applied = buildQuery(0);
+		applied = query;
+		items = [];
+		total = 0;
+		offset = 0;
 		loading = true;
 		error = '';
 		try {
@@ -102,27 +124,31 @@
 		} catch (e) {
 			if (request !== revision) return;
 			error = e instanceof Error ? e.message : String(e);
-			items = [];
-			total = 0;
-			offset = 0;
 		} finally {
 			if (request === revision) loading = false;
 		}
 	}
 
 	async function loadMore() {
-		if (loading || items.length >= total) return;
+		if (loading || offset >= total) return;
 		const request = ++revision;
 		loading = true;
 		error = '';
 		try {
 			const resp = await getBrainDecisions({ ...applied, offset });
 			if (request !== revision) return;
-			items = [...items, ...resp.items];
-			offset = items.length;
+			// A new cycle can move the page boundary between requests.
+			const loaded = new Set(items.map(item => item.id));
+			items = [...items, ...resp.items.filter(item => !loaded.has(item.id))];
+			offset = resp.items.length ? offset + resp.items.length : resp.total;
 			total = resp.total;
 		} catch (e) {
 			if (request !== revision) return;
+			if (e instanceof ApiError && [401, 403].includes(e.status)) {
+				items = [];
+				total = offset = 0;
+				recallResult = null;
+			}
 			error = e instanceof Error ? e.message : String(e);
 		} finally {
 			if (request === revision) loading = false;
@@ -130,8 +156,9 @@
 	}
 
 	function applyFilters() {
-		writeFiltersToUrl();
-		void loadFirstPage();
+		const query = buildQuery();
+		writeFiltersToUrl(query, selectedId);
+		void loadFirstPage(query);
 	}
 
 	function clearFilters() {
@@ -141,8 +168,7 @@
 		outcome = '';
 		hasTasks = false;
 		hours = null;
-		writeFiltersToUrl();
-		void loadFirstPage();
+		applyFilters();
 	}
 
 	function applyPreset(preset: 'all' | 'failed' | 'timed_out' | 'spawned' | '24h') {
@@ -188,13 +214,11 @@
 	}
 
 	function openDrawer(id: number) {
-		selectedId = id;
-		writeFiltersToUrl();
+		writeFiltersToUrl(applied, id);
 	}
 
 	function closeDrawer() {
-		selectedId = null;
-		writeFiltersToUrl();
+		writeFiltersToUrl(applied, null);
 	}
 
 	function openRecallHit(hit: BrainRecallHit) {
@@ -204,302 +228,355 @@
 		else if (hit.source === 'agent_tasks') void goto(target);
 	}
 
-	function previewSituation(value: string | null): string {
-		if (!value) return '—';
-		const max = 160;
-		return value.length > max ? `${value.slice(0, max)}…` : value;
-	}
+	const day = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
+	const clock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' });
 
-	const CHIP = 'rounded border px-1.5 py-px font-plex-cond text-[10.5px] font-medium uppercase tracking-[0.06em]';
-	const LABEL = 'flex flex-col gap-1 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3';
-	const INPUT =
-		'rounded-md border border-sc-line2 bg-sc-bg px-2.5 py-1.5 font-plex text-[13px] normal-case tracking-normal text-sc-ink outline-none placeholder:text-sc-ink4 focus:border-sc-ink4';
-	const PRIMARY =
-		'rounded-md bg-sc-ink px-3 py-1.5 text-[12px] font-medium text-sc-bg transition-colors hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40';
-	const BUTTON =
-		'rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 transition-colors hover:border-sc-ink hover:text-sc-ink disabled:cursor-not-allowed disabled:opacity-50';
-
-	function quickChipClass(active: boolean): string {
-		return active
-			? 'rounded-full border border-sc-ink bg-sc-ink/10 px-2.5 py-1 text-[11.5px] font-medium text-sc-ink transition-colors'
-			: 'rounded-full border border-sc-line2 bg-sc-panel px-2.5 py-1 text-[11.5px] text-sc-ink2 transition-colors hover:border-sc-ink hover:text-sc-ink';
-	}
-
-	const OUTCOME_LABELS: Record<string, string> = {
-		no_action: 'no action',
-		timed_out: 'timed out',
-		failed: 'failed',
-		retried: 'retried',
-		running: 'running'
-	};
-
-	function rowOutcome(row: BrainDecisionRow): string {
-		return row.outcome_display ?? row.outcome_observed ?? 'pending';
-	}
-
-	function outcomeClass(value: string | null): string {
-		switch ((value ?? '').toLowerCase()) {
-			case 'success':
-				return `${CHIP} border-[#3cc48f]/40 bg-[#3cc48f]/10 text-[#3cc48f]`;
-			case 'failure':
-			case 'failed':
-			case 'timed_out':
-				return `${CHIP} border-[#e5574f]/40 bg-[#e5574f]/10 text-[#f2956f]`;
-			case 'mixed':
-			case 'retried':
-				return `${CHIP} border-[#e7b24a]/40 bg-[#e7b24a]/10 text-[#e7b24a]`;
-			case 'no_action':
-				return `${CHIP} border-sc-line bg-transparent text-sc-ink3`;
-			default:
-				return `${CHIP} border-sc-line2 bg-sc-raise text-sc-ink2`;
+	function outcomeTone(value: string) {
+		switch (value) {
+			case 'success': return 'positive';
+			case 'failure': case 'failed': case 'timed_out': return 'negative';
+			case 'mixed': case 'retried': case 'held': return 'attention';
+			case 'running': case 'dispatched': return 'active';
+			default: return 'neutral';
 		}
 	}
 
-	function actionLabel(row: BrainDecisionRow): string {
-		const decision = row.decision as { action_type?: string } | null;
-		if (decision && typeof decision === 'object' && decision.action_type) {
-			return decision.action_type;
-		}
-		const parts: string[] = [];
-		const tasks = row.linked_task_count ?? 0;
-		if (tasks) parts.push(`${tasks} task${tasks === 1 ? '' : 's'}`);
-		if (row.action_taken) {
-			try {
-				const calls = (JSON.parse(row.action_taken) as { tool_calls?: unknown[] }).tool_calls;
-				if (Array.isArray(calls)) parts.push(`${calls.length} tool call${calls.length === 1 ? '' : 's'}`);
-			} catch {
-				parts.push('multi-action');
-			}
-		}
-		return parts.length ? parts.join(' · ') : '—';
+	function describe(row: BrainDecisionRow) {
+		const stamp = parseUtc(row.created_at);
+		const decision = row.decision as Record<string, unknown> | null;
+		const evidence = decisionEvidence(row.action_taken);
+		const research = /^research-[a-f0-9]{32}$/.test(row.cycle_id || '');
+		const source = research ? 'Research' : typeof decision?.source === 'string' ? decision.source : '';
+		const context = row.situation_summary?.trim() || '';
+		const prompt = source && context.startsWith('[' + source + '] ') ? context.slice(source.length + 3) : context;
+		const action = typeof decision?.action_type === 'string' ? decision.action_type : '';
+		const status = row.outcome_display || row.outcome_observed || 'pending';
+		const info = [
+			source.replaceAll('_', ' '),
+			action.replaceAll('_', ' '),
+			row.linked_task_count ? plural(row.linked_task_count, 'linked task') : '',
+			evidence.actions.length ? plural(evidence.actions.length, evidence.toolCalls ? 'tool call' : 'action') : '',
+		].filter(Boolean);
+		return {
+			id: row.id,
+			cycle: row.cycle_id || '#' + row.id,
+			day: stamp == null ? 'Date unavailable' : day.format(stamp),
+			time: stamp == null ? '' : clock.format(stamp),
+			status,
+			description: evidence.response || prompt || 'No summary recorded',
+			meta: info.join(' · '),
+		};
 	}
 
-	function formatTimestamp(value: string | null | undefined): string {
-		if (!value) return '—';
-		const dt = new Date(value);
-		return Number.isNaN(dt.getTime()) ? value : dt.toLocaleString();
-	}
-
-	$: hasAnyFilter = Boolean(cycleId || actionType || strategyId || outcome || hasTasks || hours != null);
+	$: rows = items.map(describe);
+	$: advancedCount = [applied.actionType, applied.cycleId, applied.strategyId].filter(Boolean).length;
+	$: drawer = $page.url.searchParams.get('d_id');
+	$: selectedId = drawer && recallTarget('decisions', drawer) ? Number(drawer) : null;
 
 	onMount(() => {
-		readFiltersFromUrl($page.url.searchParams);
-		void loadFirstPage();
+		mounted = true;
 	});
-
-	$: if (typeof window !== 'undefined') {
-		const sel = $page.url.searchParams.get('d_id');
-		const next = sel && recallTarget('decisions', sel) ? Number(sel) : null;
-		if (next !== selectedId) selectedId = next;
-	}
+	onDestroy(() => { revision++; });
 </script>
 
-<div class="flex flex-col gap-3">
-	<!-- Semantic / FTS Recall Search -->
-	<section class="rounded-md border border-sc-line bg-sc-panel p-3.5" aria-label="Brain recall search">
-		<div class="mb-2 flex flex-wrap items-baseline justify-between gap-2">
-			<h2 class="m-0 text-[13px] font-medium text-sc-ink">Search Past Decisions &amp; Tasks (Recall)</h2>
-			<span class="text-[11px] text-sc-ink3">Searches saved history. A configured recall model may use a paid AI call.</span>
-		</div>
-		<form class="flex flex-col gap-2 sm:flex-row" on:submit|preventDefault={runRecall}>
-			<input
-				type="search"
-				class={`min-w-0 flex-1 ${INPUT}`}
-				bind:value={recallQuery}
-				placeholder="Ask e.g. 'why did we pause BTC momentum' or 'timeout failures'…"
-				disabled={recallLoading}
-			/>
-			<select class={`sm:w-[130px] ${INPUT}`} bind:value={recallScope} disabled={recallLoading} aria-label="Recall scope">
-				<option value="all">All</option>
+<div class="decisions">
+	<section aria-label="Brain recall search" class="recall">
+		<header>
+			<h2><AgentIcon name="brief" size={19} />Recall decisions and tasks</h2>
+			<span id="recall-cost">Recall may use a paid model call.</span>
+		</header>
+		<form class="search" on:submit|preventDefault={runRecall}>
+			<input type="search" aria-label="Search saved decisions and tasks" placeholder="What happened the last time a strategy timed out?"
+				disabled={recallLoading} bind:value={recallQuery} />
+			<select bind:value={recallScope} disabled={recallLoading} aria-label="Recall scope">
+				<option value="all">All history</option>
 				<option value="decisions">Decisions</option>
 				<option value="tasks">Tasks</option>
 			</select>
-			<div class="flex gap-2">
-				<button type="submit" class={PRIMARY} disabled={recallLoading || !recallQuery.trim()}>
-					{recallLoading ? 'Searching…' : 'Recall'}
-				</button>
-				{#if recallResult || recallError}
-					<button type="button" class={BUTTON} on:click={clearRecall} disabled={recallLoading}>Clear</button>
-				{/if}
-			</div>
+			<button type="submit" class="primary" disabled={recallLoading || !recallQuery.trim()} aria-describedby="recall-cost">
+				{recallLoading ? 'Searching…' : 'Recall'}
+			</button>
+			{#if recallResult || recallError}
+				<button type="button" class="secondary" on:click={clearRecall} disabled={recallLoading}>Clear</button>
+			{/if}
 		</form>
 
 		{#if recallError}
-			<div class="mt-2.5 rounded-md border border-[#e5574f]/40 bg-[#e5574f]/10 px-3 py-2 text-[12.5px] text-[#f2956f]" role="alert">
-				{recallError}
-			</div>
-		{:else if recallResult && recallResult.ok}
-			<div class="mt-3 flex flex-col gap-2.5 border-t border-sc-line pt-3">
-				{#if recallResult.summary}
-					<div class="rounded-md border border-sc-line bg-sc-panel2 px-3 py-2 text-[12.5px] leading-relaxed text-sc-ink">
-						{recallResult.summary}
-					</div>
-				{/if}
-				<div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-sc-ink3">
-					<span>{recallResult.hits.length} matching {recallResult.hits.length === 1 ? 'hit' : 'hits'}</span>
-					<span>
-						{#if recallResult.aux_model}{recallResult.aux_model} · {/if}{recallResult.latency_ms}ms
-					</span>
+			<p class="notice" role="alert">{recallError}</p>
+		{:else if recallResult?.ok}
+			<div class="matches">
+				{#if recallResult.summary}<p class="answer">{recallResult.summary}</p>{/if}
+				<div class="result-count" role="status">
+					<span>{plural(recallResult.hits.length, 'match', 'matches')} for “{recallResult.query}”</span>
+					<span>{#if recallResult.aux_model}{recallResult.aux_model} · {/if}{recallResult.latency_ms}ms</span>
 				</div>
-				{#if recallResult.hits.length === 0}
-					<p class="m-0 text-[12.5px] text-sc-ink3">No matching decisions or tasks found for that query.</p>
+				{#each recallResult.hits as hit (hit.source + ':' + hit.id)}
+					<button type="button" class="match" on:click={() => openRecallHit(hit)}>
+						<span class="reference">{hit.source === 'brain_decisions' ? 'Decision' : 'Task'} #{hit.id}</span>
+						{#if hit.outcome}
+							<span class="outcome" data-tone={outcomeTone(hit.outcome)}>{hit.outcome.replaceAll('_', ' ')}</span>
+						{/if}
+						<span>Score {hit.score.toFixed(2)}</span>
+						<time>{shortDateTime(hit.created_at)}</time>
+						<span class="excerpt">{hit.snippet || hit.situation || 'Open record'}</span>
+					</button>
 				{:else}
-					<ul class="m-0 flex list-none flex-col gap-1.5 p-0">
-						{#each recallResult.hits as hit (`${hit.source}:${hit.id}`)}
-							<li>
-								<button
-									type="button"
-									class="flex w-full flex-col gap-1 rounded-md border border-sc-line bg-sc-panel2 px-3 py-2 text-left transition-colors hover:border-sc-line2 hover:bg-sc-hover"
-									on:click={() => openRecallHit(hit)}
-								>
-									<div class="flex flex-wrap items-center gap-2 text-[11.5px]">
-										<span class={`${CHIP} border-sc-line2 bg-sc-raise text-sc-ink2`}>
-											{hit.source === 'brain_decisions' ? `Decision #${hit.id}` : `Task #${hit.id}`}
-										</span>
-										{#if hit.outcome}
-											<span class={outcomeClass(hit.outcome)}>{OUTCOME_LABELS[hit.outcome] ?? hit.outcome}</span>
-										{/if}
-										<span class="font-plex-mono text-[11px] text-sc-ink3">score {hit.score.toFixed(2)}</span>
-										<span class="text-[11px] text-sc-ink3 sm:ml-auto">{formatTimestamp(hit.created_at)}</span>
-									</div>
-									<p class="m-0 break-words text-[12.5px] leading-snug text-sc-ink2">
-										{hit.snippet || hit.situation || '—'}
-									</p>
-								</button>
-							</li>
-						{/each}
-					</ul>
-				{/if}
+					<p>No matching decisions or tasks found for that query.</p>
+				{/each}
 			</div>
 		{/if}
 	</section>
 
-	<!-- Quick Filter Chips -->
-	<div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Quick decision filters">
-		<button type="button" class={quickChipClass(!hasAnyFilter)} on:click={() => applyPreset('all')}>
-			All
-		</button>
-		<button type="button" class={quickChipClass(outcome === 'failed')} on:click={() => applyPreset('failed')}>
-			Failed
-		</button>
-		<button type="button" class={quickChipClass(outcome === 'timed_out')} on:click={() => applyPreset('timed_out')}>
-			Timed out
-		</button>
-		<button type="button" class={quickChipClass(hasTasks)} on:click={() => applyPreset('spawned')}>
-			Spawned tasks
-		</button>
-		<button type="button" class={quickChipClass(hours === 24)} on:click={() => applyPreset('24h')}>
-			Last 24h
-		</button>
-	</div>
-
-	<!-- Structured Filter Form (Enter submits) -->
-	<form
-		class="grid grid-cols-1 items-end gap-3 rounded-md border border-sc-line bg-sc-panel p-3.5 sm:grid-cols-2 lg:grid-cols-[repeat(4,minmax(0,1fr))_auto]"
-		on:submit|preventDefault={applyFilters}
-	>
-		<label class={LABEL}>
-			<span>Cycle ID</span>
-			<input
-				type="text"
-				class={INPUT}
-				bind:value={cycleId}
-				placeholder="e.g. B0142"
-			/>
-		</label>
-		<label class={LABEL}>
-			<span>Action type</span>
-			<input
-				type="text"
-				class={INPUT}
-				bind:value={actionType}
-				placeholder="research, backtest, paper, …"
-			/>
-		</label>
-		<label class={LABEL}>
-			<span>Strategy ID</span>
-			<input
-				type="text"
-				class={INPUT}
-				bind:value={strategyId}
-				placeholder="e.g. S00123"
-			/>
-		</label>
-		<label class={LABEL}>
-			<span>Outcome</span>
-			<select class={INPUT} bind:value={outcome} on:change={(event) => { outcome = event.currentTarget.value; applyFilters(); }}>
-				<option value="">All</option>
-				<option value="success">Success</option>
-				<option value="failure">Failure</option>
-				<option value="mixed">Mixed</option>
-				<option value="no_action">No action</option>
-				<option value="timed_out">Timed out</option>
-				<option value="failed">Failed</option>
-				<option value="running">Running</option>
-				<option value="retried">Retried</option>
-				<option value="pending">Pending</option>
-			</select>
-		</label>
-		<div class="flex gap-2">
-			<button type="submit" class={PRIMARY} disabled={loading}>
-				Apply
+	<section class="history" aria-label="Decision history">
+		<header>
+			<h2>Decision history</h2>
+			<span role="status">
+				{#if loading && !items.length}Loading decisions…
+				{:else if items.length || !error}{items.length} of {total} decisions{/if}
+			</span>
+			<button type="button" class="refresh" disabled={loading} on:click={() => loadFirstPage(applied)}>
+				<AgentIcon name="refresh" size={15} /> Refresh
 			</button>
-			<button type="button" class={BUTTON} on:click={clearFilters} disabled={loading || !hasAnyFilter}>Clear</button>
-		</div>
-	</form>
-
-	{#if error}
-		<div class="rounded-md border border-[#e5574f]/40 bg-[#e5574f]/10 px-3 py-2 text-[12.5px] text-[#f2956f]" role="alert">
-			<strong class="font-medium">Failed to load decisions:</strong>
-			{error}
-			<button class="ml-2 underline transition-colors hover:text-sc-ink" type="button" on:click={() => items.length ? loadMore() : loadFirstPage()}>Retry</button>
-		</div>
-	{/if}
-
-	{#if loading && items.length === 0}
-		<div class="rounded-md border border-dashed border-sc-line p-4 text-center text-[13px] text-sc-ink3">Loading decisions…</div>
-	{:else if items.length === 0 && !error}
-		<div class="rounded-md border border-dashed border-sc-line p-4 text-center text-[13px] text-sc-ink3">
-			{#if filtered}
-				No decisions match these filters. <button class="underline" type="button" on:click={clearFilters}>Clear filters</button>
-			{:else}
-				No decisions yet. They appear here after the Brain's next cycle.
-			{/if}
-		</div>
-	{:else}
-		<div class="text-[12px] text-sc-ink3">{items.length} of {total} decisions</div>
-		<ul class="m-0 flex list-none flex-col gap-2 p-0">
-			{#each items as row (row.id)}
-				<li>
-					<button
-						type="button"
-						class="flex w-full flex-col gap-2 rounded-md border border-sc-line bg-sc-panel px-3.5 py-3 text-left text-sc-ink transition-colors hover:border-sc-line2 hover:bg-sc-hover"
-						on:click={() => openDrawer(row.id)}
-					>
-						<div class="flex w-full flex-wrap items-center gap-2 text-[12px]">
-							<span class="break-all font-plex-mono text-sc-ink">{row.cycle_id ?? `#${row.id}`}</span>
-							<span class={`${CHIP} border-sc-line2 bg-sc-raise text-sc-ink2`}>{actionLabel(row)}</span>
-							<span class={outcomeClass(rowOutcome(row))}>
-								{OUTCOME_LABELS[rowOutcome(row)] ?? rowOutcome(row)}
-							</span>
-							<span class="text-[11.5px] text-sc-ink3 sm:ml-auto">{formatTimestamp(row.created_at)}</span>
-						</div>
-						<div class="break-words text-[13px] leading-snug text-sc-ink2">{previewSituation(row.situation_summary)}</div>
-					</button>
-				</li>
-			{/each}
-		</ul>
-
-		{#if items.length < total}
-			<div class="flex justify-center py-2">
-				<button type="button" class={BUTTON} on:click={loadMore} disabled={loading}>
-					{loading ? 'Loading…' : `Load more (${total - items.length} remaining)`}
+		</header>
+		<div class="controls">
+			<div class="presets" role="group" aria-label="Quick decision filters">
+				<button type="button" aria-pressed={!filtered} on:click={() => applyPreset('all')}>All</button>
+				<button type="button" aria-pressed={hours === 24} on:click={() => applyPreset('24h')}>Last 24h</button>
+				<button type="button" aria-pressed={hasTasks} on:click={() => applyPreset('spawned')}>Spawned tasks</button>
+				<button type="button" aria-pressed={outcome === 'failed'} on:click={() => applyPreset('failed')}>Failed</button>
+				<button type="button" aria-pressed={outcome === 'timed_out'} on:click={() => applyPreset('timed_out')}>Timed out</button>
+			</div>
+			<div class="tools">
+				<select aria-label="Outcome" bind:value={outcome} on:change={(event) => { outcome = event.currentTarget.value; applyFilters(); }}>
+					<option value="">All outcomes</option>
+					<option value="success">Success</option>
+					<option value="failure">Failure</option>
+					<option value="mixed">Mixed</option>
+					<option value="no_action">No action</option>
+					<option value="timed_out">Timed out</option>
+					<option value="failed">Failed</option>
+					<option value="running">Running</option>
+					<option value="retried">Retried</option>
+					<option value="pending">Pending</option>
+					<optgroup label="Research status">
+						<option value="accepted">Accepted</option>
+						<option value="rejected">Rejected</option>
+						<option value="expired">Expired</option>
+						<option value="dispatched">Dispatched</option>
+						<option value="held">Held</option>
+						<option value="completed">Completed</option>
+						<option value="stopped">Stopped</option>
+					</optgroup>
+				</select>
+				<button type="button" class="secondary" aria-expanded={advanced} aria-controls="decision-filters" on:click={() => advanced = !advanced}>
+					<AgentIcon name="setup" />Filters{#if advancedCount} ({advancedCount}){/if}
 				</button>
 			</div>
+		</div>
+		{#if hours && hours !== 24}<p class="range">Last {plural(hours, 'hour')} · <button type="button" on:click={clearFilters}>Clear filters</button></p>{/if}
+		<form id="decision-filters" hidden={!advanced} on:submit|preventDefault={applyFilters}>
+			<label>
+				Cycle ID
+				<input type="text" bind:value={cycleId} placeholder="e.g. B0142" />
+			</label>
+			<label>
+				Linked task type
+				<input type="text" bind:value={actionType} placeholder="e.g. generate_strategies" />
+			</label>
+			<label>
+				Strategy ID
+				<input type="text" bind:value={strategyId} placeholder="e.g. S00123" />
+			</label>
+			<div class="tools">
+				<button type="submit" class="primary" disabled={loading}>Apply</button>
+				<button type="button" class="secondary" on:click={clearFilters} disabled={loading || (!filtered && !cycleId && !strategyId && !actionType)}>Clear</button>
+			</div>
+		</form>
+
+		{#if error}
+			<p class="notice" role="alert">
+				{error}
+				<button type="button" on:click={() => items.length ? loadMore() : loadFirstPage(applied)}>Retry</button>
+			</p>
 		{/if}
-	{/if}
+
+		{#if !loading && !items.length && !error}
+			<p class="empty">
+				{#if filtered}
+					No decisions match these filters. <button type="button" on:click={clearFilters}>Clear filters</button>
+				{:else}
+					No decisions yet. They appear here after the Brain's next cycle.
+				{/if}
+			</p>
+		{:else if items.length}
+			<ol>
+				{#each rows as row, i (row.id)}
+					<li>
+						{#if rows[i - 1]?.day !== row.day}
+							<h3>{row.day}</h3>
+						{/if}
+						<button type="button" class="entry" aria-haspopup="dialog" aria-expanded={selectedId === row.id} on:click={() => openDrawer(row.id)}>
+							<span class="stamp">
+								<span class="reference" title={row.cycle}>{row.cycle}</span>
+								<time>{row.time}</time>
+							</span>
+							<span class="what">
+								<span class="excerpt">{row.description}</span>
+								{#if row.meta}<span class="meta">{row.meta}</span>{/if}
+							</span>
+							<span class="outcome" data-tone={outcomeTone(row.status)}>{row.status.replaceAll('_', ' ')}</span>
+							<AgentIcon name="chevron" size={15} />
+						</button>
+					</li>
+				{/each}
+			</ol>
+			{#if offset < total && !error}
+				<footer>
+					<button type="button" class="secondary" on:click={loadMore} disabled={loading}>
+						{loading ? 'Loading…' : 'Load more (' + (total - offset) + ' remaining)'}
+					</button>
+				</footer>
+			{/if}
+		{/if}
+	</section>
 </div>
 
 {#if selectedId != null}
-	<BrainDecisionDetailDrawer decisionId={selectedId} onClose={closeDrawer} />
+	<BrainDecisionDetailDrawer decisionId={selectedId} onClose={closeDrawer} returnTo={$page.url.pathname + $page.url.search} />
 {/if}
+
+<style>
+	.decisions {
+		--edge: #253146;
+		--accent: #8dbfff;
+		--ink: #e9f1fe;
+		--pad: clamp(13px, 1.8vw, 20px);
+		display: grid;
+		grid-template-columns: minmax(0,1fr);
+		gap: 16px;
+		font-size: 13px;
+		font-variant-numeric: tabular-nums;
+		color: #a4b5cc;
+		line-height: 1.5;
+		overflow-wrap: anywhere;
+	}
+	section {
+		container-type: inline-size;
+		min-width: 0;
+		background: #101824;
+		border: 1px solid var(--edge);
+		border-radius: 14px;
+	}
+	header, h2, form:not([hidden]), .controls, .presets, .tools, .match, .result-count, .refresh, .secondary {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 8px;
+	}
+	header { padding: 16px var(--pad) 0; font-size: 12px; gap: 5px 12px; }
+	h2 { font-size: 16px; font-weight: 600; color: var(--ink); letter-spacing: -.015em; }
+	h2 :global(svg), .refresh, .notice button, .empty button, .range button { color: var(--accent); }
+	.refresh { margin-left: auto; font-size: 13px; gap: 6px; }
+	.refresh:hover, .notice button:hover, .empty button:hover, .range button:hover { text-decoration: underline; }
+	input, select, .primary, .secondary, .presets button {
+		border: 1px solid #2b3b53;
+		background: #0c1420;
+		color: var(--ink);
+		border-radius: 8px;
+		min-height: 36px;
+		min-width: 0;
+		padding: 7px 11px;
+		font-size: 13px;
+	}
+	input { width: 100%; }
+	input::placeholder { color: #869ab6; }
+	select { cursor: pointer; padding-right: 6px; }
+	.primary, .secondary, .presets button { font-weight: 500; }
+	.primary { background: var(--accent); border-color: var(--accent); color: #081321; }
+	.primary:hover:enabled { background: #b0d3ff; }
+	.secondary { color: #c5d6ee; background: #162132; justify-content: center; gap: 6px; }
+	.secondary:hover:enabled, .presets button:hover { background: #1c304b; color: var(--ink); }
+	:disabled { opacity: .55; cursor: not-allowed; }
+	:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+	.search, .controls { padding: 13px var(--pad) 16px; }
+	.search input { flex: 1 1 320px; }
+	.recall header, .controls, .result-count { justify-content: space-between; }
+	.matches, .notice, .range { padding: 0 var(--pad) 14px; }
+	.matches { padding-top: 12px; border-top: 1px solid var(--edge); }
+	.answer { white-space: pre-wrap; color: var(--ink); font-size: 14px; }
+	.result-count { margin: 6px 0 10px; }
+	.match { width: 100%; padding: 12px 0; border-top: 1px solid var(--edge); text-align: left; font-size: 12px; }
+	.match time { margin-left: auto; }
+	.match .excerpt { flex-basis: 100%; }
+	.controls { gap: 10px; }
+	.presets { gap: 6px; }
+	.presets button { color: #b7c9e1; background: transparent; border-color: transparent; }
+	.presets button[aria-pressed=true], .secondary[aria-expanded=true] {
+		background: #1b304d;
+		color: #a8cfff;
+		border-color: #305177;
+	}
+	#decision-filters { align-items: end; gap: 12px; padding: 0 var(--pad) 16px; }
+	label { display: grid; min-width: 0; gap: 5px; flex: 1 1 165px; }
+	.notice { color: #ffb6b8; }
+	.empty, footer { padding: 22px var(--pad); border-top: 1px solid var(--edge); text-align: center; }
+	footer button { margin: auto; }
+	h3 { background: #0d1521; border-top: 1px solid var(--edge); padding: 8px var(--pad); font-size: 12px; color: #b7c9e1; font-weight: 500; }
+	.entry {
+		display: grid;
+		grid-template-columns: 98px minmax(0,1fr) 105px auto;
+		gap: 14px;
+		align-items: center;
+		width: 100%;
+		text-align: left;
+		border-top: 1px solid var(--edge);
+		padding: 14px var(--pad);
+	}
+	.entry:hover, .entry[aria-expanded=true] { background: #162338; }
+	.entry:focus-visible { outline-offset: -2px; }
+	li:last-child .entry { border-radius: 0 0 14px 14px; }
+	.stamp, .what { min-width: 0; display: grid; gap: 4px; font-size: 12px; }
+	.reference { font-size: 13px; color: var(--accent); font-weight: 500; }
+	.stamp .reference { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+	.excerpt {
+		display: -webkit-box;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+		overflow: hidden;
+		color: var(--ink);
+		font-size: 14px;
+	}
+	.entry:hover .excerpt, .match:hover .excerpt { color: #afd4ff; }
+	.meta::first-letter, .outcome::first-letter { text-transform: uppercase; }
+	.outcome {
+		justify-self: end;
+		padding: 3px 9px;
+		background: color-mix(in srgb, currentColor 10%, transparent);
+		border-radius: 7px;
+		font-size: 12px;
+		font-weight: 500;
+		color: #b5c5dc;
+	}
+	[data-tone=positive] { color: #5cdebe; }
+	[data-tone=attention] { color: #ffbd79; }
+	[data-tone=negative] { color: #ff9da5; }
+	[data-tone=active] { color: var(--accent); }
+	@container (max-width: 715px) {
+		.search input { flex-basis: 100%; }
+		.search select { flex: 1; }
+		.presets button { font-size: 12px; padding: 6px 8px; }
+		.tools { width: 100%; }
+		.tools > * { flex: 1; }
+		.entry { grid-template-columns: minmax(0,1fr) auto auto; gap: 8px; }
+		.stamp { display: flex; align-items: baseline; gap: 8px; }
+		.what { grid-column: 1 / -1; grid-row: 2; }
+		.excerpt { -webkit-line-clamp: 3; line-clamp: 3; }
+		.outcome { max-width: 110px; }
+	}
+	@container (max-width: 420px) {
+		.history header > span { flex-basis: 100%; order: 1; }
+		.presets { gap: 3px; }
+		.match time { margin-left: 0; }
+	}
+</style>

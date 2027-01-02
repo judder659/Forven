@@ -1,0 +1,152 @@
+[
+  {
+    "id": "01",
+    "observed": "Move the stop Paper: The simulated stop changes. Strategy S00001 · Trend following Position Paper · Long 2 BTC Stop 97.000 → 98.000 Estimated P&L at stop +$4.00 → +$6.00 Estimate basis Includes costs already in paper P&L. Excludes exit fees and slippage. Cancel Move stop",
+    "reproduced": false
+  },
+  {
+    "id": "02a",
+    "observed": "Arrow Down on Dashboard link. BTC → BTC",
+    "reproduced": false
+  },
+  {
+    "id": "02b",
+    "observed": "Shift+Tab focused INPUT. In dialog true. Open after Escape false",
+    "reproduced": false
+  },
+  {
+    "id": "03",
+    "observed": "100 page rows, 100 selected",
+    "reproduced": false
+  },
+  {
+    "id": "04a",
+    "observed": "Blocked row can resume under failed filter = false",
+    "reproduced": false
+  },
+  {
+    "id": "04b",
+    "observed": "Intercepted resume requests after one click = 0",
+    "reproduced": false
+  },
+  {
+    "id": "05",
+    "observed": "Fleet reports 1 armed bot. Header Daemon off testnet · 1 bot Counts disagree · Review exposure Markets Manual EMERGENCY HALT 2",
+    "reproduced": false
+  },
+  {
+    "id": "06",
+    "observed": "Risk says live account halts pause paper trading = false",
+    "reproduced": false
+  },
+  {
+    "id": "07",
+    "observed": "Journal 503. Scanner schedule unverified / No scanner check recorded yet. / Refusal history unverified / Journal unavailable. / Retry journal",
+    "reproduced": false
+  },
+  {
+    "id": "08",
+    "observed": "Alert width / text 332/332 px, expand controls 1",
+    "reproduced": false
+  },
+  {
+    "id": "09",
+    "observed": "Inline error messages after simulated setup 503 = 1",
+    "reproduced": false
+  },
+  {
+    "id": "11a",
+    "observed": "[{\"symbol\":\"BTC-USDT\",\"timeframe\":\"4h\",\"venue\":\"okx:perp\",\"history\":{\"mode\":\"all\"}}]",
+    "reproduced": false
+  },
+  {
+    "id": "11b",
+    "observed": "Returned to S00102 on page two. Still selected = false",
+    "reproduced": false
+  },
+  {
+    "id": "12",
+    "observed": "Restored draft = true, distinct submission IDs = 1",
+    "reproduced": false
+  },
+  {
+    "id": "13",
+    "observed": "Paper link right edge 163 px on a 390 px screen",
+    "reproduced": false
+  },
+  {
+    "id": "16a",
+    "observed": "Review → Review needed, configuration hold → Check settings, pass and fail controls correct",
+    "reproduced": false
+  },
+  {
+    "id": "16b",
+    "observed": "0 of 5 run. missing → Mixed backtest / Profitable out of sample, but 0 of 5 checks have current results. | errored → Mixed backtest / Profitable out of sample, but 0 of 5 checks have current results. | unavailable → Mixed backtest / Profitable out of sample, but 0 of 5 checks have current results.",
+    "reproduced": false
+  },
+  {
+    "id": "17a",
+    "observed": "Health popover Diagnostics link covered = false",
+    "reproduced": false
+  },
+  {
+    "id": "17b",
+    "observed": "Covered buttons — Save all false, Revert all false",
+    "reproduced": false
+  },
+  {
+    "id": "17c",
+    "observed": "Initial Mute opacity 1, intercepted mute request = false",
+    "reproduced": false
+  },
+  {
+    "id": "18a",
+    "observed": "UTC preview succeeded, New York preview returned 503, Import enabled = false",
+    "reproduced": false
+  },
+  {
+    "id": "18b",
+    "observed": "4h blocked, “Review disabled”, intercepted []",
+    "reproduced": false
+  },
+  {
+    "id": "19a",
+    "observed": "Where your risk is  Share of loss under stress  Exchange exposure unknown  No stress breakdown available  0 open strategy positions View positions",
+    "reproduced": false
+  },
+  {
+    "id": "19b",
+    "observed": "Where your risk is Projected loss under stress · $11.45  Share of loss under stress  Net zero at exchange · Strategy positions remain open  BTC $11.45 100% of risk 2 open strategy positions View positions",
+    "reproduced": false
+  },
+  {
+    "id": "20a",
+    "observed": "Opened BTC v1, browsed ETH v2, intercepted BTC overwrite with expected_version=1",
+    "reproduced": false
+  },
+  {
+    "id": "20b",
+    "observed": "ETH preview failed, BTC +12.3% still visible = false, earlier result identified = false",
+    "reproduced": false
+  },
+  {
+    "id": "21a",
+    "observed": "Save all sent grid off. Coverage edited from 50 to 70, submitted = false, leave prompt = true, displayed = 70.",
+    "reproduced": false
+  },
+  {
+    "id": "21b",
+    "observed": "Cleared 50. Displayed blank, submitted no value (0 disables the check).",
+    "reproduced": false
+  },
+  {
+    "id": "21c",
+    "observed": "Inbox returned 503. Error visible alongside “No actionable notifications” = false.",
+    "reproduced": false
+  },
+  {
+    "id": "21d",
+    "observed": "[{\"candidate_min_feed_coverage_pct\":70},{\"auto_search_grid\":false}]",
+    "reproduced": false
+  }
+]

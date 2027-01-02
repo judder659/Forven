@@ -189,7 +189,9 @@ def check_series_quality(
         return QualityVerdict(False, [f"error: quality gate failed: {exc}"], {"symbol": symbol, "timeframe": timeframe})
 
 
-def dataset_fingerprint(symbol: str, timeframe: str, *, as_of: object | None = None) -> dict[str, Any]:
+def dataset_fingerprint(
+    symbol: str, timeframe: str, *, as_of: object | None = None, stored_symbol: str | None = None,
+) -> dict[str, Any]:
     """Compact identity of the data a verdict is computed on.
 
     Stamped into backtest result configs as ``data_identity`` so 'this PASS was
@@ -198,7 +200,9 @@ def dataset_fingerprint(symbol: str, timeframe: str, *, as_of: object | None = N
     by operators. A strategy's asset ("BTC", "BTC/USDT") resolves to the stored
     canonical pair ("BTC-USDT") first — the bare base used to resolve an
     ``ohlcv/BTC/`` path that does not exist, leaving 81% of identities empty.
-    Cheap: footer reads + one file hash. Never raises."""
+    A loader that selected a legacy fallback supplies the actual stored
+    symbol so its fingerprint names the same file. Cheap: footer reads +
+    one file hash. Never raises."""
     from forven.data import (
         _footer_bounds,
         compute_checksum,
@@ -210,7 +214,7 @@ def dataset_fingerprint(symbol: str, timeframe: str, *, as_of: object | None = N
     )
     from forven.dataeng.coverage import canonical_market_symbol
 
-    symbol = symbol_to_fs(canonical_market_symbol(symbol) or str(symbol or ""))
+    symbol = symbol_to_fs(stored_symbol or canonical_market_symbol(symbol) or str(symbol or ""))
     out: dict[str, Any] = {
         "symbol": str(symbol),
         "timeframe": str(timeframe),

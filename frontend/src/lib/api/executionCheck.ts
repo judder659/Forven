@@ -75,6 +75,7 @@ export interface ExecutionCheck {
 	restore_review_id?: string | null;
 	restore_block?: string | null;
 	candidate_block?: string | null;
+	pool_review?: boolean;
 	paper_revalidation?: PaperRevalidation | null;
 	strategy_id: string;
 	stage: string;

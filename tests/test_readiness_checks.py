@@ -1,4 +1,4 @@
-"""Readiness review follow-ups: DSR gate + research holdout on, paper->live gate reported."""
+"""Readiness defaults, historical startup migrations and the reported paper-to-live gate."""
 
 from __future__ import annotations
 
@@ -28,8 +28,8 @@ def _stored_dsr_gate():
 
 
 @pytest.mark.dsr_gate_default
-def test_defaults_are_on():
-    assert policy.DEFAULT_PIPELINE_CONFIG["robustness_thresholds"]["deflated_sharpe_gate_enabled"] is True
+def test_defaults_rank_by_dsr_and_seal_research_history() -> None:
+    assert policy.DEFAULT_PIPELINE_CONFIG["robustness_thresholds"]["deflated_sharpe_gate_enabled"] is False
     assert research_holdout.DEFAULTS["enabled"] is True
     assert research_holdout.normalize_settings(None)["enabled"] is True
 
@@ -296,3 +296,39 @@ def test_dsr_scopes_reach_a_config_without_them_through_the_loader(forven_db):
 def test_dsr_scope_migration_tolerates_no_stored_config(forven_db):
     summary = _apply_dsr_scopes()
     assert summary == {"first_run": True, "added": []}
+
+
+@pytest.mark.dsr_gate_default
+@pytest.mark.gate_plan_defaults
+@pytest.mark.parametrize("profile, confidence, demote, allowance", [
+    ("new", False, False, 5), ("partial", False, False, 5), ("unmigrated", True, False, 3),
+    ("saved_off", False, False, 3), ("saved_on", True, True, 3),
+])
+def test_current_readiness_settings_across_two_startups(
+    forven_db: object, profile: str, confidence: bool, demote: bool, allowance: int,
+) -> None:
+    from forven.routers.probation import read_probation_automation
+
+    if profile == "partial":
+        kv_set("forven:pipeline_thresholds", {"robustness_thresholds": {"min_deflated_sharpe": .95}})
+        kv_set(probation.AUTOMATION_KV_KEY, {"auto_entry": False})
+    elif profile != "new":
+        if profile != "unmigrated":
+            kv_set(READINESS_CHECKS_MIGRATION_KEY, {"applied_at": "2026-10-02"})
+        kv_set("forven:pipeline_thresholds", {
+            "robustness_thresholds": {"deflated_sharpe_gate_enabled": profile == "saved_on"},
+        })
+        kv_set(probation.AUTOMATION_KV_KEY, {"auto_demote": profile == "saved_on"})
+        kv_set("forven:settings", {"research_settings": {"research_holdout": {"max_family_shots": 3}}})
+    for _ in range(2):
+        apply_readiness_checks()
+        limits = policy.load_pipeline_config()["robustness_thresholds"]
+        assert limits["deflated_sharpe_gate_enabled"] is confidence
+        if profile == "partial":
+            assert limits["min_deflated_sharpe"] == .95
+        switches = read_probation_automation()
+        assert switches["auto_demote"] is demote
+        assert not switches["auto_entry"] and not switches["auto_graduate"]
+        assert research_holdout.normalize_settings(_stored_holdout())["max_family_shots"] == allowance
+        with get_db() as conn:
+            assert not conn.execute("SELECT 1 FROM backtest_results WHERE result_type='holdout'").fetchone()

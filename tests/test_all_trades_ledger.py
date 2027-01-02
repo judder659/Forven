@@ -27,6 +27,7 @@ def _insert_trade(
     pnl_usd: float | None = None,
     minutes: int = 0,
 ):
+    # The arithmetic fixture records zero paid fees and funding explicitly.
     opened = (_BASE + timedelta(minutes=minutes)).isoformat()
     closed = (_BASE + timedelta(minutes=minutes + 30)).isoformat() if status == "CLOSED" else None
     with get_db() as conn:
@@ -34,8 +35,8 @@ def _insert_trade(
             """
             INSERT INTO trades
             (id, strategy, strategy_id, asset, symbol, direction, entry_price, fill_entry_price,
-             size, leverage, status, execution_type, pnl, pnl_usd, opened_at, closed_at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             size, leverage, status, execution_type, pnl, pnl_usd, opened_at, closed_at, created_at, fees_pct, signal_data)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '{"funding_usd":0}')
             """,
             (
                 trade_id, strategy, strategy, asset, f"{asset}-USD", direction,

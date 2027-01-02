@@ -150,3 +150,67 @@ for (const viewport of [{ width: 1440, height: 960 }, { width: 390, height: 844 
 		}
 	});
 }
+
+test('reviews an exit on a disabled mirror without enabling entries on mobile', async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	const account = { account_id: 'fixture-1234', attempt_id: 'attempt-1' };
+	const sent: unknown[] = [];
+	const problems: string[] = [];
+	page.on('pageerror', error => problems.push(error.message));
+	let settled = false;
+	// Only this intercepted, reviewed exit is expected. No write reaches a backend.
+	await page.route(url => url.pathname.startsWith('/api/'), async route => {
+		const request = route.request();
+		const { pathname } = new URL(request.url());
+		if (request.method() === 'GET') {
+			if (!pathname.startsWith('/api/propr/')) return route.continue();
+			if (pathname === '/api/propr/status') return route.fulfill({ json: status });
+			if (pathname === '/api/propr/mirror') return route.fulfill({ json: {
+				...mirror, ...account, revision: 'roster-1', has_outstanding: !settled,
+				state: settled ? {} : { open1: {
+					...account, asset: 'BTC', status: 'open', quantity: 0.025,
+					protection_warning: 'The venue stop is no longer active. Check protection at Propr.'
+				} }
+			} });
+			if (pathname === '/api/propr/overview') return route.fulfill({ json: {
+				...overview, status: { ...overview.status, ...account }, attempts: [], orders: [], trades: [], errors: {},
+				positions: settled ? [] : overview.positions
+			} });
+			if (pathname === '/api/propr/scorecard') return route.fulfill({ json: { ...card, ...account, ledger_errors: {} } });
+		} else if (request.method() === 'POST' && pathname === '/api/propr/mirror/tick') {
+			sent.push(request.postDataJSON());
+			settled = true;
+			return route.fulfill({ json: { ok: true, result: { closed: 1 }, report: {
+				outcome: 'ok', message: 'Exit checks completed.', reasons: [], counts: { closed: 1 }, exits_only: true
+			} } });
+		}
+		problems.push(request.method() + ' ' + pathname);
+		await route.abort();
+	});
+	const root = page.getByTestId('propr-page');
+	const button = (name: string) => root.getByRole('button', { name, exact: true });
+	try {
+		await page.goto('/propr');
+		await page.getByRole('button', { name: 'Close setup guide' }).click({ timeout: 15_000 });
+		await expect(root.getByText(/BTC · open1 · The venue stop/)).toBeVisible();
+		await button('Review exits').click();
+		await expect(button('Enable mirror')).toBeDisabled();
+		await expect(button('Run now')).toBeDisabled();
+		await button('Check exits only').click();
+		await expect(page.getByRole('dialog')).toContainText('mirror stays off');
+		await page.keyboard.press('Escape');
+		expect(sent).toEqual([]);
+		await button('Check exits only').click();
+		await page.getByTestId('confirm-dialog-go').click();
+		await expect(root.getByText(/Exit checks completed.*1 closed/)).toBeVisible();
+		await expect(button('Check exits only')).toHaveCount(0);
+		await expect(root.getByText(/Mirror off · 1 selected/)).toBeVisible();
+		await fits(page);
+		expect(sent).toEqual([{
+			exits_only: true, revision: 'roster-1', review: { ...account, credential_revision: 'fixture' }
+		}]);
+		expect(problems).toEqual([]);
+	} finally {
+		await page.unrouteAll({ behavior: 'wait' });
+	}
+});

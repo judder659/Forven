@@ -302,7 +302,7 @@ def test_runner_hands_the_whole_task_to_claude_code(monkeypatch):
 
     monkeypatch.setattr("forven.model_selection.assert_callable", lambda *a, **k: None)
     recorded: list[tuple] = []
-    monkeypatch.setattr(runner, "record_response", lambda *a: recorded.append(a))
+    monkeypatch.setattr(runner, "record_response", lambda *a, **kw: recorded.append(a))
     executed: list[str] = []
 
     async def fake_execute(name, args):

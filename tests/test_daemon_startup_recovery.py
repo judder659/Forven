@@ -76,7 +76,7 @@ def test_startup_recovery_preflight_blocks_on_reconciliation_issues(monkeypatch)
         assert account[key] == expected, key
 
 
-def test_startup_recovery_preflight_skips_without_credentials_in_paper(monkeypatch):
+def test_startup_recovery_preflight_skips_without_credentials_in_paper(forven_db, monkeypatch):
     state: dict[str, object] = {}
 
     monkeypatch.setattr(daemon, "get_execution_mode", lambda: "paper")

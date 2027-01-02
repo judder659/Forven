@@ -244,7 +244,9 @@ def _arm_unarmed_mainnet_close(monkeypatch, submit_result=None):
     monkeypatch.delenv("FORVEN_ALLOW_MAINNET", raising=False)
     monkeypatch.setattr("forven.sim.clock.is_sim_active", lambda: False)
     monkeypatch.setattr(
-        hl, "_get_creds", lambda: {"HL_API_SECRET": "0x" + ("1" * 64), "USE_TESTNET": "false"}
+        hl, "_get_creds", lambda: {
+            "HL_API_SECRET": "0x" + ("1" * 64), "HL_WALLET_ADDRESS": "0xabc", "USE_TESTNET": "false",
+        }
     )
     monkeypatch.setattr(
         hl, "_exchange_for_trading", lambda testnet, vault_address=None: (_Exchange(), object(), "0xabc")

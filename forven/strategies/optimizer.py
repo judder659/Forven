@@ -1183,10 +1183,15 @@ def optimize_strategy(
 def optimize_all_deployed() -> list[dict]:
     """Optimize all deployed strategies. Called weekly by scheduler."""
     from forven.api_core import resolve_execution_strategy_type
-    from forven.db import get_strategies
+    from forven.db import get_db
 
-    strategies = get_strategies()
-    deployed = [s for s in strategies if s.get("status") == "deployed"]
+    # Only explicit deployed status is eligible for this legacy schedule.
+    # A live stage or a display alias must never opt a strategy into tuning.
+    with get_db() as conn:
+        deployed = [dict(row) for row in conn.execute(
+            """SELECT id, symbol, type, runtime_type FROM strategies
+               WHERE status='deployed' ORDER BY updated_at DESC"""
+        )]
 
     if not deployed:
         log.info("No deployed strategies to optimize")

@@ -47,6 +47,9 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const LAST_REMOTE_CHECK_KEY = 'forven.update.last_remote_check';
 const SNOOZE_KEY = 'forven.update.snooze';
 const JUST_UPDATED_KEY = 'forven.update.verified_update';
+// Allow the supervisors' 35-minute startup grace and a final HTTP probe.
+const RESTART_VERIFY_MS = 36 * 60_000;
+const reloadPage = () => window.location.reload();
 
 function storageGet(key: string): string | null {
 	try {
@@ -110,9 +113,18 @@ export async function refreshUpdateStatus(fetchRemote = true, force = false): Pr
  */
 export function runScheduledUpdateCheck(): Promise<UpdateStatus | null> {
 	if (get(updateBusy) || get(updateChecking)) return Promise.resolve(null);
-	if (!get(updateProgress) && restoreRestart()) {
-		failStep(2, 'Restart verification was interrupted. Retry to check the running backend.');
+	const pending = get(updateProgress) ? null : restoreRestart();
+	if (pending) {
 		updatePanelOpen.set(true);
+		const now = Date.now();
+		// v1.2.0 saved the original attempt time without a separate verification deadline.
+		const savedDeadline = pending.verifyUntil === undefined
+			? pending.record.at + RESTART_VERIFY_MS : pending.verifyUntil;
+		const deadline = Math.min(savedDeadline, now + RESTART_VERIFY_MS);
+		if (pending.record.at <= now && Number.isFinite(savedDeadline) && deadline > now) {
+			return finishRestart(pending, reloadPage, deadline).then(() => null);
+		}
+		failStep(2, 'Restart verification was interrupted. Retry to check the running backend.');
 		return Promise.resolve(null);
 	}
 	const last = Number(storageGet(LAST_REMOTE_CHECK_KEY) ?? 0);
@@ -172,14 +184,34 @@ export interface JustUpdated {
 	at: number;
 }
 
-export function readJustUpdated(): JustUpdated | null {
+interface VerifiedUpdate extends JustUpdated {
+	install_id: string;
+	boot_sha: string;
+}
+
+export function readJustUpdated(): VerifiedUpdate | null {
 	try {
-		const raw = JSON.parse(storageGet(JUST_UPDATED_KEY) ?? 'null') as JustUpdated | null;
-		if (!raw || Date.now() - raw.at > DAY_MS) return null;
+		const raw = JSON.parse(storageGet(JUST_UPDATED_KEY) ?? 'null') as VerifiedUpdate | null;
+		const elapsed = raw ? Date.now() - raw.at : NaN;
+		if (!raw || !Number.isFinite(raw.at) || elapsed < 0 || elapsed >= DAY_MS ||
+			typeof raw.install_id !== 'string' || !raw.install_id.trim() ||
+			typeof raw.boot_sha !== 'string' || !FULL_SHA.test(raw.boot_sha) || !Array.isArray(raw.highlights) ||
+			(raw.channel !== 'latest' && (raw.channel !== 'stable' || typeof raw.to_version !== 'string' || !raw.to_version.trim()))) {
+			return null;
+		}
 		return raw;
 	} catch {
 		return null;
 	}
+}
+
+export async function readCurrentUpdateReceipt(): Promise<JustUpdated | null> {
+	const record = readJustUpdated();
+	if (!record) return null;
+	const runtime = await getUpdateRuntime().catch(() => null);
+	return runtime && validBoot(runtime) && runtime.install_id === record.install_id
+		&& runtime.boot_sha === record.boot_sha && (record.channel === 'latest' || runtime.version === record.to_version)
+		? record : null;
 }
 
 export function clearJustUpdated(): void {
@@ -196,6 +228,8 @@ interface PendingRestart {
 	original: UpdateRuntime;
 	target: string;
 	record: JustUpdated;
+	/** Set when restart verification starts, so a dashboard reload can continue it. */
+	verifyUntil?: number;
 }
 
 const PENDING_KEY = 'forven.update.pending_restart';
@@ -218,10 +252,11 @@ function restoreRestart(): PendingRestart | null {
 	if (pendingRestart) return pendingRestart;
 	try {
 		const saved = JSON.parse(storageGet(PENDING_KEY) ?? 'null') as PendingRestart | null;
-		if (saved && validBoot(saved.original) && FULL_SHA.test(saved.target) &&
+		if (saved && validBoot(saved.original) && typeof saved.target === 'string' && FULL_SHA.test(saved.target) &&
 			saved.target !== saved.original.boot_sha && Number.isFinite(saved.record.at) &&
 			Date.now() - saved.record.at < DAY_MS && Array.isArray(saved.record.highlights) &&
-			(saved.record.channel === 'latest' || (saved.record.channel === 'stable' && saved.record.to_version))) {
+			(saved.record.channel === 'latest' || (saved.record.channel === 'stable' &&
+				typeof saved.record.to_version === 'string' && saved.record.to_version.trim()))) {
 			pendingRestart = saved;
 		}
 	} catch {
@@ -230,23 +265,29 @@ function restoreRestart(): PendingRestart | null {
 	return pendingRestart;
 }
 
-async function waitForBackendRestart(pending: PendingRestart, timeoutMs = 120_000): Promise<boolean> {
-	const deadline = Date.now() + timeoutMs;
+async function waitForBackendRestart(pending: PendingRestart, deadline: number): Promise<UpdateRuntime | null> {
 	// Bound even a request still waiting for a slot in the shared HTTP client.
 	let timer: ReturnType<typeof setTimeout>;
-	const expired = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs); });
+	let timedOut = false;
+	const expired = new Promise<null>((resolve) => {
+		timer = setTimeout(() => {
+			timedOut = true;
+			resolve(null);
+		}, Math.max(0, deadline - Date.now()));
+	});
 	try {
-		while (Date.now() < deadline) {
+		while (!timedOut && Date.now() < deadline) {
 			const runtime = await Promise.race([getUpdateRuntime().catch(() => null), expired]);
-			if (Date.now() >= deadline) return false;
+			if (timedOut || Date.now() >= deadline) return null;
 			if (runtime && validBoot(runtime) && runtime.install_id === pending.original.install_id &&
 				runtime.boot_id !== pending.original.boot_id && runtime.boot_sha === pending.target &&
 				(pending.record.channel === 'latest' || runtime.version === pending.record.to_version)) {
-				return true;
+				return runtime;
 			}
-			await new Promise((resolve) => setTimeout(resolve, Math.min(2000, deadline - Date.now())));
+			const nextProbe = new Promise((resolve) => setTimeout(resolve, Math.min(2000, deadline - Date.now())));
+			await Promise.race([nextProbe, expired]);
 		}
-		return false;
+		return null;
 	} finally {
 		clearTimeout(timer!);
 	}
@@ -267,7 +308,7 @@ function reviewOf(status: UpdateStatus): UpdateReview | null {
  * `updateProgress`; a failure stops on that step with its reason so the UI can
  * offer Retry. Reloads the page once the new backend is up.
  */
-export async function runUpdate(reload: () => void = () => window.location.reload()): Promise<void> {
+export async function runUpdate(reload: () => void = reloadPage): Promise<void> {
 	if (get(updateBusy)) return;
 	// A previously scheduled check must not overwrite the operator's reviewed offer.
 	checkSequence++;
@@ -329,6 +370,8 @@ export async function runUpdate(reload: () => void = () => window.location.reloa
 	const pending: PendingRestart = {
 		original,
 		target: status.target_sha,
+		// An unacknowledged current request stays available for a verification-only Retry.
+		verifyUntil: 0,
 		record: {
 			from_version: status.current_version,
 			to_version: status.target_version ?? null,
@@ -369,15 +412,19 @@ export async function runUpdate(reload: () => void = () => window.location.reloa
 	await finishRestart(pending, reload);
 }
 
-async function finishRestart(pending: PendingRestart, reload: () => void): Promise<void> {
+async function finishRestart(pending: PendingRestart, reload: () => void, deadline = Date.now() + RESTART_VERIFY_MS): Promise<void> {
+	rememberRestart({ ...pending, verifyUntil: deadline });
 	updateProgress.set({ step: 2, failed: false, error: null, done: false });
-	if (!(await waitForBackendRestart(pending))) {
+	const runtime = await waitForBackendRestart(pending, deadline);
+	if (!runtime) {
 		failStep(2, 'Could not verify the new backend after restarting. Check the launcher logs, then retry.');
 		return;
 	}
 
 	rememberRestart(null);
-	storageSet(JUST_UPDATED_KEY, JSON.stringify({ ...pending.record, at: Date.now() }));
+	storageSet(JUST_UPDATED_KEY, JSON.stringify({
+		...pending.record, at: Date.now(), install_id: runtime.install_id, boot_sha: runtime.boot_sha,
+	}));
 	updateProgress.set({ step: 3, failed: false, error: null, done: true });
 	setTimeout(reload, 800);
 }

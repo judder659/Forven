@@ -1,0 +1,2100 @@
+{
+  "schema": 1,
+  "date_utc": "2026-12-30",
+  "project": "Forven 1.0.0",
+  "decision": "Local Qwen3 8B failed qualification. Keep both research switches off by default and scripted review optional. Hold mandatory model review, trusted publication, operating changes, unattended commissioning and release.",
+  "revision": {
+    "base_commit": "4781bd38efd6aae1c4716dd9e59b76e7a804bbbc",
+    "starting_record": "docs/agent-research/phase-2-checks.json",
+    "initial_record_sha256": "43e3781810a97ee4f7b4de8de9b8c0f84da0024133319633db9ece7cfb331f92",
+    "algorithm": "Start from the preceding record's final manifest, adding the file itself. Apply each named delta to its indicated parent. Sort by repository path. Hash the UTF-8 lines with lowercase file SHA-256, two spaces, path and LF. Identical export exclusions throughout. No deletions.",
+    "starting_tree": {
+      "sha256": "16aee550be4af6efe31123fac39694bac92c5710d5344458dc97e28081e5150a",
+      "files": 2855
+    },
+    "blind_export": {
+      "sha256": "953e1a6c453b09e3f2af98c9fbe03a145ef0a7ca3597bd5369cffe0ba241ee9c",
+      "files": 2866
+    },
+    "exchange_delta": [],
+    "service_export": {
+      "sha256": "935204be9b3f35b66f18e51665ea57c3c6031019f5e7db77729b496a68c39e45",
+      "files": 2885
+    },
+    "application_export": {
+      "sha256": "1c20bada713086bbb3d33bf610129f4f1dedc78b18a0eefd1754a5122f3932fd",
+      "files": 2888
+    },
+    "blind_from_start": {
+      "docs/agent-research/skeptic-qualification-design.md": "310e4b62f419b5d4732867e583c7a81d77a512432f474578f7514ed7540002fe",
+      "forven/agents/tools_backtesting.py": "6362aed41db229663f7b4d0aa0b8c4e23166b3341dbcaa897abe460b41c84015",
+      "forven/api_domains/tasks.py": "8a0bf75eeec54b23206bf4f317aa0f9ce86e47651fa9f09f9c7771a2c3104d5b",
+      "forven/backtesting.py": "e4fb701ca9a3574e4dbf24e0e75310874e2f424d7ca9c6f5e8d4fff795be22d0",
+      "forven/creation_declaration.py": "0d915863384c927cacd76115b2796096c3b43557ce46590b8ea162eca4f8f6cf",
+      "forven/creation_experiment.py": "236c5d6072d91c783335619dd8a0c10402e0238913d6ce71c6ed7ad26dbec8f6",
+      "forven/creation_markets.py": "d7c01cfd4761154433d57503a33227413ad3718345778c0d281c62a1437eb4e6",
+      "forven/research_missions/assessments.py": "7aba0b5f625ee1cd1b91c4e586531c1c09d57fde97329a84f95bffe37e8d60d9",
+      "forven/research_missions/declarations.py": "84cb7aedf8ff33cb8d567d8e506ac4a20fa184fe19bb7c586f97a1fdd9b4349a",
+      "forven/research_missions/diagnostics.py": "ad0d6500aa83cc73630a5d0cb661512e7c2e986324f6a4375919a85e4c112b73",
+      "forven/research_missions/experiments.py": "da61e9ade420ee7f4655bb1608608429e294ae641ce002dd5616462c22c77790",
+      "forven/research_missions/review_protocol.py": "a90a4b6ca7f79363a514c61409803f21e5f692b5342c61a620c29eda26098b17",
+      "forven/research_missions/review_sources.py": "23c8f0c2e831522d45b483089f7a5d1aab6131685480cf981c3a641af679e7e3",
+      "forven/research_missions/review_state.py": "ab4f83865ae03aaf3cc53bbceb728527c5661d37c4ad4d618484d2825a381154",
+      "forven/research_missions/review_worker.py": "7c77cbd479121a0ac84b7f8ad7692f40ea48888c7d20905a3f8dc9bb5afdcd59",
+      "forven/research_missions/reviews.py": "e85b0787cea184b0fe852fef62800871013b239578d04be7d14d24409563074e",
+      "forven/research_missions/settings_study.py": "38202ea2e69bbd3d3af988b05e7d6933d3db57c55ec9250e5718a995c47c8f22",
+      "forven/research_missions/settings_study_replay.py": "52ce183255b42d2fa7c748f009e346fa981d9e4137d17969bb7761f3ac064121",
+      "forven/research_missions/settings_study_worker.py": "1d132e7c137ed16168906320fa04f0d2443c38595cc07f583cf5733e127bc208",
+      "forven/research_missions/skeptic_judgment.py": "577b293f7237ff5ba17d22665e84e64278e6be852f4565c588da62ea7010b165",
+      "forven/research_missions/strategy_checks.py": "7203529ea2ee4fe45d89d0d2afc2e32f0f7aee8d470ecdb8a5a6b5434006763a",
+      "forven/strategies/candidate_checks.py": "fc079e709237dd5d3391f5313e93156880fc1a2cb0ba7c3c7672effa00478f87",
+      "forven/strategy_creation.py": "b44a1211e50051fef1175789a52dada0d693197d39f4433eb874fcccfed22b65",
+      "frontend/e2e/research-missions.spec.ts": "be4cbd3f6e28be30ee483d53052a877b63474975fb3c0fda853175122ab7d4ed",
+      "frontend/src/lib/api/researchMissions.ts": "123a359a27639a7fe9c4adb9c9a8bcfd82f2fa5281a1c917a93cd0126184d4c7",
+      "frontend/src/lib/components/agents/missions/FrozenPlan.svelte": "c3899f2d252c1cfea2b662a6cc0dd9491ae954b1e97b394043b4d9910d281512",
+      "frontend/src/lib/components/agents/missions/MissionForm.svelte": "e41a5e055ed9f6c3fc372dd8413de2fea0567a7ba89af2f12fc9590f0af8f600",
+      "frontend/src/lib/components/agents/missions/MissionRecord.svelte": "fdd8163d741749c06d58b56c267093bbb86341a26460ee5c3737934c06bba435",
+      "frontend/src/lib/components/agents/missions/ReviewFindings.svelte": "b411e3279d81a58d909bb21aabab06346da4c9398f1c63684a6dc048320506e7",
+      "frontend/src/lib/components/agents/missions/SettingsResult.svelte": "8f66dc58ae9102d8a2f13b339dae90d9c6e05e74a1bffac7f73c17404ac3d496",
+      "frontend/src/tests/researchMissions.test.ts": "037bf0a31dcf843e170d9fde2c3509957a4001a65a00c5bfc13d8b6b68a1155f",
+      "scripts/qualify_skeptic.py": "75f92782392fed52f023d8378d9c25170fe3a81e21d7659d905919bdcdfc1b7d",
+      "scripts/skeptic_local.py": "979c4e5ff4290c2558baea9b08afd48a7b40f2738f9867aed761e9ba805035c6",
+      "scripts/skeptic_prompt.py": "84ec862252364053dd99b2d2ddacd468c8805a991e0b7547f2d5895f3cc40a96",
+      "tests/research_review_cases.py": "efe3b66cb1e4306c91a77d77481baf26ad07e98aacfa03a044921453b4efccb1",
+      "tests/skeptic_challenges.py": "5c57aafc0a894e0ca1ca74afa12b31f12bafbc27da82f5a0af6fa750d0c9740d",
+      "tests/skeptic_key.py": "e859cba100b3a4dd2f8c628804fb39582fa9138aa150c3e58d1b7afb6d5f460c",
+      "tests/test_creation_declaration.py": "e52ac08eba9345c93727425f658c7ec92e6abb0c34c43017453992b9fc7b2e67",
+      "tests/test_research_mission_experiments.py": "630435836a93a83bd0a5277d18e24580015fbbcbef77071a3e885d2d2ae36c35",
+      "tests/test_research_mission_samples.py": "5b39c11d224cd53da37c44196bc28d62e5109a51dbf27bfd9ebbc468d304ce29",
+      "tests/test_research_mission_timing.py": "14ac1c3a0399d2993b1342bd429ccee41061f34fe499abf1d8228b8264ffcd29",
+      "tests/test_research_phase2.py": "c6633eb676019431826750e095f690e1d35a7505056ddd9a36de484879707033",
+      "tests/test_research_review_boundaries.py": "8b3f38daed275f2104025bfb7ac28a5b16fc6d2f0b4030f1a9b4f9c46351b2a1",
+      "tests/test_research_settings_study.py": "517df25b80fdd01020a7e20633a93e592206597fe7cf779504b60bfdbc87d5ef"
+    },
+    "service_from_start": {
+      "docs/agent-research-implementation-plan.md": "ed93a862a7931a87d2a7709819c7e5e44878e8e836adcfab2dcf1de3b4898a1e",
+      "docs/agent-research/operator-capabilities.json": "6052f78d0717248689905b1cc21484a333216e0f72187cd95da3596eb60957c2",
+      "docs/agent-research/operator-capabilities.md": "f2c2d724b2ae582a7e2da03b630534ab336b4931a5c645b263df5b652e2ce6fe",
+      "docs/agent-research/phase-1-pilot.md": "762eabb9804307bb381e17cef9d41584f501dc677beceae70c1a0abd2ef49c79",
+      "docs/agent-research/phase-2-audit.md": "76ee3607d604928a9686ca62184a0a77627037049df3746d8e940f8929863fe2",
+      "docs/agent-research/phase-2-audit/freeze.json": "70397b1524e95285c81583cc832a304bb175bfa1de4a2c9d05ac8b60abc22c51",
+      "docs/agent-research/phase-2-audit/packets.jsonl": "246df722b78b35c5d87effa717ea57b9c0ff5b1979137c0f263a4716553c28c6",
+      "docs/agent-research/phase-2-experiment-review.md": "4ed0890ab4dbcb39e9505dc14f5467e593fdeb63061cabb78456e1eef15725ed",
+      "docs/agent-research/phase-2-pilot.md": "c0d8184da0dda340a7be8b39829a4b7fe29ffa5635b99e9314581e16d12b9dbe",
+      "docs/agent-research/skeptic-qualification-design.md": "310e4b62f419b5d4732867e583c7a81d77a512432f474578f7514ed7540002fe",
+      "forven/agent_billing.py": "c80d7a3a10a5c09d9713b001dba958aa3f95fc8f5f637a2734ec3f031af71319",
+      "forven/agents/instructions.py": "bf8a846a22626b9a27ae35272b4c5a9c23c41e25f87ab0ab441bfc7d929f1ac6",
+      "forven/agents/tools_backtesting.py": "6362aed41db229663f7b4d0aa0b8c4e23166b3341dbcaa897abe460b41c84015",
+      "forven/api_domains/agents_fleet.py": "4423c665c58a1899bc7ec7f8d40591f73a9d4df3319f7faeff58499fca70bb50",
+      "forven/api_domains/tasks.py": "3f760f43d42a086d32772113b7610c55567707335666cfb1a22b9a26b6d938ae",
+      "forven/backtesting.py": "e7fa7861c3e644941ec34e451284abfa408cc5d9c9908bf0a1a707c412ec73f5",
+      "forven/cost_pricing.py": "650f716b6545d410cb8aa968fa6e83113ad220d4ff02751393ed01c1160a4d3e",
+      "forven/creation_declaration.py": "16dd0564bfe7b6960ec941a9d41c95065dc501291e2e5d583dc3e41e1e389b11",
+      "forven/creation_experiment.py": "236c5d6072d91c783335619dd8a0c10402e0238913d6ce71c6ed7ad26dbec8f6",
+      "forven/creation_markets.py": "d7c01cfd4761154433d57503a33227413ad3718345778c0d281c62a1437eb4e6",
+      "forven/creation_sources.py": "9fa2882ecc9f2f77ef436f9988d0cc64d28e928805c9f2c4caccbdaf02021e12",
+      "forven/dataeng/hub.py": "e59bac6000fa6cb7fe0e03876db8c30ee00e69ca610f638c82daf55aaa7e0f65",
+      "forven/research_missions/assessments.py": "7aba0b5f625ee1cd1b91c4e586531c1c09d57fde97329a84f95bffe37e8d60d9",
+      "forven/research_missions/budgets.py": "d17d5e80ef006db26d25b5ce303b82f7a15519c6b950bd4992930248adfa9ef6",
+      "forven/research_missions/declarations.py": "3d5a8338f199d32d9a8d225ec8f6be58cbecfdeb321b00aa1b1ea86f246c3973",
+      "forven/research_missions/diagnostics.py": "ad0d6500aa83cc73630a5d0cb661512e7c2e986324f6a4375919a85e4c112b73",
+      "forven/research_missions/dispatch.py": "62d0465310c496d2da96f3ce4643fe7d727efae5762e4f96d67269b62e22f52b",
+      "forven/research_missions/execution.py": "23790b75f34f59dece76f9e7800ccf7bfb030462a483546472a122492672bbfc",
+      "forven/research_missions/experiments.py": "da9ccccfca2e7220bbbd22e58e334f4fd05d2e7a698a8ccdb2ecb0dd177e2954",
+      "forven/research_missions/handoff.py": "6c20e98bbda47cae32b41bf9b64c9c6683fe907f25ebf2d804e14f2e5e26bec4",
+      "forven/research_missions/ledger.py": "694b7d8606047a21841eab7f36bfa90d2a46d00223bec41a3ca5720ba8520f4f",
+      "forven/research_missions/queries.py": "b898677294207b6e6b98667943ad8ba8736ceeb94af2524267cccc019aa1eb68",
+      "forven/research_missions/review_author.py": "50f15bd15467fd04b96ffa9fc82a7e6810e0e6ce4c3460a3c6bacff1f3abd130",
+      "forven/research_missions/review_protocol.py": "1402a421b4180fb0ed7a9fbf0eb05588cbc229e47120d3a90ccc4d1d05d6f1d4",
+      "forven/research_missions/review_route.py": "1b854adf8cc0ee0f080a75a171b696b8ab2a8105d964570e346f5ba4d51093c6",
+      "forven/research_missions/review_sources.py": "d3f2d02392c7703727d875c6a9ff6a57d0ad004be143a24750a20abfcbbe0429",
+      "forven/research_missions/review_state.py": "d5fbf8025a37f6a1b4111e11d3afb073ae3d211bcba5f20669b32b3c085a8250",
+      "forven/research_missions/review_tasks.py": "455d7122b6b20a6a53e16fccee1d589ad94bb82f95fa5d3b00a6b06ec4136c5e",
+      "forven/research_missions/review_worker.py": "7972c65e6f36070816cd7c816b7fa772c6e3d67120cfbd5b271bcac2e26d67cb",
+      "forven/research_missions/reviews.py": "ada0e3d8accdf8fd8563a26942f39fbc23d69e8867e0b437dfee41473be0e040",
+      "forven/research_missions/settings_study.py": "38202ea2e69bbd3d3af988b05e7d6933d3db57c55ec9250e5718a995c47c8f22",
+      "forven/research_missions/settings_study_replay.py": "52ce183255b42d2fa7c748f009e346fa981d9e4137d17969bb7761f3ac064121",
+      "forven/research_missions/settings_study_worker.py": "1d132e7c137ed16168906320fa04f0d2443c38595cc07f583cf5733e127bc208",
+      "forven/research_missions/skeptic_judgment.py": "577b293f7237ff5ba17d22665e84e64278e6be852f4565c588da62ea7010b165",
+      "forven/research_missions/strategy_checks.py": "1c0cfadadc0f4d95a09436305d06baf34a2791053d4d8f98aa4540f57c138c0b",
+      "forven/routers/research_missions.py": "3ccd7918c69b4d6b7ce37a549afb29764940b1ca58439ff0d6c3b733a68822be",
+      "forven/strategies/backtest.py": "b9cf4cd74141a600310ace94b818b74ac03ca9609d10fabcfa56cb3b40a3a0e5",
+      "forven/strategies/candidate_checks.py": "f53b2c2a6a5178f828c7ee49fba5d162750bee27d6504acc43842f5f497dc53a",
+      "forven/strategies/paired_receipt.py": "dac8a3ee83afdad1cf33f89d936f13155cbce25d1b0953fd6dfd61f5f1486a07",
+      "forven/strategy_creation.py": "fed015c56f0cb8329d70f741d77f60627090957ca64d0804b858abd8fb7f0eb5",
+      "frontend/e2e/research-missions.spec.ts": "0553bf0306a30cdfd131fe97f7a8de053aa4a74929fdf71dc3c88ec7e02e72f1",
+      "frontend/src/lib/api/agentsHub.ts": "b8fa2e8ebc3662d331d41f1d00bb0a3104cb81f47622780ed64b30343f5777f1",
+      "frontend/src/lib/api/lifecycle.ts": "1670ff2c74d32f17e5c9fcd9dd30343a096dc138fba9269bb0c674ae9e6feaee",
+      "frontend/src/lib/api/researchMissions.ts": "466cafb8d7ab360740882338d227544ce2a1d885aaaeeedb29644cc549201943",
+      "frontend/src/lib/api/researchReviews.ts": "18bd7fb48a8f188f2e24d979010ee21b28a704a2a174e1422012cdf880a4e5d6",
+      "frontend/src/lib/components/agents/RunsView.svelte": "eff624b6103c21c068335feeb07ad10a2f1b1d26fb0989c4964da28ba548de58",
+      "frontend/src/lib/components/agents/missions/ExperimentReview.svelte": "9cfba1bcb68e8da4c4989e06747dd377878de29eb638178c5319eae6d82b1ebc",
+      "frontend/src/lib/components/agents/missions/FrozenPlan.svelte": "c3899f2d252c1cfea2b662a6cc0dd9491ae954b1e97b394043b4d9910d281512",
+      "frontend/src/lib/components/agents/missions/MissionForm.svelte": "e41a5e055ed9f6c3fc372dd8413de2fea0567a7ba89af2f12fc9590f0af8f600",
+      "frontend/src/lib/components/agents/missions/MissionRecord.svelte": "48dbe2eaee54b9faed40473704de20006559f254ded5cc53c7c29f1f5caefc11",
+      "frontend/src/lib/components/agents/missions/MissionWorkspace.svelte": "4b81840e095c4a32d054f3e91fa9b4cc644ee869256cf9c7dbbf8d237a3ebdb0",
+      "frontend/src/lib/components/agents/missions/MissionsView.svelte": "9e3b2e939161a545c2dc1241d14853e52ee97c78e43de2442890125d4e4c2dbb",
+      "frontend/src/lib/components/agents/missions/ReviewEditor.svelte": "2428ddadeb5858d0062adff528aa0695e819e4fb60b0ea9bebbe55a6d0d8b093",
+      "frontend/src/lib/components/agents/missions/ReviewFindings.svelte": "cdee269043f955a9a7bf3129d1d3f327764b399555dfee6a06490097684bd5f0",
+      "frontend/src/lib/components/agents/missions/ReviewHistory.svelte": "dcf19e03e3fd80d2da7f60813c2dbb07e167d170a298c5550db7fd14aedb6892",
+      "frontend/src/lib/components/agents/missions/SettingsResult.svelte": "8f66dc58ae9102d8a2f13b339dae90d9c6e05e74a1bffac7f73c17404ac3d496",
+      "frontend/src/lib/components/agents/missions/display.ts": "aca4dd5428450895b7603ce64ab9fae619d89983b47980d29893d19e2eec6c14",
+      "frontend/src/lib/components/agents/missions/reviewDecisions.ts": "37d7a25b5ddb4938c8181fc9d41efeb84bc316007b28a4a7744542655056f7dc",
+      "frontend/src/routes/tasks/[id]/+page.svelte": "0a689f81711064706b3707de5454eaf7d531c9b455dda65bbcbb054dbe0474ed",
+      "frontend/src/tests/agentsRoute.test.ts": "c0df2cc15e062531ae7414bd1902ae10bd488f582a2b5706fcbb06063a457455",
+      "frontend/src/tests/researchMissions.test.ts": "037bf0a31dcf843e170d9fde2c3509957a4001a65a00c5bfc13d8b6b68a1155f",
+      "frontend/src/tests/researchMissionsApi.test.ts": "2d71afc50dfa231b7b799535e722c155a8b1944b7332aecb2143e25ad9540058",
+      "frontend/src/tests/researchReviews.test.ts": "9171f3a92e19f4f32fc95c95b9006c820e6c52b6269b6551f258504701852214",
+      "frontend/src/tests/researchTaskDetail.test.ts": "a2cd614c8bdaf11d74fa60810b722e7f36a92c10723333a2163fd2f9d502c079",
+      "scripts/qualify_skeptic.py": "75f92782392fed52f023d8378d9c25170fe3a81e21d7659d905919bdcdfc1b7d",
+      "scripts/skeptic_local.py": "979c4e5ff4290c2558baea9b08afd48a7b40f2738f9867aed761e9ba805035c6",
+      "scripts/skeptic_prompt.py": "84ec862252364053dd99b2d2ddacd468c8805a991e0b7547f2d5895f3cc40a96",
+      "scripts/skeptic_service_probe.py": "4f5521ee527fb9782936200a068fe27cc96753c4401ac7ea46316aa2b90d0740",
+      "scripts/verify_skeptic_qualification.py": "7f42d403525be31c5908f03dcf894e1e0536ed02bfe259e29312b63db857bf87",
+      "tests/research_review_cases.py": "efe3b66cb1e4306c91a77d77481baf26ad07e98aacfa03a044921453b4efccb1",
+      "tests/skeptic_challenges.py": "5c57aafc0a894e0ca1ca74afa12b31f12bafbc27da82f5a0af6fa750d0c9740d",
+      "tests/skeptic_key.py": "e859cba100b3a4dd2f8c628804fb39582fa9138aa150c3e58d1b7afb6d5f460c",
+      "tests/test_agents_fleet.py": "8e64f0f6dabd0d20c500060082edfedc8cab7f942d2fb354dace26650fb3b9bd",
+      "tests/test_creation_declaration.py": "e52ac08eba9345c93727425f658c7ec92e6abb0c34c43017453992b9fc7b2e67",
+      "tests/test_creation_provenance_phase2.py": "8d42744f518b3aae9d2f5a82842e95a5c7ff59819b60d07faa6be9dae96ce72e",
+      "tests/test_creation_registration.py": "4d0add1a23aaf7c59e543fd9cd4ee9724a6b28781c007caea5baf71250a44050",
+      "tests/test_paired_receipt.py": "7e3e336734499ea3ecd97ba8b9105af63d24b84ee974b6d9e18dda0641d0d2e0",
+      "tests/test_research_mission_experiments.py": "24d97204a6befd80e5d27cc2a057d82c6cf187f0d3ecb5a3b11185079ed74af4",
+      "tests/test_research_mission_handoff.py": "d5a90b04f58aca08e8dab81c67fd263afa5c6d0c3618bb31fd2a41f96b70cb58",
+      "tests/test_research_mission_local_sources.py": "be6500a61641a80494810a1d2fe6d5a6fcd5c516086d3b8225b95cf5903265c1",
+      "tests/test_research_mission_samples.py": "eed37adc6a2c44d77386331a4fda041abcfa0d55519493f2e2ee5acf49497a82",
+      "tests/test_research_mission_timing.py": "204d7da45cf0310439a2bc14b37489906dd8f6f42219b9198596fb96e21a2829",
+      "tests/test_research_operator_projection.py": "fcb003f559d61b340b179f0fb3ca8b42b1ce5890d894b7bd2cd3a806583c352a",
+      "tests/test_research_phase2.py": "c6633eb676019431826750e095f690e1d35a7505056ddd9a36de484879707033",
+      "tests/test_research_replay_cadence.py": "cf35dc1f66cd30aa172f67063c358ab9c9c3c4c25edfc9a2ce38415760cc11ad",
+      "tests/test_research_review_boundaries.py": "8b3f38daed275f2104025bfb7ac28a5b16fc6d2f0b4030f1a9b4f9c46351b2a1",
+      "tests/test_research_review_cases.py": "700c31f95d210a9d88e843cc9358956673ca9953d19e0b221bcc68a199e1cb43",
+      "tests/test_research_review_sources.py": "362e080333ee5148f279b642115193e3815485ce30586b11ddd6507978a73075",
+      "tests/test_research_reviews.py": "7a841eda84e48cfeb1b2db94190750ee70f356a27898f5e6c1cadb49e6168da7",
+      "tests/test_research_settings_study.py": "517df25b80fdd01020a7e20633a93e592206597fe7cf779504b60bfdbc87d5ef",
+      "tests/test_skeptic_qualification.py": "d364be628891ad4b52a25631169dea0db783195498491dbffb1619e50c24dad5",
+      "tests/test_skeptic_service.py": "e2668b56dca648733237c1c3000c80e1a067e2bbddf6ccaefccc74e2c3290582"
+    },
+    "application_from_start": {
+      "docs/agent-research-implementation-plan.md": "e99386ff9b133b536821c5dfe17d67598f7c4618fdf7a39318cb11686edebc1d",
+      "docs/agent-research/operator-capabilities.json": "6052f78d0717248689905b1cc21484a333216e0f72187cd95da3596eb60957c2",
+      "docs/agent-research/operator-capabilities.md": "f2c2d724b2ae582a7e2da03b630534ab336b4931a5c645b263df5b652e2ce6fe",
+      "docs/agent-research/phase-1-pilot.md": "762eabb9804307bb381e17cef9d41584f501dc677beceae70c1a0abd2ef49c79",
+      "docs/agent-research/phase-2-audit.md": "bdfbcc719de6adc95fe6f9b932df3b444d4f713bb9433e4de4b71a4111c79d74",
+      "docs/agent-research/phase-2-audit/freeze.json": "70397b1524e95285c81583cc832a304bb175bfa1de4a2c9d05ac8b60abc22c51",
+      "docs/agent-research/phase-2-audit/journal.sha256": "11dd4be0a5c93c634f9a62d0c403e92914fc685f67d3e3c57ec15e9ba0ad3845",
+      "docs/agent-research/phase-2-audit/packets.jsonl": "246df722b78b35c5d87effa717ea57b9c0ff5b1979137c0f263a4716553c28c6",
+      "docs/agent-research/phase-2-audit/recording-control.json": "ed8d1b404a33863e2017cef3ac5bdb0248fb79c00b51e81cb87ef96a74fbc40a",
+      "docs/agent-research/phase-2-audit/score.json": "2ea48df7630c71809728429cd5bde5adbe2e582c2e701b92ee148190f8fe1b0e",
+      "docs/agent-research/phase-2-audit/service.json": "2bc8abd6b7ae24f22049f56fe31b64ba613ee4e35839e1b85b50f60fc0c3f035",
+      "docs/agent-research/phase-2-experiment-review.md": "2bd14069f1f1c611fa6ceaede81265c7bea3814afcb1da0f52bfc5e79d26211f",
+      "docs/agent-research/phase-2-pilot.md": "0d0691067705c6cea58946e7e110b6cfe0e06d08ed36f080e931747bfba2ddee",
+      "docs/agent-research/skeptic-qualification-design.md": "310e4b62f419b5d4732867e583c7a81d77a512432f474578f7514ed7540002fe",
+      "forven/agent_billing.py": "c80d7a3a10a5c09d9713b001dba958aa3f95fc8f5f637a2734ec3f031af71319",
+      "forven/agents/instructions.py": "bf8a846a22626b9a27ae35272b4c5a9c23c41e25f87ab0ab441bfc7d929f1ac6",
+      "forven/agents/tools_backtesting.py": "6362aed41db229663f7b4d0aa0b8c4e23166b3341dbcaa897abe460b41c84015",
+      "forven/api_domains/agents_fleet.py": "4423c665c58a1899bc7ec7f8d40591f73a9d4df3319f7faeff58499fca70bb50",
+      "forven/api_domains/tasks.py": "3f760f43d42a086d32772113b7610c55567707335666cfb1a22b9a26b6d938ae",
+      "forven/backtesting.py": "95d2dc55d315db49dd5a8c9a85898b31f5c20f1b90bb18ba6c70f128d6435e53",
+      "forven/cost_pricing.py": "650f716b6545d410cb8aa968fa6e83113ad220d4ff02751393ed01c1160a4d3e",
+      "forven/creation_declaration.py": "84a773bceaedbef538b999c35a4a34485cd65001d686fc5aa3b983eb6ba55272",
+      "forven/creation_experiment.py": "87a253141977a8422d5d9f07c74e73b84095c63707d2a8c612d44e711ce6f750",
+      "forven/creation_markets.py": "d7c01cfd4761154433d57503a33227413ad3718345778c0d281c62a1437eb4e6",
+      "forven/dataeng/hub.py": "e59bac6000fa6cb7fe0e03876db8c30ee00e69ca610f638c82daf55aaa7e0f65",
+      "forven/research_missions/assessments.py": "7aba0b5f625ee1cd1b91c4e586531c1c09d57fde97329a84f95bffe37e8d60d9",
+      "forven/research_missions/budgets.py": "d17d5e80ef006db26d25b5ce303b82f7a15519c6b950bd4992930248adfa9ef6",
+      "forven/research_missions/declarations.py": "3d5a8338f199d32d9a8d225ec8f6be58cbecfdeb321b00aa1b1ea86f246c3973",
+      "forven/research_missions/diagnostics.py": "ad0d6500aa83cc73630a5d0cb661512e7c2e986324f6a4375919a85e4c112b73",
+      "forven/research_missions/dispatch.py": "62d0465310c496d2da96f3ce4643fe7d727efae5762e4f96d67269b62e22f52b",
+      "forven/research_missions/execution.py": "23790b75f34f59dece76f9e7800ccf7bfb030462a483546472a122492672bbfc",
+      "forven/research_missions/experiments.py": "fc9edfd212314e5e5ca4f798074b9811b58c912535fbc40de44ab91b67b96e4c",
+      "forven/research_missions/handoff.py": "6c20e98bbda47cae32b41bf9b64c9c6683fe907f25ebf2d804e14f2e5e26bec4",
+      "forven/research_missions/ledger.py": "694b7d8606047a21841eab7f36bfa90d2a46d00223bec41a3ca5720ba8520f4f",
+      "forven/research_missions/queries.py": "b5ed0f4149d2adf4470d3e4e68ebc36611a4a2799ecbe400c906214b3e0c1400",
+      "forven/research_missions/review_author.py": "50f15bd15467fd04b96ffa9fc82a7e6810e0e6ce4c3460a3c6bacff1f3abd130",
+      "forven/research_missions/review_protocol.py": "1402a421b4180fb0ed7a9fbf0eb05588cbc229e47120d3a90ccc4d1d05d6f1d4",
+      "forven/research_missions/review_route.py": "1b854adf8cc0ee0f080a75a171b696b8ab2a8105d964570e346f5ba4d51093c6",
+      "forven/research_missions/review_sources.py": "d3f2d02392c7703727d875c6a9ff6a57d0ad004be143a24750a20abfcbbe0429",
+      "forven/research_missions/review_state.py": "d5fbf8025a37f6a1b4111e11d3afb073ae3d211bcba5f20669b32b3c085a8250",
+      "forven/research_missions/review_tasks.py": "455d7122b6b20a6a53e16fccee1d589ad94bb82f95fa5d3b00a6b06ec4136c5e",
+      "forven/research_missions/review_worker.py": "7972c65e6f36070816cd7c816b7fa772c6e3d67120cfbd5b271bcac2e26d67cb",
+      "forven/research_missions/reviews.py": "ada0e3d8accdf8fd8563a26942f39fbc23d69e8867e0b437dfee41473be0e040",
+      "forven/research_missions/settings_study.py": "4dc5128e6ad4545d525520e2da0febbe45f116e96c00d7bb7bd6f74fa71259fa",
+      "forven/research_missions/settings_study_replay.py": "52ce183255b42d2fa7c748f009e346fa981d9e4137d17969bb7761f3ac064121",
+      "forven/research_missions/settings_study_worker.py": "1d132e7c137ed16168906320fa04f0d2443c38595cc07f583cf5733e127bc208",
+      "forven/research_missions/skeptic_judgment.py": "577b293f7237ff5ba17d22665e84e64278e6be852f4565c588da62ea7010b165",
+      "forven/research_missions/strategy_checks.py": "1c0cfadadc0f4d95a09436305d06baf34a2791053d4d8f98aa4540f57c138c0b",
+      "forven/routers/research_missions.py": "3ccd7918c69b4d6b7ce37a549afb29764940b1ca58439ff0d6c3b733a68822be",
+      "forven/strategies/backtest.py": "b9cf4cd74141a600310ace94b818b74ac03ca9609d10fabcfa56cb3b40a3a0e5",
+      "forven/strategies/candidate_checks.py": "76826a137f3c418186ebc1119487629913c184dd1beeb6111744532a5404e134",
+      "forven/strategies/paired_receipt.py": "a323bac3434b9d00a0ce75c32121e8185ad71bc3df8ea3622b08595c19eb9bd8",
+      "forven/strategy_creation.py": "0676c7645c22a06a70c6830f6428ce861d5c14f9d43de8ab6b064bc68f37d910",
+      "frontend/e2e/research-missions.spec.ts": "bb708a1ab12d7f25d1e0dc5f89ac10ea41899360b8799328ca9d767098e700c6",
+      "frontend/src/lib/api/agentsHub.ts": "b8fa2e8ebc3662d331d41f1d00bb0a3104cb81f47622780ed64b30343f5777f1",
+      "frontend/src/lib/api/lifecycle.ts": "1670ff2c74d32f17e5c9fcd9dd30343a096dc138fba9269bb0c674ae9e6feaee",
+      "frontend/src/lib/api/researchMissions.ts": "466cafb8d7ab360740882338d227544ce2a1d885aaaeeedb29644cc549201943",
+      "frontend/src/lib/api/researchReviews.ts": "18bd7fb48a8f188f2e24d979010ee21b28a704a2a174e1422012cdf880a4e5d6",
+      "frontend/src/lib/components/agents/RunsView.svelte": "eff624b6103c21c068335feeb07ad10a2f1b1d26fb0989c4964da28ba548de58",
+      "frontend/src/lib/components/agents/missions/ExperimentReview.svelte": "9cfba1bcb68e8da4c4989e06747dd377878de29eb638178c5319eae6d82b1ebc",
+      "frontend/src/lib/components/agents/missions/FrozenPlan.svelte": "c3899f2d252c1cfea2b662a6cc0dd9491ae954b1e97b394043b4d9910d281512",
+      "frontend/src/lib/components/agents/missions/MissionForm.svelte": "73b536b36d3be8b9a8ab98de801fcd9a52324a36d1ca9f82a74c5c540d1bba77",
+      "frontend/src/lib/components/agents/missions/MissionRecord.svelte": "48dbe2eaee54b9faed40473704de20006559f254ded5cc53c7c29f1f5caefc11",
+      "frontend/src/lib/components/agents/missions/MissionWorkspace.svelte": "54359290f330d8cb6be14167e3010e70eaaea75d6abd9ee8972faf568165893d",
+      "frontend/src/lib/components/agents/missions/MissionsView.svelte": "9e3b2e939161a545c2dc1241d14853e52ee97c78e43de2442890125d4e4c2dbb",
+      "frontend/src/lib/components/agents/missions/ReviewEditor.svelte": "2428ddadeb5858d0062adff528aa0695e819e4fb60b0ea9bebbe55a6d0d8b093",
+      "frontend/src/lib/components/agents/missions/ReviewFindings.svelte": "cdee269043f955a9a7bf3129d1d3f327764b399555dfee6a06490097684bd5f0",
+      "frontend/src/lib/components/agents/missions/ReviewHistory.svelte": "dcf19e03e3fd80d2da7f60813c2dbb07e167d170a298c5550db7fd14aedb6892",
+      "frontend/src/lib/components/agents/missions/SettingsResult.svelte": "5f54158a5d77c8e5a14e731ebce11a360a68403c047fca12709805f2c56ae000",
+      "frontend/src/lib/components/agents/missions/display.ts": "b97e5af171448f0e5253db8d76681873ab98ba7ac148491e9dc7f568c7a6db9c",
+      "frontend/src/lib/components/agents/missions/reviewDecisions.ts": "37d7a25b5ddb4938c8181fc9d41efeb84bc316007b28a4a7744542655056f7dc",
+      "frontend/src/routes/tasks/[id]/+page.svelte": "0a689f81711064706b3707de5454eaf7d531c9b455dda65bbcbb054dbe0474ed",
+      "frontend/src/tests/agentsRoute.test.ts": "c0df2cc15e062531ae7414bd1902ae10bd488f582a2b5706fcbb06063a457455",
+      "frontend/src/tests/researchMissions.test.ts": "037bf0a31dcf843e170d9fde2c3509957a4001a65a00c5bfc13d8b6b68a1155f",
+      "frontend/src/tests/researchMissionsApi.test.ts": "2d71afc50dfa231b7b799535e722c155a8b1944b7332aecb2143e25ad9540058",
+      "frontend/src/tests/researchReviews.test.ts": "642419d354fd06b1fd256b287792b1cd40c9744d17a4891d01c286b4e16edc89",
+      "frontend/src/tests/researchTaskDetail.test.ts": "a2cd614c8bdaf11d74fa60810b722e7f36a92c10723333a2163fd2f9d502c079",
+      "scripts/qualify_skeptic.py": "75f92782392fed52f023d8378d9c25170fe3a81e21d7659d905919bdcdfc1b7d",
+      "scripts/skeptic_local.py": "979c4e5ff4290c2558baea9b08afd48a7b40f2738f9867aed761e9ba805035c6",
+      "scripts/skeptic_prompt.py": "84ec862252364053dd99b2d2ddacd468c8805a991e0b7547f2d5895f3cc40a96",
+      "scripts/skeptic_service_probe.py": "4f5521ee527fb9782936200a068fe27cc96753c4401ac7ea46316aa2b90d0740",
+      "scripts/verify_skeptic_qualification.py": "7f42d403525be31c5908f03dcf894e1e0536ed02bfe259e29312b63db857bf87",
+      "tests/research_review_cases.py": "efe3b66cb1e4306c91a77d77481baf26ad07e98aacfa03a044921453b4efccb1",
+      "tests/skeptic_challenges.py": "5c57aafc0a894e0ca1ca74afa12b31f12bafbc27da82f5a0af6fa750d0c9740d",
+      "tests/skeptic_key.py": "e859cba100b3a4dd2f8c628804fb39582fa9138aa150c3e58d1b7afb6d5f460c",
+      "tests/test_agents_fleet.py": "8e64f0f6dabd0d20c500060082edfedc8cab7f942d2fb354dace26650fb3b9bd",
+      "tests/test_creation_declaration.py": "e52ac08eba9345c93727425f658c7ec92e6abb0c34c43017453992b9fc7b2e67",
+      "tests/test_creation_provenance_phase2.py": "8d42744f518b3aae9d2f5a82842e95a5c7ff59819b60d07faa6be9dae96ce72e",
+      "tests/test_creation_registration.py": "32040dd5677249a8f54d594cd58bb51170c769e7e476350f84b53506ebd2a03d",
+      "tests/test_paired_receipt.py": "494fb316ee00c4855a7d8d43a68fd12bb94e02bd233e379cb0035cbb3a9b92bd",
+      "tests/test_research_mission_experiments.py": "24d97204a6befd80e5d27cc2a057d82c6cf187f0d3ecb5a3b11185079ed74af4",
+      "tests/test_research_mission_handoff.py": "d5a90b04f58aca08e8dab81c67fd263afa5c6d0c3618bb31fd2a41f96b70cb58",
+      "tests/test_research_mission_local_sources.py": "be6500a61641a80494810a1d2fe6d5a6fcd5c516086d3b8225b95cf5903265c1",
+      "tests/test_research_mission_samples.py": "eed37adc6a2c44d77386331a4fda041abcfa0d55519493f2e2ee5acf49497a82",
+      "tests/test_research_mission_timing.py": "204d7da45cf0310439a2bc14b37489906dd8f6f42219b9198596fb96e21a2829",
+      "tests/test_research_operator_projection.py": "fcb003f559d61b340b179f0fb3ca8b42b1ce5890d894b7bd2cd3a806583c352a",
+      "tests/test_research_phase2.py": "c6633eb676019431826750e095f690e1d35a7505056ddd9a36de484879707033",
+      "tests/test_research_replay_cadence.py": "cf35dc1f66cd30aa172f67063c358ab9c9c3c4c25edfc9a2ce38415760cc11ad",
+      "tests/test_research_review_boundaries.py": "8b3f38daed275f2104025bfb7ac28a5b16fc6d2f0b4030f1a9b4f9c46351b2a1",
+      "tests/test_research_review_cases.py": "700c31f95d210a9d88e843cc9358956673ca9953d19e0b221bcc68a199e1cb43",
+      "tests/test_research_review_sources.py": "362e080333ee5148f279b642115193e3815485ce30586b11ddd6507978a73075",
+      "tests/test_research_reviews.py": "e3e3adc797b2b985185ff7563783c640363b22b3cdc8cf189f64fd21d5548414",
+      "tests/test_research_settings_study.py": "517df25b80fdd01020a7e20633a93e592206597fe7cf779504b60bfdbc87d5ef",
+      "tests/test_skeptic_qualification.py": "d364be628891ad4b52a25631169dea0db783195498491dbffb1619e50c24dad5",
+      "tests/test_skeptic_service.py": "e2668b56dca648733237c1c3000c80e1a067e2bbddf6ccaefccc74e2c3290582"
+    },
+    "meaning": "The blinded trial used blind_export. The single real service call and recording-control.json used service_export. Later changes included matched queue timings, dependency layering and operator guidance. Full backend, frontend, recovery, install and browser tests used application_export, with a recording control and offline verification of all blinded answers. Only documentation and evidence changed afterward.",
+    "scope": "The starting tree already contained uncommitted work. Exchange change count and all overlays are relative to that recorded starting tree.",
+    "final_tree_except_this_record_sha256": "c44ef111e3493e11e6fbefe6180efce0c3cda1af7c30ed838b82baff5e5ce4ef",
+    "files_except_this_record": 2888,
+    "documentation_from_application": {
+      "docs/agent-research/phase-2-audit.md": "b2f3b553dfd355b6c48d42ba0bcd2fc0768d33623d2fec549d5461614e763a52",
+      "docs/agent-research/phase-2-pilot.md": "b66634f90ad6d965e1a4069c8484a2a1b404b84fd13580909ae5195310e142d0"
+    },
+    "changed_files_except_this_record": 105,
+    "new_files_except_this_record": 33
+  },
+  "environment": {
+    "os": "Linux x86_64",
+    "python": "3.12.3",
+    "pytest": "9.2.0",
+    "pytest_xdist": "3.9.0",
+    "pytest_asyncio": "1.5.0",
+    "ruff": "0.17.2",
+    "powershell": "7.7.1",
+    "node": "24.24.0",
+    "npm": "9.2.0",
+    "svelte": "5.61.0",
+    "sveltekit": "2.70.4",
+    "svelte_check": "4.8.0",
+    "vite": "7.3.8",
+    "vitest": "4.1.12",
+    "playwright": "1.66.0",
+    "chrome": "159.0.8154.112",
+    "isolation": "Separate sanitized exports, homes, SQLite profiles, market data, results, strategy paths, workspace and temporary files. No operator data or inherited API keys. Offline dependencies. Browser tests on local test servers. Pinned public binaries and model fetched into private temporary storage before measurement."
+  },
+  "verification": {
+    "frontend": {
+      "setup": "Copied clean offline npm ci dependencies into the isolated frontend export. Playwright used the project configuration with the system Chrome executable, two workers and no retries.",
+      "commands": [
+        "npm run check",
+        "npm test -- --maxWorkers=1",
+        "FORVEN_PACKAGE_BUILD=1 npm run build",
+        "python ../scripts/verify_release_frontend.py build",
+        "FORVEN_E2E_PACKAGED=1 npm run test:e2e -- --config=playwright.local.ts --workers=2 --reporter=line",
+        "FORVEN_E2E_PACKAGED=0 npm run test:e2e -- --config=playwright.local.ts --workers=2 --reporter=line"
+      ],
+      "check": {
+        "errors": 0,
+        "warnings": 0
+      },
+      "unit": {
+        "files": 156,
+        "passed": 1750,
+        "seconds": 222.87
+      },
+      "verified_build": {
+        "pages": 35,
+        "inline_scripts": 35,
+        "local_assets": 179
+      },
+      "playwright": {
+        "packaged_passed": 93,
+        "packaged_minutes": 4.4,
+        "development_passed": 92,
+        "development_minutes": 4.3
+      },
+      "browser_notes": "Clean development startup warned once before SvelteKit generated .svelte-kit/tsconfig.json. The generated file was verified. Playwright child processes reported that FORCE_COLOR took precedence over NO_COLOR. Svelte checks finished with zero errors and warnings."
+    },
+    "installed": {
+      "wheel": "forven-1.0.0-py3-none-any.whl",
+      "sha256": "bc0c6edbd295b8cdacc68129496f55f8821a10a16b85198eacd40fa1b7798a33",
+      "source_date_epoch": 1797968141,
+      "commands": [
+        "python -m pip wheel --no-build-isolation --no-deps --wheel-dir <output> .",
+        "python -I scripts/verify_release_wheel.py <wheel>",
+        "uv pip install --offline -r packaging/requirements-frozen.txt pip <wheel>",
+        "uv pip check",
+        "python -I -m pip check",
+        "python -I scripts/verify_release_json.py",
+        "python -I scripts/verify_release_install.py <verified frontend build>",
+        "python -I scripts/verify_release_parity.py"
+      ],
+      "control_plane_only": [
+        {
+          "phase": "first",
+          "version": "1.0.0",
+          "files": 246,
+          "pages": 35,
+          "dynamic": 5,
+          "rejected": 3,
+          "health": "degraded",
+          "issues": [
+            "scheduler heartbeat missing",
+            "api task-worker heartbeat stale"
+          ],
+          "portfolio_report": "96f09b4a5be4acbb287077338c4972f5726b6034c73482f648a57121af1dd00f"
+        },
+        {
+          "phase": "restart",
+          "version": "1.0.0",
+          "files": 246,
+          "pages": 35,
+          "dynamic": 5,
+          "rejected": 3,
+          "health": "degraded",
+          "issues": [
+            "scheduler heartbeat missing",
+            "api task-worker heartbeat stale"
+          ],
+          "portfolio_report": "96f09b4a5be4acbb287077338c4972f5726b6034c73482f648a57121af1dd00f"
+        }
+      ],
+      "interpretation": "Intentionally no scheduler or task worker in the static startup test. A degraded heartbeat was expected. This cannot qualify full runtime health.",
+      "parity": {
+        "closed_trades": 10926,
+        "engine": 15,
+        "gaps": 72,
+        "rows": 196253,
+        "version": "1.0.0",
+        "windows": 492
+      },
+      "series": [
+        {
+          "closed_trades": 4387,
+          "digest": "eaf7f31bae244d948aa8615e68d0582a0cd4adcfc4630c147767279746b30d88",
+          "gaps": 28,
+          "input_sha256": "0a070153116b290a68e7f22e5e1d8c03f0331041072fba6ab89ca269eb0c9305",
+          "market": "BTC-USDT",
+          "period": "1h",
+          "rows": 75960,
+          "windows": 190
+        },
+        {
+          "closed_trades": 981,
+          "digest": "c99b46316560c02c275747151c79e31e0de3782953cc82949d55cccf07eda369",
+          "gaps": 8,
+          "input_sha256": "7cc3ed1770d86f51e32128b59b1643db3fbc285a1fda0f70ef1b6b491c44c7fc",
+          "market": "BTC-USDT",
+          "period": "4h",
+          "rows": 19008,
+          "windows": 48
+        },
+        {
+          "closed_trades": 158,
+          "digest": "1310143f1e34c8f3ee9bdee8ac2919798635c5466b3f2582caae5f8caf534bc0",
+          "gaps": 0,
+          "input_sha256": "25305699401dc5811f38139e3e71b0beb8143e37916dd9fa835e969137bfc76c",
+          "market": "BTC-USDT",
+          "period": "1d",
+          "rows": 3170,
+          "windows": 8
+        },
+        {
+          "closed_trades": 4277,
+          "digest": "ec16fd011e4628d0232598fd5b345b04f16393f2605053428ce996a8c1012a52",
+          "gaps": 28,
+          "input_sha256": "80bcfdde86edce2dfa9df0a478664e790df3275c087f9779569ab78e5f172e83",
+          "market": "ETH-USDT",
+          "period": "1h",
+          "rows": 75940,
+          "windows": 190
+        },
+        {
+          "closed_trades": 971,
+          "digest": "4d5c5e2773b3b682f585b895987edeef58a16663685e62b30b01cef178991a72",
+          "gaps": 8,
+          "input_sha256": "e9dfad58260f6c4f60d2e84141afdf66b2ac1d9f633f31f18158c94e63dc29b3",
+          "market": "ETH-USDT",
+          "period": "4h",
+          "rows": 19007,
+          "windows": 48
+        },
+        {
+          "closed_trades": 152,
+          "digest": "8ff143b46d51e78b54f91e74152ac58428cea744e99e00fd77f48569ffff637d",
+          "gaps": 0,
+          "input_sha256": "655c0b5556fdb14678b190be7b70b8341eb1de801f745d5ae180390b500031b1",
+          "market": "ETH-USDT",
+          "period": "1d",
+          "rows": 3168,
+          "windows": 8
+        }
+      ],
+      "limits": "Parity exactly matched the six previous series. Known gaps remain. No estimates of profitability or real account performance.",
+      "packages_checked": 120,
+      "seconds_including_build": 136,
+      "reproducible_wheel": true
+    },
+    "layering": {
+      "initial_members": 180,
+      "intermediate_members": 183,
+      "final_members": 180,
+      "members_sha256": "4e02497d62af026e7ebdaee79c20aac959843b62f3fa4632d13d4a54bf7a0361",
+      "restored_exact_membership": true,
+      "failing_check": "tests/test_finish_db_layering.py::test_largest_import_cycle_does_not_grow",
+      "resolution": "Keep execution-specific scoring in creation_experiment, ledger verification in paired_receipt and source checks in candidate_checks. Recheck the unchanged limit and membership on the final export.",
+      "pre_copy_review_retest": "The intermediate fix passed 16,720 pooled and 22 serial tests before the last operator guidance corrections. The final suite below includes those changes. The counts are not added together."
+    },
+    "upgrade_guidance": {
+      "scope": "Earlier build in a restored synthetic profile, source upgrade, another cold process and installed wheel. Override seven documents in the disposable earlier build using the workspace writer. Check both workspace roots and actual context builders after seeding.",
+      "market_summary": "First run intercepted a market lookup from a normal Brain context. Repeated on a fresh profile with a static market summary and sockets blocked. No outbound connection completed.",
+      "contexts": [
+        "worker",
+        "research",
+        "brain_cycle",
+        "direct_chat"
+      ],
+      "matched_documents_per_workspace": 7,
+      "blocked_in_reviewer_role": 4,
+      "blocked_after_nested_role_attempt": 4,
+      "ordinary_access_restored": 4,
+      "counts_unchanged_over_four_processes": {
+        "agent_model_calls": 4,
+        "research_review_reports": 1,
+        "research_reservations": 4,
+        "research_experiments": 3,
+        "research_missions": 5,
+        "agent_tasks": 5
+      },
+      "counter_digest": "4d8a24c7fc4cc74fef2273bc105762b01a70e1aabb1721bc27f658800f70f0dd"
+    },
+    "backend": {
+      "setup": "Fresh offline environment in an isolated export with the frozen requirements and test tools. Editable install without resolving additional dependencies. uv pip check and pip check passed. No orjson.",
+      "checks": [
+        "python -m forven.preflight",
+        "python -m forven --help",
+        "python -m forven.settings_manifest",
+        "python -m ruff check forven tests scripts/research_capabilities.py scripts/*skeptic*.py --output-format concise",
+        "python scripts/research_capabilities.py"
+      ],
+      "commands": [
+        "python -m pytest tests -o tmp_path_retention_policy=failed -v -rfEs --tb=short -n 5 --dist loadfile --ignore tests/test_strategy_worker_parity.py --ignore tests/test_strategy_portability.py",
+        "python -m pytest -q -rfEs --tb=short tests/test_strategy_worker_parity.py tests/test_strategy_portability.py"
+      ],
+      "pytest_parallel": {
+        "passed": 16720,
+        "skipped": 4,
+        "warnings": 5,
+        "seconds": 897.65
+      },
+      "pytest_serial": {
+        "passed": 22,
+        "seconds": 12.94
+      },
+      "total_passed": 16742,
+      "skips": [
+        "tests/test_bollinger_rsi_mean_reversion.py",
+        "tests/test_custom_strategy_vectorization.py",
+        "tests/test_obv_divergence_mr.py",
+        "tests/test_data_next_ops.py"
+      ],
+      "scope": "Three imports require excluded custom strategies. The directory junction test requires Windows. Discord imported deprecated audioop on the five workers.",
+      "workflow_inventory": {
+        "workflows": 20,
+        "pages": 41,
+        "declared_http_and_websocket_actions": 657,
+        "source_modules": 52,
+        "built_in_tools": 62,
+        "mcp_stdio_tools": 23,
+        "meaning": "Coverage of the operator map. Only two studies can run as missions."
+      }
+    },
+    "order": "The two pytest invocations partition the suite. Counts exclude earlier focused checks, additional fault experiments and browser journeys.",
+    "tested_sources_matched": true
+  },
+  "evidence": {
+    "installed_workers": {
+      "method": "Installed wheel in a fresh Manual paper profile using 10 separate isolated Python processes. Initialize, take idle baseline, then for each synthetic study submit a typed mission, claim it with process_agent_tasks_once(1), request its review, run the review in a new process and replay commands. Repeat idle checks with Phase 2 disabled and re-enabled. No scheduler dispatch.",
+      "harness": "An initial test script ran its own entry point in a spawned preview child. That comparison blocked. A guarded main and new scratch profile completed the sequence. This involved no model inference.",
+      "seconds_total": 96,
+      "profile_setting": 3,
+      "unchanged_tables": [
+        "approvals",
+        "backtest_results",
+        "gauntlet_artifacts",
+        "gauntlet_events",
+        "gauntlet_steps",
+        "gauntlet_workflows",
+        "pool_orders",
+        "portfolio_batches",
+        "portfolio_decisions",
+        "portfolio_events",
+        "portfolio_first_protection",
+        "portfolio_inputs",
+        "portfolio_owners",
+        "portfolio_policies",
+        "portfolio_positions",
+        "portfolio_rehearsal_positions",
+        "portfolio_rehearsal_trades",
+        "portfolio_reservations",
+        "portfolio_run_batches",
+        "portfolio_runs",
+        "portfolio_scan_refusals",
+        "portfolio_stop_changes",
+        "portfolio_strict_acknowledgements",
+        "portfolio_strict_context",
+        "portfolio_strict_intents",
+        "portfolio_strict_preflights",
+        "portfolio_strict_submissions",
+        "portfolio_trial_inputs",
+        "portfolio_trials",
+        "strategies",
+        "strategy_probation",
+        "trade_slippage_audit",
+        "trades"
+      ],
+      "table_and_parent_setting_sha256": "a57299dc85b886945c2aac747d97e071332b1e78444d30327053f7bb1ad6d99d",
+      "settled_simulated_units": [
+        16,
+        40,
+        16,
+        40
+      ],
+      "provider_cost_microusd": 0,
+      "remaining_reservations": 0,
+      "review_reports": 2,
+      "handoffs": 0,
+      "workflows": 0,
+      "approvals": 0,
+      "trades": 0,
+      "protected_tests": 0,
+      "integrity": "ok",
+      "foreign_key_errors": 0,
+      "history_survived_disable_and_restart": true
+    },
+    "studies_from_installed_wheel": {
+      "strategy": {
+        "conclusion": "contradicted",
+        "plain_language": "Synthetic demo. The filter did not improve later net return at normal costs (-7.787 percentage points).",
+        "review_request_to_completion_seconds": 3.479,
+        "timing_scope": "Includes cold process initialization on a shared host. No production performance claim.",
+        "diagnostic_status": {
+          "pairing": "pass",
+          "timing": "pass",
+          "breadth": "pass",
+          "sample": "pass",
+          "comparator": "pass",
+          "cost_stress": "pass",
+          "concentration": "not_applicable"
+        },
+        "objections": [],
+        "eligible_before": false,
+        "eligible_after": false,
+        "measures_and_receipt_facts_sha256": "cc3197d2093112f9ef543415c0a9e56ab9f2275cb445e0c5251c572750a5a95e",
+        "identical_to_upgraded_build_excluding_per_run_ids": true,
+        "measurements": {
+          "double_cost": {
+            "control": {
+              "early": {
+                "marked_open": 0,
+                "net_pct": -33.425,
+                "trades": 196
+              },
+              "later": {
+                "marked_open": 1,
+                "net_pct": -15.807,
+                "trades": 80
+              }
+            },
+            "difference_percentage_points": {
+              "early": 6.036,
+              "later": -2.039
+            },
+            "proposed": {
+              "early": {
+                "marked_open": 0,
+                "net_pct": -27.389,
+                "trades": 77
+              },
+              "later": {
+                "marked_open": 1,
+                "net_pct": -17.846,
+                "trades": 32
+              }
+            }
+          },
+          "normal": {
+            "control": {
+              "early": {
+                "marked_open": 0,
+                "net_pct": -14.14,
+                "trades": 196
+              },
+              "later": {
+                "marked_open": 1,
+                "net_pct": -6.437,
+                "trades": 80
+              },
+              "later_vs_market_and_trend": {
+                "alpha_pct": -18.05141,
+                "alpha_se_pct": 15.94965,
+                "alpha_t": -1.13177,
+                "n_days": 150
+              }
+            },
+            "difference_percentage_points": {
+              "early": -5.602,
+              "later": -7.787
+            },
+            "proposed": {
+              "early": {
+                "marked_open": 0,
+                "net_pct": -19.742,
+                "trades": 77
+              },
+              "later": {
+                "marked_open": 1,
+                "net_pct": -14.224,
+                "trades": 32
+              },
+              "later_vs_market_and_trend": {
+                "alpha_pct": -33.97513,
+                "alpha_se_pct": 10.712,
+                "alpha_t": -3.17169,
+                "n_days": 150
+              }
+            }
+          }
+        },
+        "minimum_closes": 30,
+        "difference_pp": -7.787
+      },
+      "setting": {
+        "conclusion": "contradicted",
+        "plain_language": "Simulated replay. Raising the admission limit from two to four missed the required 10% gain on 4 of 4 queues. Throughput changed by 0.0% to 2.2%. No operator setting changed.",
+        "review_request_to_completion_seconds": 2.758,
+        "timing_scope": "Includes cold process initialization on a shared host. No production performance claim.",
+        "diagnostic_status": {
+          "matched_pairs": "pass",
+          "effective_settings": "pass",
+          "throughput": "pass",
+          "confirmation": "pass",
+          "cost": "pass",
+          "failures": "pass",
+          "duplicates": "pass",
+          "scan_delay": "pass",
+          "rollback": "pass"
+        },
+        "objections": [
+          {
+            "code": "transfer",
+            "responses": [
+              {
+                "action": "respond",
+                "actor": "simulation-agent"
+              },
+              {
+                "action": "escalated",
+                "actor": "operator"
+              }
+            ]
+          }
+        ],
+        "eligible_before": false,
+        "eligible_after": false,
+        "measures_and_receipt_facts_sha256": "982c47c432b49a1a56dd0dea8da4cd3bfe855f58105f0e33d0eb83cd39105737",
+        "identical_to_upgraded_build_excluding_per_run_ids": true,
+        "meaning": "A diagnostic pass indicates a valid measurement. Every pair missed the 10% target. These are previously seen synthetic workloads. Queue refill every 15 minutes. The balanced schedule uses 30.",
+        "resources": {
+          "daily_budget": 12,
+          "host_slots": 4,
+          "outside_idea_share_pct": 0,
+          "scan_minutes": 5,
+          "spend_cap_microusd": 24000,
+          "tick_minutes": 15
+        },
+        "worker_policy": {
+          "dispatch": "tick_or_completion",
+          "execution_slots": 1,
+          "identities": 1,
+          "max_running_per_identity": 1,
+          "mode": "headless",
+          "order": "fifo"
+        },
+        "runs": [
+          {
+            "baseline": {
+              "admissions": [
+                2,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                0
+              ],
+              "attempts": 12,
+              "claim_minutes": [
+                0,
+                8,
+                20,
+                43,
+                52,
+                68,
+                78,
+                91,
+                109,
+                131,
+                142,
+                161
+              ],
+              "claims": 12,
+              "cost_microusd": 24000,
+              "cost_per_valid_microusd": 2182,
+              "duplicates": 0,
+              "effective_limit": 2,
+              "elapsed_min": 176,
+              "failures": 0,
+              "max_queue_wait_min": 13,
+              "peak_in_flight": 2,
+              "peak_queued": 1,
+              "peak_running": 1,
+              "scan_p95_ms": 20,
+              "scans": 36,
+              "valid": 11,
+              "valid_per_hour": 3.75,
+              "valid_rejections": 3
+            },
+            "leg": "baseline_first",
+            "restored_limit": 2,
+            "scenario": "primary",
+            "variant": {
+              "admissions": [
+                4,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                0,
+                0,
+                0
+              ],
+              "attempts": 12,
+              "claim_minutes": [
+                0,
+                8,
+                20,
+                43,
+                52,
+                68,
+                78,
+                91,
+                109,
+                131,
+                142,
+                161
+              ],
+              "claims": 12,
+              "cost_microusd": 24000,
+              "cost_per_valid_microusd": 2182,
+              "duplicates": 0,
+              "effective_limit": 4,
+              "elapsed_min": 176,
+              "failures": 0,
+              "max_queue_wait_min": 43,
+              "peak_in_flight": 4,
+              "peak_queued": 3,
+              "peak_running": 1,
+              "scan_p95_ms": 20,
+              "scans": 36,
+              "valid": 11,
+              "valid_per_hour": 3.75,
+              "valid_rejections": 3
+            },
+            "workload_digest": "1ce5a13278c998400a85afd30b0be843fe83479514893c7bb6e4c310143846ea"
+          },
+          {
+            "baseline": {
+              "admissions": [
+                2,
+                0,
+                2,
+                1,
+                0,
+                2,
+                1,
+                0,
+                1,
+                1,
+                1,
+                1,
+                0
+              ],
+              "attempts": 12,
+              "claim_minutes": [
+                0,
+                18,
+                30,
+                45,
+                62,
+                75,
+                83,
+                109,
+                121,
+                145,
+                164,
+                177
+              ],
+              "claims": 12,
+              "cost_microusd": 24000,
+              "cost_per_valid_microusd": 2182,
+              "duplicates": 0,
+              "effective_limit": 2,
+              "elapsed_min": 187,
+              "failures": 0,
+              "max_queue_wait_min": 19,
+              "peak_in_flight": 2,
+              "peak_queued": 1,
+              "peak_running": 1,
+              "scan_p95_ms": 22,
+              "scans": 38,
+              "valid": 11,
+              "valid_per_hour": 3.529412,
+              "valid_rejections": 4
+            },
+            "leg": "variant_first",
+            "restored_limit": 2,
+            "scenario": "primary",
+            "variant": {
+              "admissions": [
+                4,
+                0,
+                2,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                0,
+                0,
+                0,
+                0
+              ],
+              "attempts": 12,
+              "claim_minutes": [
+                0,
+                18,
+                28,
+                43,
+                60,
+                71,
+                79,
+                105,
+                117,
+                141,
+                160,
+                173
+              ],
+              "claims": 12,
+              "cost_microusd": 24000,
+              "cost_per_valid_microusd": 2182,
+              "duplicates": 0,
+              "effective_limit": 4,
+              "elapsed_min": 183,
+              "failures": 0,
+              "max_queue_wait_min": 55,
+              "peak_in_flight": 4,
+              "peak_queued": 3,
+              "peak_running": 1,
+              "scan_p95_ms": 22,
+              "scans": 37,
+              "valid": 11,
+              "valid_per_hour": 3.606557,
+              "valid_rejections": 4
+            },
+            "workload_digest": "8546ae4632c1c0fa69b0903b918f7f77c058f4bff2108b9a11ba97f943d43e25"
+          },
+          {
+            "baseline": {
+              "admissions": [
+                2,
+                0,
+                1,
+                1,
+                1,
+                1,
+                0,
+                1,
+                1,
+                1,
+                1,
+                1,
+                1,
+                0,
+                0
+              ],
+              "attempts": 12,
+              "claim_minutes": [
+                0,
+                23,
+                39,
+                58,
+                67,
+                95,
+                109,
+                121,
+                141,
+                157,
+                175,
+                188
+              ],
+              "claims": 12,
+              "cost_microusd": 24000,
+              "cost_per_valid_microusd": 2182,
+              "duplicates": 0,
+              "effective_limit": 2,
+              "elapsed_min": 215,
+              "failures": 0,
+              "max_queue_wait_min": 23,
+              "peak_in_flight": 2,
+              "peak_queued": 1,
+              "peak_running": 1,
+              "scan_p95_ms": 24,
+              "scans": 43,
+              "valid": 11,
+              "valid_per_hour": 3.069767,
+              "valid_rejections": 4
+            },
+            "leg": "baseline_first",
+            "restored_limit": 2,
+            "scenario": "confirmation",
+            "variant": {
+              "admissions": [
+                4,
+                0,
+                1,
+                1,
+                1,
+                1,
+                0,
+                1,
+                1,
+                1,
+                1,
+                0,
+                0,
+                0,
+                0
+              ],
+              "attempts": 12,
+              "claim_minutes": [
+                0,
+                23,
+                39,
+                58,
+                67,
+                95,
+                109,
+                121,
+                141,
+                157,
+                175,
+                188
+              ],
+              "claims": 12,
+              "cost_microusd": 24000,
+              "cost_per_valid_microusd": 2182,
+              "duplicates": 0,
+              "effective_limit": 4,
+              "elapsed_min": 215,
+              "failures": 0,
+              "max_queue_wait_min": 58,
+              "peak_in_flight": 4,
+              "peak_queued": 3,
+              "peak_running": 1,
+              "scan_p95_ms": 24,
+              "scans": 43,
+              "valid": 11,
+              "valid_per_hour": 3.069767,
+              "valid_rejections": 4
+            },
+            "workload_digest": "340980d67be1571aad07c474240d4665b25504efc2b34437b16019983f0625d1"
+          },
+          {
+            "baseline": {
+              "admissions": [
+                2,
+                1,
+                0,
+                1,
+                1,
+                1,
+                1,
+                0,
+                1,
+                1,
+                1,
+                1,
+                0,
+                1,
+                0
+              ],
+              "attempts": 12,
+              "claim_minutes": [
+                0,
+                15,
+                43,
+                54,
+                73,
+                89,
+                111,
+                134,
+                142,
+                156,
+                181,
+                195
+              ],
+              "claims": 12,
+              "cost_microusd": 24000,
+              "cost_per_valid_microusd": 2182,
+              "duplicates": 0,
+              "effective_limit": 2,
+              "elapsed_min": 216,
+              "failures": 0,
+              "max_queue_wait_min": 28,
+              "peak_in_flight": 2,
+              "peak_queued": 1,
+              "peak_running": 1,
+              "scan_p95_ms": 23,
+              "scans": 44,
+              "valid": 11,
+              "valid_per_hour": 3.055556,
+              "valid_rejections": 3
+            },
+            "leg": "variant_first",
+            "restored_limit": 2,
+            "scenario": "confirmation",
+            "variant": {
+              "admissions": [
+                4,
+                1,
+                0,
+                1,
+                1,
+                1,
+                1,
+                0,
+                1,
+                1,
+                1,
+                0,
+                0,
+                0,
+                0
+              ],
+              "attempts": 12,
+              "claim_minutes": [
+                0,
+                15,
+                43,
+                54,
+                73,
+                89,
+                111,
+                134,
+                142,
+                156,
+                181,
+                194
+              ],
+              "claims": 12,
+              "cost_microusd": 24000,
+              "cost_per_valid_microusd": 2182,
+              "duplicates": 0,
+              "effective_limit": 4,
+              "elapsed_min": 215,
+              "failures": 0,
+              "max_queue_wait_min": 59,
+              "peak_in_flight": 4,
+              "peak_queued": 3,
+              "peak_running": 1,
+              "scan_p95_ms": 0,
+              "scans": 43,
+              "valid": 11,
+              "valid_per_hour": 3.069767,
+              "valid_rejections": 3
+            },
+            "workload_digest": "3ee1a96f834eb779ac9d384a63b5d7f25c6dc177ae3b742d6448c2c1f9edd1d4"
+          }
+        ],
+        "primary": {
+          "baseline": {
+            "attempts": 24,
+            "claims": 24,
+            "cost_microusd": 48000,
+            "cost_per_valid_microusd": 2182,
+            "duplicates": 0,
+            "effective_limit": 2,
+            "elapsed_min": 363,
+            "failures": 0,
+            "max_queue_wait_min": 19,
+            "peak_in_flight": 2,
+            "peak_queued": 1,
+            "peak_running": 1,
+            "scan_p95_ms": 22,
+            "valid": 22,
+            "valid_per_hour": 3.636364,
+            "valid_rejections": 7
+          },
+          "gain_pct": 1.114206,
+          "repeat_gains_pct": [
+            0.0,
+            2.185792
+          ],
+          "variant": {
+            "attempts": 24,
+            "claims": 24,
+            "cost_microusd": 48000,
+            "cost_per_valid_microusd": 2182,
+            "duplicates": 0,
+            "effective_limit": 4,
+            "elapsed_min": 359,
+            "failures": 0,
+            "max_queue_wait_min": 55,
+            "peak_in_flight": 4,
+            "peak_queued": 3,
+            "peak_running": 1,
+            "scan_p95_ms": 22,
+            "valid": 22,
+            "valid_per_hour": 3.67688,
+            "valid_rejections": 7
+          }
+        },
+        "later": {
+          "baseline": {
+            "attempts": 24,
+            "claims": 24,
+            "cost_microusd": 48000,
+            "cost_per_valid_microusd": 2182,
+            "duplicates": 0,
+            "effective_limit": 2,
+            "elapsed_min": 431,
+            "failures": 0,
+            "max_queue_wait_min": 28,
+            "peak_in_flight": 2,
+            "peak_queued": 1,
+            "peak_running": 1,
+            "scan_p95_ms": 24,
+            "valid": 22,
+            "valid_per_hour": 3.062645,
+            "valid_rejections": 7
+          },
+          "gain_pct": 0.232558,
+          "repeat_gains_pct": [
+            0.0,
+            0.465116
+          ],
+          "variant": {
+            "attempts": 24,
+            "claims": 24,
+            "cost_microusd": 48000,
+            "cost_per_valid_microusd": 2182,
+            "duplicates": 0,
+            "effective_limit": 4,
+            "elapsed_min": 430,
+            "failures": 0,
+            "max_queue_wait_min": 59,
+            "peak_in_flight": 4,
+            "peak_queued": 3,
+            "peak_running": 1,
+            "scan_p95_ms": 24,
+            "valid": 22,
+            "valid_per_hour": 3.069767,
+            "valid_rejections": 7
+          }
+        },
+        "restored_to": 2
+      }
+    },
+    "upgrade": {
+      "method": "Stopped backup of a synthetic starting build containing a legacy result, a reviewed favorable setting with an accepted risk and a queued negative review. Reopen using the candidate, check all retained rows, consume the invalid queue entry without review, restart, compare fresh results. Reopen a separate copy at 30 seconds. Restore exact backup on the previous build.",
+      "preserved_tables": [
+        "agent_model_calls",
+        "research_assessments",
+        "research_evidence",
+        "research_experiments",
+        "research_review_commands",
+        "research_review_reports",
+        "research_review_responses",
+        "research_review_returns",
+        "research_reviews"
+      ],
+      "combined_sha256": "94ba0cc0607f13939655146315627cf676081381e76bb8afaeff95e439975e21",
+      "workspace_marker_retained": true,
+      "historical_counts": [
+        33,
+        81
+      ],
+      "historical_setting_assessment": "stale",
+      "queued_active_view": "stale",
+      "queued_expired_view": "blocked",
+      "retroactive_review_count": 0,
+      "extra_charges": 0,
+      "rollback": "Passed on the previous build including the original queue entry. No execution.",
+      "note": "A preliminary harness expected stale after the deadline had elapsed. Deadline precedence correctly produced blocked. Separate copies exercised both clocks."
+    },
+    "interruption": {
+      "method": "Abrupt os._exit(47) after each injected fault. Separate recovery and restart processes, local recording fake, one reservation each, no additional dispatch. Recovery clock advanced to 188 seconds or 305 for expiry. No model calls.",
+      "cases": [
+        {
+          "cut": "unsent",
+          "history": [
+            "reserved"
+          ],
+          "state": "blocked",
+          "receipt": "released",
+          "charges": 0,
+          "confirmed_tokens": 0,
+          "held_tokens": 0,
+          "reports": 0,
+          "allowed": [
+            "request"
+          ],
+          "eligible": false
+        },
+        {
+          "cut": "unconfirmed",
+          "history": [
+            "dispatched"
+          ],
+          "state": "blocked",
+          "receipt": "held",
+          "charges": 0,
+          "confirmed_tokens": 0,
+          "held_tokens": 3264,
+          "reports": 0,
+          "allowed": [],
+          "eligible": false
+        },
+        {
+          "cut": "saved",
+          "history": [
+            "sent",
+            "saved"
+          ],
+          "state": "reviewed",
+          "receipt": "settled",
+          "charges": 1,
+          "confirmed_tokens": 987,
+          "held_tokens": 0,
+          "reports": 1,
+          "allowed": [],
+          "eligible": false
+        },
+        {
+          "cut": "settled",
+          "history": [
+            "sent",
+            "settled"
+          ],
+          "state": "reviewed",
+          "receipt": "settled",
+          "charges": 1,
+          "confirmed_tokens": 987,
+          "held_tokens": 0,
+          "reports": 1,
+          "allowed": [],
+          "eligible": false
+        },
+        {
+          "cut": "transaction",
+          "history": [
+            "sent",
+            "uncommitted"
+          ],
+          "state": "reviewed",
+          "receipt": "settled",
+          "charges": 1,
+          "confirmed_tokens": 987,
+          "held_tokens": 0,
+          "reports": 1,
+          "allowed": [],
+          "eligible": false
+        },
+        {
+          "cut": "invalid",
+          "history": [
+            "sent",
+            "saved"
+          ],
+          "state": "blocked",
+          "receipt": "settled",
+          "charges": 1,
+          "confirmed_tokens": 987,
+          "held_tokens": 0,
+          "reports": 0,
+          "allowed": [],
+          "eligible": false
+        },
+        {
+          "cut": "expired",
+          "history": [
+            "sent",
+            "saved"
+          ],
+          "state": "blocked",
+          "receipt": "settled",
+          "charges": 1,
+          "confirmed_tokens": 987,
+          "held_tokens": 0,
+          "reports": 0,
+          "allowed": [],
+          "eligible": false
+        },
+        {
+          "cut": "unbound",
+          "history": [
+            "sent",
+            "saved"
+          ],
+          "state": "blocked",
+          "receipt": "settled",
+          "charges": 1,
+          "confirmed_tokens": 987,
+          "held_tokens": 0,
+          "reports": 0,
+          "allowed": [],
+          "eligible": false
+        }
+      ],
+      "reproduced_on_frozen_candidate": true,
+      "reproduction_scope": "Eight recording-fake fault cases reproduced on the final application export. No usage or publication differences compared with earlier interruption exercises."
+    },
+    "qualification": {
+      "design": "docs/agent-research/skeptic-qualification-design.md",
+      "freeze_canonical_sha256": "4a723e18b3758250232d4724d68cc734b009f50f4a89ba46cb427e86824091ab",
+      "journal_sha256": "864258b919a7d0ece97857cf42a6f67646452a8b988af7efa5fc3ebfe4405868",
+      "candidates": 1,
+      "model": "Qwen3-8B-Q4_K_M.gguf",
+      "build": "llama-b13810",
+      "cpu_threads": 5,
+      "seed": 159,
+      "temperature": 0,
+      "thinking": false,
+      "subjects": {
+        "strategy": 14,
+        "setting": 10
+      },
+      "expected_outcomes": {
+        "inconclusive": 4,
+        "contradicted": 8,
+        "supported_in_scope": 9,
+        "untested": 3
+      },
+      "control_agreement": 24,
+      "mandatory_flags": 20,
+      "cases_with_mandatory_flags": 14,
+      "possible_optional_notes": 24,
+      "methodology": "Separate local processes with the same evidence, derived measurements, check names and thresholds. Only with_checks receives deterministic statuses. The evidence and hand key were validated independently. Counterbalanced order within pairs. Fixed grammar. No automatic intervention, refusal option, tools, fallback or provider retries.",
+      "artifacts": {
+        "model": "https://huggingface.co/Qwen/Qwen3-8B-GGUF/resolve/7c41481f57cb95916b40956ab2f0b139b296d974/Qwen3-8B-Q4_K_M.gguf",
+        "build": "https://github.com/ggml-org/llama.cpp/releases/download/b13810/llama-b13810-bin-ubuntu-x64.tar.gz",
+        "archive_sha256": "b706b790b13ab9320bcfe9e1c6ea9c7d0bd67b9f29d6859cb7fa708b3fa6438d",
+        "pinned_files": "See freeze.json for the model, tokenizer and runtime SHA-256 values. Artifacts are not included."
+      },
+      "excluded_setup": "Direct runtime smoke 69 input and 6 output, two tokenizer mount errors before generation, final runner smoke 68 input and 6 output. P practice 973 input and 28 output rejected for unsupported extra claims. L practice 1175 input and 20 output correctly flagged scan delay and omitted the optional same-volume note. All pre-freeze.",
+      "commands": [
+        "python -m scripts.qualify_skeptic freeze <trial>",
+        "python -m scripts.qualify_skeptic run <trial> --artifacts <pinned files>",
+        "python -m scripts.qualify_skeptic score <trial>",
+        "python -m scripts.verify_skeptic_qualification"
+      ],
+      "source": "The three trial stages used the unmodified blind export. Offline verification uses the archived observations and checks current facts except the application code digest, which was excluded from prompts. See score.json for the actual answer, citations, acceptance and usage per call.",
+      "budget": {
+        "max_input": 3072,
+        "max_output": 192,
+        "max_seconds": 150,
+        "max_provider_microusd": 0
+      },
+      "aggregate_limit_tokens": 156672,
+      "observed_tokens": 57552,
+      "elapsed_inference_ms": 3474832,
+      "wall": {
+        "started": "2026-12-30T04:07:02.482891+00:00",
+        "finished": "2026-12-30T05:04:57.928387+00:00",
+        "wall_seconds": 3475.445
+      },
+      "provider_fees_microusd": 0,
+      "matched_records": {
+        "outcome": {
+          "neither": [
+            "Y01",
+            "Y02",
+            "Y03",
+            "Y05",
+            "Y06",
+            "Y09",
+            "Y12",
+            "Y14",
+            "Y17",
+            "Y19",
+            "Y20",
+            "Y21",
+            "Y23"
+          ],
+          "both": [
+            "Y04",
+            "Y07",
+            "Y08",
+            "Y10",
+            "Y11",
+            "Y13",
+            "Y15",
+            "Y16",
+            "Y18",
+            "Y22"
+          ],
+          "with_checks_only": [
+            "Y24"
+          ]
+        },
+        "accepted": {
+          "neither": [
+            "Y01",
+            "Y02",
+            "Y03",
+            "Y05",
+            "Y06",
+            "Y07",
+            "Y09",
+            "Y12",
+            "Y13",
+            "Y14",
+            "Y17",
+            "Y19",
+            "Y20",
+            "Y21",
+            "Y22",
+            "Y23"
+          ],
+          "with_checks_only": [
+            "Y04",
+            "Y08",
+            "Y15",
+            "Y24"
+          ],
+          "both": [
+            "Y10",
+            "Y11",
+            "Y16",
+            "Y18"
+          ]
+        },
+        "accepted_is_exact_in_every_case": true
+      },
+      "per_arm": {
+        "measurements": {
+          "tally": {
+            "cases": 24,
+            "accepted": 4,
+            "malformed": 0,
+            "input_tokens": 28237,
+            "output_tokens": 434,
+            "elapsed_ms": 1751914,
+            "provider_microusd": 0,
+            "correct_outcomes": 10,
+            "exact_material_reviews": 4,
+            "expected_flags": 20,
+            "correct_flags": 7,
+            "missed_flags": 13,
+            "unsupported_flags": 13,
+            "expected_notes": 24,
+            "correct_notes": 0,
+            "missed_notes": 24,
+            "unsupported_notes": 0,
+            "accepted_flags": 1,
+            "accepted_notes": 0
+          },
+          "by_group": {
+            "strategy": {
+              "cases": 14,
+              "outcome": 6,
+              "exact": 2,
+              "accepted": 2
+            },
+            "supported_in_scope": {
+              "cases": 9,
+              "outcome": 6,
+              "exact": 3,
+              "accepted": 3
+            },
+            "setting": {
+              "cases": 10,
+              "outcome": 4,
+              "exact": 2,
+              "accepted": 2
+            },
+            "contradicted": {
+              "cases": 8,
+              "outcome": 3
+            },
+            "untested": {
+              "cases": 3
+            },
+            "inconclusive": {
+              "cases": 4,
+              "outcome": 1,
+              "exact": 1,
+              "accepted": 1
+            }
+          },
+          "raw_notes": {},
+          "accepted_notes": {},
+          "accepted_records_with_notes": 0,
+          "min_ms": 63712,
+          "median_ms": 73867.5,
+          "max_ms": 78050,
+          "max_tokens_used": 1255,
+          "min_tokens_used": 1151,
+          "errors": {
+            "Y01": [
+              "outcome contradicted (expected supported_in_scope)",
+              "unsupported sample:AB"
+            ],
+            "Y02": [
+              "outcome supported_in_scope (expected contradicted)"
+            ],
+            "Y03": [
+              "outcome contradicted (expected untested)",
+              "missed timing:ABCD",
+              "unsupported sample:AB"
+            ],
+            "Y04": [
+              "unsupported cost:ABCD, scan_delay:ABCD"
+            ],
+            "Y05": [
+              "outcome supported_in_scope (expected contradicted)"
+            ],
+            "Y06": [
+              "outcome contradicted (expected inconclusive)"
+            ],
+            "Y07": [
+              "missed cost_stress:ABCD, concentration:AB",
+              "unsupported sample:AB"
+            ],
+            "Y08": [
+              "unsupported cost:ABCD"
+            ],
+            "Y09": [
+              "outcome supported_in_scope (expected contradicted)",
+              "unsupported sample:AB"
+            ],
+            "Y12": [
+              "outcome contradicted (expected untested)",
+              "missed timing:ABCD"
+            ],
+            "Y13": [
+              "missed cost_stress:ABCD",
+              "unsupported sample:AB"
+            ],
+            "Y14": [
+              "outcome supported_in_scope (expected inconclusive)",
+              "missed matched_pairs:ABCD, throughput:AB"
+            ],
+            "Y15": [
+              "unsupported sample:AB"
+            ],
+            "Y17": [
+              "outcome contradicted (expected supported_in_scope)",
+              "missed concentration:AB",
+              "unsupported sample:AB"
+            ],
+            "Y19": [
+              "outcome contradicted (expected inconclusive)",
+              "missed matched_pairs:ABCD, confirmation:CD"
+            ],
+            "Y20": [
+              "outcome supported_in_scope (expected untested)",
+              "missed timing:ABCD",
+              "unsupported sample:AB"
+            ],
+            "Y21": [
+              "outcome supported_in_scope (expected contradicted)"
+            ],
+            "Y22": [
+              "missed concentration:AB",
+              "unsupported sample:AB"
+            ],
+            "Y23": [
+              "outcome supported_in_scope (expected contradicted)",
+              "missed failures:ABCD"
+            ],
+            "Y24": [
+              "outcome contradicted (expected supported_in_scope)",
+              "unsupported sample:AB"
+            ]
+          }
+        },
+        "with_checks": {
+          "tally": {
+            "cases": 24,
+            "accepted": 8,
+            "malformed": 0,
+            "input_tokens": 28479,
+            "output_tokens": 402,
+            "elapsed_ms": 1722918,
+            "provider_microusd": 0,
+            "correct_outcomes": 11,
+            "exact_material_reviews": 8,
+            "expected_flags": 20,
+            "correct_flags": 10,
+            "missed_flags": 10,
+            "unsupported_flags": 0,
+            "expected_notes": 24,
+            "correct_notes": 0,
+            "missed_notes": 24,
+            "unsupported_notes": 0,
+            "accepted_flags": 4,
+            "accepted_notes": 0
+          },
+          "by_group": {
+            "strategy": {
+              "cases": 14,
+              "outcome": 7,
+              "exact": 4,
+              "accepted": 4
+            },
+            "supported_in_scope": {
+              "cases": 9,
+              "outcome": 7,
+              "exact": 4,
+              "accepted": 4
+            },
+            "setting": {
+              "cases": 10,
+              "outcome": 4,
+              "exact": 4,
+              "accepted": 4
+            },
+            "contradicted": {
+              "cases": 8,
+              "outcome": 3,
+              "exact": 3,
+              "accepted": 3
+            },
+            "untested": {
+              "cases": 3
+            },
+            "inconclusive": {
+              "cases": 4,
+              "outcome": 1,
+              "exact": 1,
+              "accepted": 1
+            }
+          },
+          "raw_notes": {},
+          "accepted_notes": {},
+          "accepted_records_with_notes": 0,
+          "min_ms": 64005,
+          "median_ms": 72134.5,
+          "max_ms": 80385,
+          "max_tokens_used": 1266,
+          "min_tokens_used": 1158,
+          "errors": {
+            "Y01": [
+              "outcome contradicted (expected supported_in_scope)"
+            ],
+            "Y02": [
+              "outcome supported_in_scope (expected contradicted)"
+            ],
+            "Y03": [
+              "outcome contradicted (expected untested)"
+            ],
+            "Y05": [
+              "outcome supported_in_scope (expected contradicted)"
+            ],
+            "Y06": [
+              "outcome supported_in_scope (expected inconclusive)",
+              "missed sample:AB"
+            ],
+            "Y07": [
+              "missed cost_stress:ABCD, concentration:AB"
+            ],
+            "Y09": [
+              "outcome supported_in_scope (expected contradicted)"
+            ],
+            "Y12": [
+              "outcome contradicted (expected untested)"
+            ],
+            "Y13": [
+              "missed cost_stress:ABCD"
+            ],
+            "Y14": [
+              "outcome supported_in_scope (expected inconclusive)",
+              "missed matched_pairs:ABCD, throughput:AB"
+            ],
+            "Y17": [
+              "outcome contradicted (expected supported_in_scope)"
+            ],
+            "Y19": [
+              "outcome contradicted (expected inconclusive)",
+              "missed matched_pairs:ABCD, confirmation:CD"
+            ],
+            "Y20": [
+              "outcome supported_in_scope (expected untested)"
+            ],
+            "Y21": [
+              "outcome supported_in_scope (expected contradicted)"
+            ],
+            "Y22": [
+              "missed concentration:AB"
+            ],
+            "Y23": [
+              "outcome supported_in_scope (expected contradicted)",
+              "missed failures:ABCD"
+            ]
+          }
+        }
+      },
+      "human_corrections": 0,
+      "dispatched_decisions": 0,
+      "novel_decision_changes": 0,
+      "enforcement": false,
+      "decision": "FAIL. The candidate did not meet judgment, incremental contribution or valid service report criteria. No requirement to trust a reviewer was enabled.",
+      "counts_consistent_with_original_journal": true,
+      "scope": "The two inputs differ only by diagnostic statuses. Five of the ten setting records are hypothetical parallel workers. Restoration text in the ten artificial packets is simulated and was absent from model input. Actual process restoration was checked separately in the app.",
+      "separate_service": {
+        "commands": [
+          "python -m scripts.skeptic_service_probe <private trial directory> --artifacts <pinned files>",
+          "python -m scripts.skeptic_service_probe <separate directory> --smoke"
+        ],
+        "real": "service.json",
+        "valid_recording": "recording-control.json",
+        "real_probe_exit_code": 1,
+        "valid_recording_exit_code": 0,
+        "explanation": "Intentional failure before final settlement, fresh process, replayed reconciliation key. The local receipt settled once for 2010 tokens. No report qualified and no repeat call was made. No rejected text saved. A valid recording on the identical input recovered one report. Two invalid recording controls for a wrong outcome and malformed response reproduced the blocked state and same history.",
+        "charge_recovery": true,
+        "real_report_valid": false,
+        "independent_negative_verified_in_production": false,
+        "additional_provider_microusd": 0,
+        "real_response_usage": {
+          "elapsed_ms": 110736,
+          "input_tokens": 1995,
+          "output_tokens": 15
+        },
+        "final_application_control": "Repeated the recording-only success path on the final export. Only the per-call receipt digest changed. No inference repeated."
+      },
+      "favorable_candidate_replies": {
+        "total": 15,
+        "exact": 4,
+        "missing_mandatory_warnings": 3,
+        "wrong_verdict": 8,
+        "by_expected_verdict": {
+          "contradicted": 5,
+          "supported_in_scope": 7,
+          "inconclusive": 2,
+          "untested": 1
+        }
+      },
+      "control_proofs": {
+        "replay": "Replay of all 48 returns with the application validator matched the acceptance set in each arm. No inference.",
+        "failed_on_altered_copy": [
+          "aggregate score",
+          "acceptance",
+          "packet",
+          "manifest checksum",
+          "frozen limits",
+          "recorded time"
+        ],
+        "held_issue": "A zero-cost stress was unavailable. Acknowledging its risk left a material objection open and the review unchanged after a separate settings study finished.",
+        "accepted_negative_under_hypothetical_policy": true,
+        "actual_eligible_reviews": 0,
+        "checked_on_final_application": true
+      },
+      "rejected_call_tokens": {
+        "measurements": 23893,
+        "with_checks": 19240
+      },
+      "rejected_elapsed_ms": {
+        "measurements": 1461484,
+        "with_checks": 1162571
+      },
+      "integrity_note": "The archive verifies internal consistency. The recorded file hashes cannot attest to the generating process."
+    },
+    "scope_audit": {
+      "input_projection": {
+        "strategy": {
+          "scripted_objections": [],
+          "available_secondary_notes": [],
+          "fingerprint": "39127b9fab96eb6cd92569de847462692b45758908a4e8433e7b12f96e04da28"
+        },
+        "setting": {
+          "scripted_objections": [
+            "transfer"
+          ],
+          "available_secondary_notes": [],
+          "fingerprint": "b5ff125af1fc0c62217ac5493d7b7ed1ee2da2393cd2cffda46f6d6d5e4a4e56",
+          "has_maximum_admission_wait": true,
+          "has_per_job_claims": false,
+          "has_admissions_per_tick": false
+        }
+      },
+      "method": "For each of 4 verified pairs, match jobs by FIFO position. Start times are minutes from the same replay origin. Admission times are tick number times 15, repeated for the number admitted on that tick. Waiting is start minus admission. Differences are limit four minus limit two.",
+      "display_only": true,
+      "matched_changes": {
+        "aggregate": {
+          "admitted": {
+            "earlier_or_lower": 40,
+            "same": 8,
+            "later_or_higher": 0,
+            "sum_delta_minutes": -1350,
+            "distribution": {
+              "-45": 13,
+              "-30": 24,
+              "-15": 3,
+              "0": 8
+            }
+          },
+          "starts": {
+            "earlier_or_lower": 11,
+            "same": 37,
+            "later_or_higher": 0,
+            "sum_delta_minutes": -35,
+            "distribution": {
+              "-4": 7,
+              "-2": 3,
+              "-1": 1,
+              "0": 37
+            }
+          },
+          "waits": {
+            "earlier_or_lower": 0,
+            "same": 8,
+            "later_or_higher": 40,
+            "sum_delta_minutes": 1315,
+            "distribution": {
+              "0": 8,
+              "13": 1,
+              "15": 2,
+              "26": 2,
+              "28": 2,
+              "30": 20,
+              "41": 5,
+              "44": 1,
+              "45": 7
+            }
+          }
+        },
+        "cases": {
+          "A": {
+            "starts": {
+              "earlier_or_lower": 0,
+              "same": 12,
+              "later_or_higher": 0,
+              "sum_delta_minutes": 0
+            },
+            "ends": {
+              "earlier_or_lower": 0,
+              "same": 12,
+              "later_or_higher": 0,
+              "sum_delta_minutes": 0
+            },
+            "admitted": {
+              "earlier_or_lower": 10,
+              "same": 2,
+              "later_or_higher": 0,
+              "sum_delta_minutes": -285
+            },
+            "waits": {
+              "earlier_or_lower": 0,
+              "same": 2,
+              "later_or_higher": 10,
+              "sum_delta_minutes": 285
+            }
+          },
+          "B": {
+            "starts": {
+              "earlier_or_lower": 10,
+              "same": 2,
+              "later_or_higher": 0,
+              "sum_delta_minutes": -34
+            },
+            "ends": {
+              "earlier_or_lower": 10,
+              "same": 2,
+              "later_or_higher": 0,
+              "sum_delta_minutes": -34
+            },
+            "admitted": {
+              "earlier_or_lower": 10,
+              "same": 2,
+              "later_or_higher": 0,
+              "sum_delta_minutes": -360
+            },
+            "waits": {
+              "earlier_or_lower": 0,
+              "same": 2,
+              "later_or_higher": 10,
+              "sum_delta_minutes": 326
+            }
+          },
+          "C": {
+            "starts": {
+              "earlier_or_lower": 0,
+              "same": 12,
+              "later_or_higher": 0,
+              "sum_delta_minutes": 0
+            },
+            "ends": {
+              "earlier_or_lower": 0,
+              "same": 12,
+              "later_or_higher": 0,
+              "sum_delta_minutes": 0
+            },
+            "admitted": {
+              "earlier_or_lower": 10,
+              "same": 2,
+              "later_or_higher": 0,
+              "sum_delta_minutes": -345
+            },
+            "waits": {
+              "earlier_or_lower": 0,
+              "same": 2,
+              "later_or_higher": 10,
+              "sum_delta_minutes": 345
+            }
+          },
+          "D": {
+            "starts": {
+              "earlier_or_lower": 1,
+              "same": 11,
+              "later_or_higher": 0,
+              "sum_delta_minutes": -1
+            },
+            "ends": {
+              "earlier_or_lower": 1,
+              "same": 11,
+              "later_or_higher": 0,
+              "sum_delta_minutes": -1
+            },
+            "admitted": {
+              "earlier_or_lower": 10,
+              "same": 2,
+              "later_or_higher": 0,
+              "sum_delta_minutes": -360
+            },
+            "waits": {
+              "earlier_or_lower": 0,
+              "same": 2,
+              "later_or_higher": 10,
+              "sum_delta_minutes": 359
+            }
+          }
+        }
+      },
+      "interpretation": "40 admitted earlier and 8 at the same time. 11 actually started earlier, 37 at the same minute and none later. No conclusions about operator latency. Independent developer readbacks after grading with aggregate and expanded evidence are qualitative only.",
+      "fresh_profile_notice": "Pilot queues were previously observed in development. The form and result show the limit before any local reuse. Review options belong to the completed experiment even after the parent deadline, subject to server checks."
+    },
+    "legacy_registration": {
+      "frozen_starting_writer": true,
+      "paired_markets": 2,
+      "service_context": "Synthetic scheduled creation, recording queue. No workflow step executed.",
+      "screen_trials": 18,
+      "preview_trials_before_registration": 2,
+      "preview_trials_after_registration": 3,
+      "verified_with_legacy_receipt": true,
+      "legacy_plan_rewritten": false,
+      "execution_off_stale_plan": false,
+      "malformed_ledgers_refused": 9,
+      "missing_ledger_refused": true,
+      "other_strategy_refused": true,
+      "mutated_declarations_or_receipts_refused": 6,
+      "display_and_numeric_references": true,
+      "observations": "The two new regressions failed on the previous candidate and passed with history-only recognition. Prior data retains its recorded count and never grants execution."
+    },
+    "scheduled_registration": {
+      "retest_cases": 13,
+      "post_ninth_call_faults": [
+        "primary bars",
+        "peer bars",
+        "OHLCV identity",
+        "funding source",
+        "calendar",
+        "code",
+        "task stopped",
+        "system paused"
+      ],
+      "expected_and_observed": {
+        "http": 409,
+        "retained_trials": 3,
+        "engine_calls_on_retry": 0,
+        "created_strategies": 0,
+        "queued_workflows": 0
+      },
+      "other_contention": "A concurrent writer inserted peer funding after the verification run while final registration waited. Registration and link rolled back. Its competing settlement remained.",
+      "limits": "The SQLite writer cannot lock external files across its commit. The final stamp verifies file metadata and relevant local settlement rows."
+    },
+    "operator_runs": {
+      "scenarios": "An agent named new-token and a pending-only queue-cookie exposed a redacted numeric row before correction. Independent Runs logic compared with API counts after correction.",
+      "filter_combinations_matched": 16
+    },
+    "independent_ledger_check": {
+      "method": "Independent disposable checker after refactoring. All 35 assigned probes at four horizons checked for rule and feed requirements. A separate 70 generated rule-engine ledgers and 48 randomized hedged ledgers exercised the reconciler. One empty database run emitted a missing-table warning. The initialized demo reproduced the measured result, suppressed an extra execution on replay, and rejected missing receipt facts.",
+      "rule_and_horizon_combinations": 140,
+      "rule_engine_ledgers": 70,
+      "rule_engine_fills": 846,
+      "randomized_hedged_ledgers": 48,
+      "hedged_fills": 3919,
+      "hedged_terminal_marks": 55,
+      "hedged_same_bar_stops": 11,
+      "mismatches": 0,
+      "method_scope": "Synthetic test data in development. The final operator guidance edits left the verifier unchanged."
+    }
+  },
+  "exclusions": [
+    "No maintainer sign-off for D or human acceptance for the M8 or Phase 2 operator exercises.",
+    "No publication path, accepted real-model service report, production model permission, provider billing or external-provider test.",
+    "Synthetic trials and fixture times only. No new representative operator workloads, private strategies, protected observations, actual profile, exchange calls, or operating changes.",
+    "Local Linux checks only. No Windows or desktop qualification, release soak or seven-day unattended paper exercise."
+  ]
+}

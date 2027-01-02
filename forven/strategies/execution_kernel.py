@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from forven.regime import RANGE_BOUND
+from forven.regime_labels import RANGE_BOUND
 from forven.strategies.execution_costs import round_trip_drag as round_trip_drag, trade_drag as _trade_drag
 from forven.strategies import sizing as _sizing
 from forven.strategies.base import DirectionalSignals  # noqa: F401  (re-exported for callers)
@@ -163,6 +163,9 @@ class KernelResult:
     # Closed-bar exit decisions independent of the replay's current position.
     # Actual fills can survive a historical stop and still need these exits.
     exit_signals: dict[str, list[str]] = field(default_factory=dict)
+    # The pool consults its own confirmed fills, independently of simulated occupancy.
+    # None means this producer cannot attest to raw last-bar decisions.
+    entry_signals: dict[str, dict] | None = None
 
 
 def funding_window(
@@ -578,6 +581,7 @@ def simulate(
     # fields (fill, stop level, size) are left to the caller: the fill is the caller's
     # current mark, and the stop distance needs that mark (the ATR itself — the last
     # CLOSED bar's, same no-lookahead convention as the loop — is exported).
+    entry_signals: dict[str, dict] = {}
     pending_entries: dict[str, dict] = {}
     pending_exits: dict[str, dict] = {}
     last_idx = len(df) - 1
@@ -603,23 +607,27 @@ def simulate(
                         "signal_time": last_time,
                     }
             entry_series = signals.long_entries if direction == "long" else signals.short_entries
-            if (at is None or direction in pending_exits) and bool(entry_series.iloc[last_idx]):
+            if bool(entry_series.iloc[last_idx]):
                 atr_value = (
                     float(atr_vals[last_idx])
                     if (ec["sizing_mode"] == "atr" and atr_vals is not None)
                     else None
                 )
-                pending_entries[direction] = {
+                entry_signals[direction] = {
                     "direction": direction,
                     "signal_time": last_time,
                     "atr_value": atr_value,
                     "regime": regimes.iloc[last_idx] if regimes is not None and len(regimes) > last_idx else RANGE_BOUND,
                 }
 
+                if at is None or direction in pending_exits:
+                    pending_entries[direction] = dict(entry_signals[direction])
+
     open_positions = {direction: at for direction, at in active_trades.items() if at is not None}
     return KernelResult(
         closed_trades=trades, open_positions=open_positions, closed_gross=closed_gross,
         pending_entries=pending_entries, pending_exits=pending_exits, ec=ec, funding=funding,
+        entry_signals=entry_signals,
         exit_signals={
             direction: [str(df.index[i]) for i in range(max(int(warmup), 0), len(df))
                         if bool((signals.long_exits if direction == "long" else signals.short_exits).iloc[i])]

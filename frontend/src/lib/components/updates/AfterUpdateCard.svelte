@@ -2,7 +2,7 @@
 	import { onMount } from 'svelte';
 	import { fade, fly } from 'svelte/transition';
 	import {
-		readJustUpdated,
+		readCurrentUpdateReceipt,
 		clearJustUpdated,
 		updatePanelOpen,
 		type JustUpdated,
@@ -12,7 +12,11 @@
 	let record: JustUpdated | null = null;
 
 	onMount(() => {
-		record = readJustUpdated();
+		let mounted = true;
+		void readCurrentUpdateReceipt().then((current) => {
+			if (mounted) record = current;
+		});
+		return () => { mounted = false; };
 	});
 
 	function close() {

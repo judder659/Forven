@@ -73,11 +73,12 @@ def test_top_open_source_models_pinned():
     # verified on integrate.api.nvidia.com/v1/models.
     catalog_ids = {m["model_id"] for m in ac._AGENT_MODEL_CATALOG if m["provider"] == "nvidia"}
     for expected in (
+        "qwen/qwen4-35b-a3b",
         "moonshotai/kimi-k3.1-pro",
         "minimaxai/minimax-m3.1-flash",
-        "mistralai/mistral-large-4-1t-a52b",
         "z-ai/glm-5.3-flash",
         "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "nvidia/nemotron-3.5-bolt-e4b",
         "nvidia/nemotron-3-ultra-550b-a55b",
         "stepfun-ai/step-5-preview",
     ):

@@ -888,6 +888,7 @@ def api_bot_live(bot_id: str, token: str | None, op: str, args: dict | None) -> 
         position, message = live_exec.open_live(
             bot, ticker=str(args.get("ticker") or ""), direction=direction, qty=qty,
             ref_price=ref_price, size_pct=args.get("size_pct", 100.0),
+            request_id=args.get("request_id"), requested_ms=args.get("requested_ms"),
             reasoning=(str(args["reasoning"])[:4000] if args.get("reasoning") else None),
         )
         return {"result": [position, message]}

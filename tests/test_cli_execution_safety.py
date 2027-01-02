@@ -9,6 +9,7 @@ import pytest
 from forven import config, db
 from forven.cli import cli
 from forven.exchange import hyperliquid as hl, risk
+from forven.exchange.entry_guard import account_tag
 
 _FAKE_DIAGNOSTIC = "sample-sensitive-value"
 _PRIMARY = "0x" + "1" * 40
@@ -94,10 +95,11 @@ def test_status_uses_connected_balance_verified_network_and_named_wallets(
     assert "BTC" in result.output and "swing" in result.output and "$221.00" in result.output
     assert "$242.00" not in result.output
     assert _PRIMARY not in result.output and named not in result.output
+    assert account_tag(_PRIMARY) not in result.output and account_tag(named) not in result.output
     assert flags == [
         {"testnet": testnet, "require_connection": True},
-        {"testnet": testnet, "account_address": None},
-        {"testnet": testnet, "account_address": named},
+        {"testnet": testnet, "account_address": None, "expected_wallet": (testnet, account_tag(_PRIMARY))},
+        {"testnet": testnet, "account_address": named, "expected_wallet": (testnet, account_tag(named))},
     ]
 
 

@@ -332,6 +332,23 @@ def test_candidate_task_requires_registered_strategy_evidence(context, monkeypat
     assert 'without a registered strategy' in result['reason']
 
 
+def test_creation_stop_reports_attempts_used_during_this_run(context: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent, task = context
+    with get_db() as conn:
+        conn.execute("UPDATE agent_tasks SET type='generate_strategies' WHERE id=?", (task['id'],))
+
+    async def reached_sample_limit(*args: object, **kwargs: object) -> tuple[str, dict]:
+        with get_db() as conn:
+            conn.execute("UPDATE agent_tasks SET input_data=? WHERE id=?", ('{"no_signal_attempts":3}', task['id']))
+        return 'Registered successfully', {}
+
+    monkeypatch.setattr(runner, '_call_with_tools', reached_sample_limit)
+    result = asyncio.run(runner.run_agent_task(agent, status(task)))
+    assert status(task)['status'] == 'blocked'
+    assert 'traded too rarely' in result['reason']
+    assert status(task)['error'] == result['reason']
+
+
 @pytest.mark.parametrize('with_idea', [False, True])
 def test_creation_task_completes_only_with_a_strategy_that_names_its_idea(context, monkeypatch, with_idea):
     from forven.hypotheses import create_hypothesis
@@ -383,3 +400,30 @@ def test_usage_prices_actual_models_and_keeps_free_distinct_from_unpriced(contex
         assert get_unpriced_spend_today()==0
     finally:
         current_execution.reset(token)
+
+
+def test_cost_stop_before_first_tool_retains_a_resumable_checkpoint(
+    context: tuple[dict, dict], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.agents.execution_state import resume_checkpoint
+    from forven.db import kv_set
+
+    # The operator lowers the cap during a model response, before any tool runs.
+    agent, task = context
+    agent.update(model="openai", model_id="gpt-4o-mini")
+    kv_set("forven:settings", {"agent_daily_cost_cap_usd": 1})
+    monkeypatch.setattr(runner, "_resolve_tool_call_chain", lambda *args: [("openai", "gpt-4o-mini")])
+
+    class Fake:
+        async def call(self, *args: object) -> ProviderResponse:
+            kv_set("forven:settings", {"agent_daily_cost_cap_usd": 0.0021})
+            return ProviderResponse(text="partial", stop=True, usage={"prompt_tokens": 10_000, "completion_tokens": 1_000})
+
+        def append_assistant(self, messages: list, response: ProviderResponse) -> None:
+            messages.append({"role": "assistant", "content": response.text})
+
+    monkeypatch.setattr("forven.agents.providers.get_provider", lambda name: Fake())
+    result = asyncio.run(runner.run_agent_task(agent, task))
+    assert "cost cap" in result["reason"]
+    kv_set("forven:settings", {"agent_daily_cost_cap_usd": 1})
+    assert resume_checkpoint(task["id"])["status"] == "pending"

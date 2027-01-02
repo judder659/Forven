@@ -24,6 +24,7 @@ import {
 	getNotificationFeed,
 	type ForvenNotification,
 } from '$lib/api';
+import { ApiError } from '$lib/api/core';
 import { triggerHeartbeat } from '$lib/stores/heartbeat';
 import { notificationPrefs, popupEnabled } from '$lib/stores/notificationPrefs';
 
@@ -48,6 +49,8 @@ export interface ToastItem {
 	createdAt: number;
 	/** Backend SQLite notification id, when backed by /api/notifications. */
 	backendId?: number;
+	ackToken?: string;
+	fromFeed?: boolean;
 }
 
 export interface NotifyInput {
@@ -60,6 +63,8 @@ export interface NotifyInput {
 	critical?: boolean;
 	duration?: number;
 	backendId?: number;
+	ackToken?: string;
+	backendScope?: string;
 }
 
 export const MAX_NOTIFICATIONS = 200;
@@ -77,14 +82,23 @@ const BACKEND_CATEGORY_ROUTE: Record<string, string> = {
 	test: '/settings#notifications',
 };
 
-function loadStoredItems(): ToastItem[] {
-	if (typeof window === 'undefined') return [];
+type StoredNotices = { scope: string | null; items: ToastItem[] };
+
+function nonemptyString(value: unknown): string | null {
+	return typeof value === 'string' && value.trim() ? value : null;
+}
+
+function loadStoredItems(): StoredNotices {
+	const empty: StoredNotices = { scope: null, items: [] };
+	if (typeof window === 'undefined') return empty;
 	try {
 		const raw = window.localStorage.getItem(NOTIFICATION_STORAGE_ID);
-		if (!raw) return [];
+		if (!raw) return empty;
 		const parsed = JSON.parse(raw);
-		if (!Array.isArray(parsed)) return [];
-		return parsed
+		const scope = nonemptyString(parsed?.scope);
+		const saved = Array.isArray(parsed) ? parsed : parsed?.items;
+		if (!Array.isArray(saved)) return empty;
+		const items = saved
 			.filter(
 				(item): item is ToastItem =>
 					Boolean(
@@ -95,23 +109,33 @@ function loadStoredItems(): ToastItem[] {
 							typeof item.createdAt === 'number',
 					),
 			)
+			.filter(item => item.backendId === undefined && (scope || !item.category))
 			.slice(0, MAX_NOTIFICATIONS);
+		return { scope, items };
 	} catch {
-		return [];
+		return empty;
 	}
 }
 
+let savedNotices = loadStoredItems();
+let notificationScope: string | null = null;
+let connectionRevision = 0;
+
 function saveStoredItems(items: ToastItem[]): void {
 	if (typeof window === 'undefined') return;
+	if (!notificationScope && savedNotices.scope) return;
+	const browserItems = items.filter(item => item.backendId === undefined && (notificationScope || !item.category));
 	try {
-		if (items.length === 0) window.localStorage.removeItem(NOTIFICATION_STORAGE_ID);
-		else window.localStorage.setItem(NOTIFICATION_STORAGE_ID, JSON.stringify(items.slice(0, MAX_NOTIFICATIONS)));
+		if (browserItems.length === 0) window.localStorage.removeItem(NOTIFICATION_STORAGE_ID);
+		else window.localStorage.setItem(NOTIFICATION_STORAGE_ID, JSON.stringify({
+			scope: notificationScope, items: browserItems.slice(0, MAX_NOTIFICATIONS),
+		}));
 	} catch {
 		// Storage full or blocked: notifications still hold for this session.
 	}
 }
 
-export const toasts = writable<ToastItem[]>(loadStoredItems());
+export const toasts = writable<ToastItem[]>(savedNotices.scope ? [] : savedNotices.items);
 
 toasts.subscribe((items) => {
 	saveStoredItems(items);
@@ -212,18 +236,31 @@ export function notify(input: NotifyInput): string | null {
 	if (!popupEnabled(get(notificationPrefs), input.category)) return null;
 	const critical = Boolean(input.critical);
 	if (!critical && isSnoozed()) return null;
+	if (input.backendScope && input.backendScope !== notificationScope) {
+		void hydrateBackendNotifications().then(() => {
+			if (input.backendScope === notificationScope) notify(input);
+		});
+		return null;
+	}
 
 	const current = get(toasts);
 
 	// Deduplicate by backendId if this backend notification is already present.
 	if (typeof input.backendId === 'number') {
 		const byBackend = current.find((toast) => toast.backendId === input.backendId);
-		if (byBackend) return byBackend.id;
+		if (byBackend?.message === input.message && byBackend.detail === input.detail &&
+			(!input.ackToken || byBackend.ackToken === input.ackToken)) return byBackend.id;
+		if (byBackend?.fromFeed) {
+			void hydrateBackendNotifications();
+			return byBackend.id;
+		}
+		if (byBackend) toasts.update(list => list.filter(item => item !== byBackend));
 	}
 
 	// Fold an identical undismissed notification into a single row and bubble it to the top.
 	const existing = current.find(
-		(toast) => toast.category === input.category && toast.message === input.message && toast.detail === input.detail,
+		(toast) => toast.category === input.category && toast.message === input.message && toast.detail === input.detail
+			&& (toast.backendId === undefined || input.backendId === undefined),
 	);
 	if (existing) {
 		const updated: ToastItem = {
@@ -231,6 +268,7 @@ export function notify(input: NotifyInput): string | null {
 			repeat: existing.repeat + 1,
 			createdAt: Date.now(),
 			backendId: input.backendId ?? existing.backendId,
+			ackToken: input.ackToken ?? existing.ackToken,
 		};
 		toasts.update((list) => [updated, ...list.filter((toast) => toast.id !== existing.id)]);
 		return existing.id;
@@ -246,33 +284,125 @@ export function notify(input: NotifyInput): string | null {
 		pnlPct: input.pnlPct,
 		duration: input.duration ?? (critical ? CRITICAL_NOTIFY_MS : DEFAULT_NOTIFY_MS),
 		backendId: input.backendId,
+		ackToken: input.ackToken,
 	});
 }
 
-export function dismissToast(id: string): void {
+export const dismissingNotificationIds = writable<Set<number>>(new Set());
+
+function setDismissalPending(ids: number[], pending: boolean): void {
+	dismissingNotificationIds.update((current) => {
+		const next = new Set(current);
+		for (const id of ids) {
+			if (pending) next.add(id);
+			else next.delete(id);
+		}
+		return next;
+	});
+}
+
+export function removeAcknowledgedNotifications(ids: number[], tokens: Record<number, string>): void {
+	if (!ids.length) return;
+	const confirmed = new Set(ids);
+	for (const id of confirmed) {
+		const token = tokens[id];
+		if (token) acknowledgedDuringHydration?.set(id, token);
+	}
+	toasts.update(list => list.filter(item => item.backendId === undefined || !confirmed.has(item.backendId)
+		|| !tokens[item.backendId] || item.ackToken !== tokens[item.backendId]));
+}
+
+async function reviewTokens(items: ToastItem[]): Promise<Record<number, string>> {
+	const tokens: Record<number, string> = {};
+	const missing = items.filter(item => !item.ackToken);
+	if (missing.length) {
+		const id = items.length === 1 ? items[0].backendId : undefined;
+		const feed = await getNotificationFeed(id === undefined ? { limit: MAX_NOTIFICATIONS } : { limit: 1, before_id: id + 1 });
+		if (notificationScope && notificationScope !== feed.notification_scope) {
+			throw new Error('The notification profile changed. Review the current notifications.');
+		}
+		const byId = new Map(feed.items.filter(item => !item.acknowledged_at && item.status !== 'acknowledged')
+			.map(item => [item.id, mapBackendNotification(item)]));
+		for (const item of missing) {
+			const current = byId.get(item.backendId!);
+			if (!current?.ackToken || current.message !== item.message || current.detail !== item.detail || current.type !== item.type) {
+				throw new Error('The notification could not be verified. Review the current notifications.');
+			}
+			tokens[item.backendId!] = current.ackToken;
+		}
+	}
+	for (const item of items) {
+		if (item.ackToken) tokens[item.backendId!] = item.ackToken;
+	}
+	return tokens;
+}
+
+function isSameNotice(current: ToastItem, reviewed: ToastItem): boolean {
+	return current.id === reviewed.id && current.ackToken === reviewed.ackToken
+		&& current.message === reviewed.message && current.detail === reviewed.detail && current.type === reviewed.type;
+}
+
+export async function dismissToast(id: string): Promise<void> {
 	const target = get(toasts).find((toast) => toast.id === id);
-	toasts.update((list) => list.filter((toast) => toast.id !== id));
-	if (typeof target?.backendId === 'number') {
-		void acknowledgeNotification(target.backendId)
-			.then(() => triggerHeartbeat())
-			.catch(() => {
-				// Best-effort sync; Diagnostics inbox remains authoritative.
-			});
+	if (!target) return;
+	const backendId = target.backendId;
+	if (typeof backendId !== 'number') {
+		toasts.update((list) => list.filter((toast) => toast.id !== id));
+		return;
+	}
+	if (get(dismissingNotificationIds).has(backendId)) return;
+	const revision = connectionRevision;
+	setDismissalPending([backendId], true);
+	try {
+		const tokens = await reviewTokens([target]);
+		if (revision !== connectionRevision || !get(toasts).some(item => isSameNotice(item, target))) return;
+		const result = await acknowledgeNotification(backendId, tokens[backendId]);
+		if (revision !== connectionRevision) return;
+		if (result?.ok !== true || result.item?.id !== backendId || result.item.status !== 'acknowledged') {
+			throw new Error('Acknowledgement was not confirmed.');
+		}
+		removeAcknowledgedNotifications([backendId], tokens);
+		toasts.update(list => list.filter(item => !isSameNotice(item, target)));
+		triggerHeartbeat();
+	} catch (error) {
+		if (revision !== connectionRevision) return;
+		if (error instanceof ApiError && error.status === 409) void hydrateBackendNotifications();
+		throw error;
+	} finally {
+		if (revision === connectionRevision) setDismissalPending([backendId], false);
 	}
 }
 
-export function dismissAll(): void {
+export async function dismissAll(): Promise<void> {
 	const current = get(toasts);
-	const backendIds = current
-		.map((toast) => toast.backendId)
-		.filter((id): id is number => typeof id === 'number');
-	toasts.set([]);
-	if (backendIds.length > 0) {
-		void acknowledgeNotifications(backendIds)
-			.then(() => triggerHeartbeat())
-			.catch(() => {
-				// Best-effort sync; Diagnostics inbox remains authoritative.
-			});
+	const pending = get(dismissingNotificationIds);
+	const reviewed = current.filter(item => typeof item.backendId === 'number' && !pending.has(item.backendId));
+	const backendIds = reviewed.map(item => item.backendId!);
+	toasts.update(list => list.filter(item => typeof item.backendId === 'number'));
+	if (!backendIds.length) return;
+
+	const revision = connectionRevision;
+	setDismissalPending(backendIds, true);
+	try {
+		const tokens = await reviewTokens(reviewed);
+		const latest = get(toasts);
+		if (revision !== connectionRevision || !reviewed.every(item => latest.some(current => isSameNotice(current, item)))) return;
+		const result = await acknowledgeNotifications(backendIds, tokens);
+		if (revision !== connectionRevision) return;
+		const verified = new Set(result?.ok === true && Array.isArray(result.items)
+			? result.items.filter(item => item?.status === 'acknowledged').map(item => item.id)
+			: []);
+		const confirmed = backendIds.filter(id => verified.has(id));
+		removeAcknowledgedNotifications(confirmed, tokens);
+		toasts.update(list => list.filter(item => !verified.has(item.backendId!) || !reviewed.some(target => isSameNotice(item, target))));
+		if (confirmed.length) triggerHeartbeat();
+		if (confirmed.length !== backendIds.length) throw new Error('Some acknowledgements were not confirmed.');
+	} catch (error) {
+		if (revision !== connectionRevision) return;
+		if (error instanceof ApiError && error.status === 409) void hydrateBackendNotifications();
+		throw error;
+	} finally {
+		if (revision === connectionRevision) setDismissalPending(backendIds, false);
 	}
 }
 
@@ -293,8 +423,10 @@ function mapBackendNotification(item: ForvenNotification): ToastItem {
 	const severity = String(item.severity ?? 'info').toLowerCase();
 	const critical = severity === 'critical';
 	return {
-		id: `backend-${item.id}`,
+		id: `backend-${item.id}-${++toastCounter}`,
 		backendId: item.id,
+		ackToken: nonemptyString(item.ack_token) ?? undefined,
+		fromFeed: true,
 		message: title,
 		detail: summary && summary !== title ? summary : undefined,
 		type: backendSeverityToType(item.severity, category),
@@ -308,33 +440,66 @@ function mapBackendNotification(item: ForvenNotification): ToastItem {
 }
 
 let hydrateInFlight: Promise<void> | null = null;
+let acknowledgedDuringHydration: Map<number, string> | null = null;
+
+export function invalidateNotificationConnection(): void {
+	if (notificationScope) {
+		savedNotices = { scope: notificationScope, items: get(toasts).filter(item => item.backendId === undefined) };
+	}
+	notificationScope = null;
+	connectionRevision++;
+	hydrateInFlight = null;
+	acknowledgedDuringHydration = null;
+	dismissingNotificationIds.set(new Set());
+	toasts.update(list => list.filter(item => item.backendId === undefined && !item.category && !savedNotices.scope));
+}
 
 /** Merge unacknowledged actionable backend notifications into the Notification Center. */
 export function hydrateBackendNotifications(): Promise<void> {
 	if (typeof window === 'undefined') return Promise.resolve();
 	if (!hydrateInFlight) {
-		hydrateInFlight = getNotificationFeed({ limit: 50, actionable: true })
+		const revision = connectionRevision;
+		const initial = get(toasts);
+		const ignored = new Map<number, string>();
+		acknowledgedDuringHydration = ignored;
+		const request = getNotificationFeed({ limit: MAX_NOTIFICATIONS, actionable: true })
 			.then((feed) => {
-				const backendItems = (feed.items ?? []).filter((item) => !item.acknowledged_at);
-				if (backendItems.length === 0) return;
-				toasts.update((list) => {
-					const existingBackendIds = new Set(
-						list.map((t) => t.backendId).filter((id): id is number => typeof id === 'number'),
-					);
-					const additions = backendItems
-						.filter((item) => !existingBackendIds.has(item.id))
-						.map(mapBackendNotification);
-					if (additions.length === 0) return list;
-					const merged = [...list, ...additions].sort((a, b) => b.createdAt - a.createdAt);
-					return trimToCap(merged);
-				});
+				if (revision !== connectionRevision || !Array.isArray(feed?.items)) return;
+				const scope = nonemptyString(feed.notification_scope);
+				if (notificationScope && notificationScope !== scope) invalidateNotificationConnection();
+				const restored = scope && scope === savedNotices.scope ? savedNotices.items : [];
+				savedNotices = { scope, items: [] };
+				notificationScope = scope;
+				const list = get(toasts);
+				const backendItems = new Map(feed.items.filter(item => !item.acknowledged_at && item.status !== 'acknowledged'
+					&& !(item.ack_token && ignored.get(item.id) === item.ack_token))
+					.map(item => [item.id, mapBackendNotification(item)]));
+				for (const item of list) {
+					if (item.backendId === undefined) continue;
+					if (item.ackToken && ignored.get(item.backendId) === item.ackToken) continue;
+					const fetched = backendItems.get(item.backendId);
+					if (!fetched && !item.fromFeed) backendItems.set(item.backendId, item);
+					else if (fetched && fetched.ackToken === item.ackToken && fetched.message === item.message && fetched.detail === item.detail) {
+						backendItems.set(item.backendId, { ...fetched, id: item.id, repeat: item.repeat });
+					} else if (fetched && !item.fromFeed && !initial.includes(item)) {
+						backendItems.set(item.backendId, item);
+					}
+				}
+				const local = list.filter(item => item.backendId === undefined);
+				const currentIds = new Set(local.map(item => item.id));
+				const merged = [...local, ...restored.filter(item => !currentIds.has(item.id)), ...backendItems.values()];
+				toasts.set(trimToCap(merged.sort((a, b) => b.createdAt - a.createdAt)));
 			})
 			.catch(() => {
 				// Backend unavailable or offline: keep locally persisted items.
 			})
 			.finally(() => {
-				hydrateInFlight = null;
+				if (hydrateInFlight === request) {
+					hydrateInFlight = null;
+					acknowledgedDuringHydration = null;
+				}
 			});
+		hydrateInFlight = request;
 	}
 	return hydrateInFlight;
 }

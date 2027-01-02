@@ -8,18 +8,30 @@ from fastapi import HTTPException
 
 from forven.api_domains import tasks as tasks_domain
 from forven.util import requested_stage
+from forven.agent_context import experiment_review_active
+from forven.roster import is_experiment_review
 from forven.db import (
+    NON_TASK_DECISIONS,
+    PENDING_APPROVAL_SQL,
     ApprovalTransitionConflict,
+    agent_task_is_mission,
     agent_task_is_retired,
+    approval_task_ref,
+    approval_task_row,
     create_pending_task,
     create_task_container,
     get_approval,
     get_db,
+    get_db_immediate,
     insert_approval,
+    latest_task_approval,
     list_approvals,
     log_activity,
     mark_approval_auto_approved,
+    record_queue_reentry,
     reopen_approval_after_failed_apply,
+    tool_outcome_unknown,
+    unresolved_agent_call,
     update_approval,
 )
 
@@ -46,6 +58,7 @@ _DETHRONE_APPROVAL_TYPE = "strategy_dethrone_recommendation"
 _PROMOTION_APPROVAL_TYPE = "strategy_promotion_approval"
 _REGIME_CHAMPION_APPROVAL_TYPE = "regime_champion_promotion"
 _SKILL_UPDATE_APPROVAL_TYPE = "skill_update_proposal"
+_OPEN_REQUEST_STATES = ("pending", "pending_approval", "in_progress")
 _TASK_SUMMARY_COLUMNS = """
     id,
     display_id,
@@ -106,34 +119,18 @@ def _approval_payload(approval: Mapping[str, object]) -> dict[str, object]:
     return dict(payload) if isinstance(payload, dict) else {}
 
 
-def _approval_task_ref(approval: Mapping[str, object]) -> tuple[int | None, str | None]:
-    payload = _approval_payload(approval)
-    task_id_raw = payload.get("task_id")
-    task_display_raw = payload.get("task_display_id")
-    task_id: int | None = None
-    if isinstance(task_id_raw, int):
-        task_id = task_id_raw
-    else:
-        try:
-            task_id = int(task_id_raw) if task_id_raw is not None else None
-        except Exception:
-            task_id = None
-    task_display_id = str(task_display_raw or "").strip() or None
-    return task_id, task_display_id
-
-
 def _linked_task_map(approvals: list[dict[str, object]]) -> dict[int, dict[str, object] | None]:
     task_ids: set[int] = set()
     display_ids: set[str] = set()
     for approval in approvals:
-        task_id, display_id = _approval_task_ref(approval)
+        task_id, display_id = approval_task_ref(approval)
         if task_id is not None and task_id > 0:
             task_ids.add(task_id)
-        if display_id:
-            display_ids.add(display_id.lower())
+        elif display_id:
+            display_ids.add(display_id)
 
     by_id: dict[int, dict[str, object]] = {}
-    by_display: dict[str, dict[str, object]] = {}
+    by_display: dict[str, dict[str, object] | None] = {}
     with get_db() as conn:
         if task_ids:
             placeholders = ",".join("?" for _ in sorted(task_ids))
@@ -146,30 +143,27 @@ def _linked_task_map(approvals: list[dict[str, object]]) -> dict[int, dict[str, 
                 if not summary:
                     continue
                 by_id[int(summary["id"])] = summary
-                display_id = str(summary.get("display_id") or "").strip().lower()
-                if display_id:
-                    by_display[display_id] = summary
         if display_ids:
             placeholders = ",".join("?" for _ in sorted(display_ids))
             rows = conn.execute(
-                f"SELECT {_TASK_SUMMARY_COLUMNS} FROM agent_tasks WHERE LOWER(COALESCE(display_id, '')) IN ({placeholders})",
+                f"SELECT {_TASK_SUMMARY_COLUMNS} FROM agent_tasks WHERE display_id IN ({placeholders})",
                 tuple(sorted(display_ids)),
             ).fetchall()
             for row in rows:
                 summary = _task_row_to_summary(dict(row))
                 if not summary:
                     continue
-                by_id[int(summary["id"])] = summary
-                display_id = str(summary.get("display_id") or "").strip().lower()
-                if display_id:
-                    by_display[display_id] = summary
+                display_id = str(row["display_id"])
+                by_display[display_id] = None if display_id in by_display else summary
 
     mapped: dict[int, dict[str, object] | None] = {}
     for approval in approvals:
-        task_id, display_id = _approval_task_ref(approval)
+        task_id, display_id = approval_task_ref(approval)
         summary = by_id.get(task_id) if task_id is not None else None
-        if summary is None and display_id:
-            summary = by_display.get(display_id.lower())
+        if task_id is None and display_id:
+            summary = by_display.get(display_id)
+        if summary and display_id and summary["display_id"] != display_id:
+            summary = None
         mapped[int(approval["id"])] = summary
     return mapped
 
@@ -259,7 +253,7 @@ def _task_detail(summary: Mapping[str, object] | None) -> dict[str, object] | No
 
 def _approval_agent_exists(agent_id: str) -> bool:
     normalized_agent = str(agent_id or "").strip()
-    if not normalized_agent:
+    if not normalized_agent or is_experiment_review(normalized_agent):
         return False
     with get_db() as conn:
         row = conn.execute("SELECT 1 FROM agents WHERE id = ? LIMIT 1", (normalized_agent,)).fetchone()
@@ -542,7 +536,7 @@ def _apply_regime_champion_promotion(
         raise HTTPException(status_code=400, detail="Champion promotion approval missing required payload data")
 
     try:
-        from forven.lab_matrix_engine import apply_champion_promotion
+        from forven.lab_db import apply_champion_promotion
 
         result = apply_champion_promotion(int(approval["id"]), dict(payload))
     except Exception as exc:
@@ -581,6 +575,8 @@ def create_approval(
     ``forven.db.create_approval`` remains as a deprecated shim that delegates
     here so existing importers keep working.
     """
+    if experiment_review_active(actor) or is_experiment_review(owner):
+        raise ValueError("Experiment reviewers cannot request or own approvals.")
     norm_type = approval_type.strip().lower()
 
     # Phase 5: compute expires_at from deadline settings.
@@ -662,6 +658,12 @@ def get_approvals_list(
         limit=max(1, min(limit, 500)),
         offset=max(0, offset),
     )
+    if str(status or "").strip().lower() == "pending_approval":
+        # Present legacy task reviews in the current decision queue without
+        # rewriting the stored receipt or changing the unfiltered history.
+        for row in rows:
+            if row.get("status") in ("pending", "in_progress"):
+                row["status"] = "pending_approval"
     return _augment_approval_rows(rows)
 
 
@@ -809,6 +811,8 @@ def post_troubleshoot_approval(
         "requested_by": "operator",
     }
     with get_db() as conn:
+        if agent_task_is_mission(conn, linked_task.get("id")):
+            raise HTTPException(409, "Use Missions to inspect this task.")
         task_id, _task_display_id = create_task_container(
             conn=conn,
             agent_id=agent_id,
@@ -900,21 +904,117 @@ def _promotion_targets_live(approval: Mapping[str, object]) -> bool:
     return requested_stage(target) == "live_graduated"
 
 
+def _decision_conflict(approval_id: int) -> HTTPException:
+    # Expiry opens its own writer. Only run after the decision rolled back.
+    expire_overdue_approvals(approval_id)
+    return HTTPException(
+        status_code=409,
+        detail=f"Request #{approval_id} changed or expired. Refresh decisions and review the current request.",
+    )
+
+
 def _update_open_request(approval_id: int, **changes: Any) -> dict | None:
     """A stale browser or an overdue scheduler must never authorize a decision."""
+    if experiment_review_active(changes.get("actor")) or is_experiment_review(changes.get("owner")):
+        raise HTTPException(status_code=403, detail="Experiment reviewers cannot own or decide approvals.")
     try:
         return update_approval(
             approval_id,
-            expected_current_status=("pending", "pending_approval", "in_progress"),
+            expected_current_status=_OPEN_REQUEST_STATES,
             require_unexpired=True,
             **changes,
         )
     except ApprovalTransitionConflict as exc:
-        expire_overdue_approvals(approval_id)
-        raise HTTPException(
-            status_code=409,
-            detail=f"Request #{approval_id} changed or expired. Refresh decisions and review the current request.",
-        ) from exc
+        raise _decision_conflict(approval_id) from exc
+
+
+def _current_approval_task(conn: sqlite3.Connection, approval: Mapping[str, object]) -> sqlite3.Row:
+    """Resolve every supplied reference to the same blocked task and current owner."""
+    task = approval_task_row(conn, approval)
+    if not task or task["enabled"] != 1 or task["status"] != "blocked" or task["dismissed_at"] is not None:
+        raise ApprovalTransitionConflict("The original task or agent changed.")
+    if agent_task_is_mission(conn, task["id"]):
+        raise HTTPException(409, "Use Missions to control a directed comparison.")
+    if agent_task_is_retired(conn, task["agent_id"], task["type"]):
+        raise HTTPException(409, "This agent task is retired. Check Live Trades for unresolved orders.")
+    if tool_outcome_unknown(conn, task["id"]) or unresolved_agent_call(conn, task["id"]):
+        raise HTTPException(409, "Reconcile interrupted tool or provider work before deciding this task.")
+    return task
+
+
+def _apply_task_decision(
+    approval_id: int, approval: dict, body: ApprovalDecisionBody, *, manual: bool,
+) -> dict[str, object]:
+    """Commit the decision, task transition and any callback as one receipt."""
+    if experiment_review_active(body.actor):
+        raise HTTPException(status_code=403, detail="Experiment reviewers cannot decide approvals.")
+    note = body.feedback or body.reason or "Completed manually by the user"
+    try:
+        with get_db_immediate() as conn:
+            if get_approval(approval_id, conn=conn) != approval:
+                raise ApprovalTransitionConflict("The request changed during review.")
+            update_approval(
+                approval_id, status="approved", actor=body.actor or ("user" if manual else "operator"),
+                decision="completed_by_user" if manual else "approved", feedback=body.feedback,
+                reason=body.reason or ("Completed manually by the user" if manual else None),
+                expected_current_status=_OPEN_REQUEST_STATES, require_unexpired=True, conn=conn,
+            )
+            task = _current_approval_task(conn, approval)
+            task_id, display_id = task["id"], task["display_id"]
+            details = {"approval_id": approval_id, "task_id": task_id, "task_display_id": display_id}
+            review = latest_task_approval(conn, task_id, display_id)
+            if review and review["status"] in _OPEN_REQUEST_STATES:
+                if manual:
+                    raise HTTPException(409, "Resolve the other open reviews before completing this task manually.")
+                log_activity(
+                    "info", "operator", f"Approval {approval_id} recorded. Task {display_id or task_id} still awaits review.",
+                    details, conn=conn,
+                )
+                return {"ok": True, **details, "status": "approved"}
+            if not review or review["status"] != "approved" or (
+                review["id"] != approval_id and review["decision"] == "completed_by_user"
+            ):
+                raise ApprovalTransitionConflict("A newer decision prevents this task from resuming.")
+            changed = conn.execute(
+                """UPDATE agent_tasks SET status=?, error=NULL, completed_at=?,
+                          output_data=COALESCE(?, output_data)
+                   WHERE id=? AND agent_id=? AND status='blocked' AND dismissed_at IS NULL""",
+                ("done" if manual else "pending",
+                 datetime.now(timezone.utc).isoformat() if manual else None,
+                 json.dumps({"completed_by": "user", "note": note}) if manual else None,
+                 task_id, task["agent_id"]),
+            ).rowcount
+            if changed != 1:
+                raise ApprovalTransitionConflict("The task is no longer awaiting a decision.")
+            if not manual and task["retry_at"] is None:
+                record_queue_reentry(conn, task_id)
+            message = f"Task queued after approval {approval_id}: {display_id or task_id}"
+            if manual:
+                message = f"User completed task {display_id or task_id} (approval {approval_id})"
+                create_pending_task(
+                    conn, "brain_invoke",
+                    {
+                        "source": "user_action", "channel": "general", "approval_id": approval_id,
+                        "agent_task_id": task_id, "agent_id": task["agent_id"],
+                        "message": (
+                            f"The user (operator) just completed task '{task['title']}' "
+                            f"({display_id or task_id}) manually. Note from user: {note}. "
+                            "Review the COMPLETED AGENT TASKS section and take any necessary next steps."
+                        ),
+                    },
+                    priority=1, source="user",
+                )
+            log_activity("info", "operator", message, {**details, "note": note} if manual else details, conn=conn)
+    except ApprovalTransitionConflict as exc:
+        raise _decision_conflict(approval_id) from exc
+    return {"ok": True, **details, "status": "approved"}
+
+
+def _is_task_review(approval: Mapping[str, object], approval_type: str) -> bool:
+    return approval_type not in NON_TASK_DECISIONS and (
+        approval_type == "task_approval" or approval.get("target_type") == "task"
+        or bool({"task_id", "task_display_id"}.intersection(_approval_payload(approval)))
+    )
 
 
 def post_approve_approval(approval_id: int, body: ApprovalDecisionBody) -> dict[str, object]:
@@ -932,6 +1032,8 @@ def post_approve_approval(approval_id: int, body: ApprovalDecisionBody) -> dict[
     _refuse_retired_action(approval)
     approval_type = str(approval.get("approval_type") or "").strip().lower()
     previous_status = str(approval.get("status") or "pending_approval")
+    if _is_task_review(approval, approval_type):
+        return _apply_task_decision(approval_id, approval, body, manual=False)
 
     # Validate the GO LIVE ceremony before claiming the row at all.
     if approval_type == _PROMOTION_APPROVAL_TYPE and _promotion_targets_live(approval):
@@ -1052,37 +1154,53 @@ def _apply_approved_decision(
             **promotion_result,
         }
 
-    task_id = None
-    task_display_id = None
-    payload = approval.get("payload") or {}
-    if isinstance(payload, dict):
-        task_id = payload.get("task_id")
-        task_display_id = payload.get("task_display_id")
-
-    if task_id:
-        with get_db() as conn:
-            conn.execute(
-                "UPDATE agent_tasks SET status = 'pending', error = NULL WHERE id = ? AND status = 'blocked'",
-                (task_id,),
-            )
-        log_activity(
-            "info",
-            "operator",
-            f"Task queued after approval {approval_id}: {task_display_id or task_id}",
-            {
-                "approval_id": approval_id,
-                "task_id": task_id,
-                "task_display_id": task_display_id,
-            },
-        )
-
     return {
         "ok": True,
         "approval_id": approval_id,
         "status": updated["status"] if updated else "approved",
-        "task_id": task_id,
-        "task_display_id": task_display_id,
+        "task_id": None,
+        "task_display_id": None,
     }
+
+
+def _deny_task_review(
+    approval_id: int, approval: dict, body: ApprovalDecisionBody,
+) -> dict[str, object]:
+    """Close an open review and its original blocked task in one transaction."""
+    if experiment_review_active(body.actor):
+        raise HTTPException(status_code=403, detail="Experiment reviewers cannot decide approvals.")
+    try:
+        with get_db_immediate() as conn:
+            if get_approval(approval_id, conn=conn) != approval:
+                raise ApprovalTransitionConflict("The request changed during review.")
+            update_approval(
+                approval_id, status="denied", actor=body.actor or "operator", decision="denied",
+                feedback=body.feedback, reason=body.reason, expected_current_status=_OPEN_REQUEST_STATES,
+                require_unexpired=True, conn=conn,
+            )
+            # Obsolete requests may still be dismissed. Never change a
+            # reassigned task, a mission or a task awaiting reconciliation.
+            try:
+                task = _current_approval_task(conn, approval)
+            except ApprovalTransitionConflict:
+                task = None
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
+                task = None
+            if task is not None:
+                reason = body.feedback or body.reason or "Denied by operator"
+                conn.execute(
+                    "UPDATE agent_tasks SET status='failed', error=? WHERE id=? AND status='blocked'",
+                    (f"Denied: {reason}"[:500], task["id"]),
+                )
+                log_activity(
+                    "info", "operator", f"Denied task {task['display_id'] or task['id']} (approval {approval_id})",
+                    conn=conn,
+                )
+    except ApprovalTransitionConflict as exc:
+        raise _decision_conflict(approval_id) from exc
+    return {"ok": True, "approval_id": approval_id, "status": "denied"}
 
 
 def post_deny_approval(approval_id: int, body: ApprovalDecisionBody) -> dict[str, object]:
@@ -1090,6 +1208,9 @@ def post_deny_approval(approval_id: int, body: ApprovalDecisionBody) -> dict[str
     if not approval:
         raise HTTPException(status_code=404, detail=f"Approval {approval_id} not found")
     approval_type = str(approval.get("approval_type") or "").strip().lower()
+
+    if _is_task_review(approval, approval_type):
+        return _deny_task_review(approval_id, approval, body)
 
     updated = _update_open_request(
         approval_id,
@@ -1147,17 +1268,6 @@ def post_deny_approval(approval_id: int, body: ApprovalDecisionBody) -> dict[str
             "status": updated["status"] if updated else "denied",
             "model_version_id": model_version_id,
         }
-
-    payload = approval.get("payload") or {}
-    task_id = payload.get("task_id") if isinstance(payload, dict) else None
-    if task_id:
-        denial_reason = body.feedback or body.reason or "Denied by operator"
-        with get_db() as conn:
-            conn.execute(
-                "UPDATE agent_tasks SET status = 'failed', error = ? WHERE id = ? AND status = 'blocked'",
-                (f"Denied: {denial_reason}"[:500], task_id),
-            )
-        log_activity("info", "operator", f"Denied task {payload.get('task_display_id', task_id)} (approval {approval_id})")
 
     return {
         "ok": True,
@@ -1218,81 +1328,12 @@ def post_user_complete_approval(approval_id: int, body: ApprovalDecisionBody) ->
         raise HTTPException(status_code=404, detail=f"Approval {approval_id} not found")
     _refuse_retired_action(approval)
 
-    if str(approval.get("approval_type") or "").strip().lower() in {
-        _PROMOTION_APPROVAL_TYPE, _DETHRONE_APPROVAL_TYPE, _SKILL_UPDATE_APPROVAL_TYPE
-    }:
+    if str(approval.get("approval_type") or "").strip().lower() in NON_TASK_DECISIONS:
         raise HTTPException(
             status_code=409,
             detail="This request requires a decision. Open Agents and approve or deny it there.",
         )
-
-    updated = _update_open_request(
-        approval_id,
-        status="approved",
-        actor=body.actor or "user",
-        decision="completed_by_user",
-        feedback=body.feedback,
-        reason=body.reason or "Completed manually by the user",
-    )
-
-    task_id = None
-    task_display_id = None
-    task_title = "Untitled"
-    payload = approval.get("payload") or {}
-    if isinstance(payload, dict):
-        task_id = payload.get("task_id")
-        task_display_id = payload.get("task_display_id")
-        task_title = payload.get("title") or payload.get("task_title") or "Untitled"
-
-    completed_at = datetime.now(timezone.utc).isoformat()
-    user_note = body.feedback or body.reason or "Completed manually by the user"
-
-    if task_id:
-        with get_db() as conn:
-            # Mark the agent task as done
-            conn.execute(
-                "UPDATE agent_tasks SET status = 'done', output_data = ?, completed_at = ?, error = NULL "
-                "WHERE id = ?",
-                (json.dumps({"completed_by": "user", "note": user_note}), completed_at, task_id),
-            )
-
-            # Notify the Brain — same mechanism as agent completion
-            create_pending_task(
-                conn,
-                "brain_invoke",
-                {
-                    "source": "user_action",
-                    "message": (
-                        f"The user (operator) just completed task '{task_title}' "
-                        f"({task_display_id or task_id}) manually. "
-                        f"Note from user: {user_note}. "
-                        "Review the COMPLETED AGENT TASKS section and take any necessary next steps."
-                    ),
-                    "channel": "general",
-                },
-                priority=1,
-                source="user",
-            )
-
-        log_activity(
-            "info",
-            "operator",
-            f"User completed task {task_display_id or task_id} (approval {approval_id})",
-            {
-                "approval_id": approval_id,
-                "task_id": task_id,
-                "task_display_id": task_display_id,
-                "note": user_note,
-            },
-        )
-
-    return {
-        "ok": True,
-        "approval_id": approval_id,
-        "status": updated["status"] if updated else "approved",
-        "task_id": task_id,
-        "task_display_id": task_display_id,
-    }
+    return _apply_task_decision(approval_id, approval, body, manual=True)
 
 
 def expire_overdue_approvals(approval_id: int | None = None) -> int:
@@ -1304,11 +1345,13 @@ def expire_overdue_approvals(approval_id: int | None = None) -> int:
     """
     try:
         with get_db() as conn:
+            # Legacy task requests use the same open states as the decision
+            # writer. Expiry records no approval and never queues a task.
             cur = conn.execute(
                 "UPDATE approvals SET status = 'expired', "
                 "decided_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now'), "
                 "updated_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') "
-                "WHERE status = 'pending_approval' "
+                f"WHERE {PENDING_APPROVAL_SQL} "
                 "AND expires_at IS NOT NULL "
                 "AND expires_at <> '' "
                 "AND julianday(expires_at) <= julianday('now') "

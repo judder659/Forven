@@ -37,6 +37,7 @@ export interface Idea {
 }
 
 export interface SubmitIdeaRequest {
+	submission_id?: string;
 	text?: string;
 	title?: string;
 	market_thesis?: string;
@@ -48,7 +49,7 @@ export interface SubmitIdeaRequest {
 }
 
 export type SubmitIdeaResponse =
-	| { ok: true; task_id: number | null }
+	| { ok: true; task_id: number; submission_id: string; disposition: 'created' | 'reused' }
 	| { ok: false; error_code?: string; error: string; source_type?: string | null };
 
 export type IdeaUrlPreview =

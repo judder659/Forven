@@ -311,6 +311,7 @@ class ModelPolicyUpdateBody(BaseModel):
     provider_priority: list[str] | None = None
     default_models: dict[str, str] | None = None
     fallback_chains: dict[str, list[dict[str, str]]] | None = None
+    skeptic: dict[str, str] | None = None
 
 
 class AuthProviderProfileBody(BaseModel):

@@ -7,8 +7,10 @@
 		updateSettingsSection,
 		type ForvenAuthProviderStatus,
 	} from '$lib/api';
-	import { getCatalog } from '$lib/api/dataManager';
+	import { getCatalog, getJob } from '$lib/api/dataManager';
+	import type { DataJob } from '$lib/api/dataManagerTypes';
 	import { addToast } from '$lib/stores/processTracker';
+	import { effectiveRiskReport } from '$lib/settings/effective';
 	import { wizardOpen, wizardStep, closeWizard, clearWizardResume } from '$lib/stores/setupWizard';
 	import WizardStepRail, { type WizardRailStep } from './WizardStepRail.svelte';
 	import WelcomeStep from './steps/WelcomeStep.svelte';
@@ -76,11 +78,17 @@
 	let providersPending = false;
 	let dataStepVisited = false;
 	let datasetCount = 0;
-	let activeDownloadJobs = 0;
-	let starterDataStarted = false;
+	let starterJobs: DataJob[] = [];
+	let starterBusy = false;
+	let starterStatusUnavailable = false;
+	let starterTimer: ReturnType<typeof setTimeout> | undefined;
+	let tracking = 0;
+	let saveError = '';
+	let retryRoute: string | undefined;
 	let finishing = false;
 	let walletBusy = false;
 	let walletDirty = false;
+	let networkMismatch = false;
 	let discardAction: (() => void) | null = null;
 	let skipConfirmOpen = false;
 	let maxStepVisited = 0;
@@ -137,6 +145,7 @@
 	$: if ($wizardStep !== lastObservedStep) {
 		lastObservedStep = $wizardStep;
 		skipConfirmOpen = false;
+		saveError = '';
 		stopAiPoll();
 		if (STEPS[$wizardStep]?.id === 'ai') {
 			void refreshProviders();
@@ -146,17 +155,30 @@
 		}
 	}
 
-	onDestroy(stopAiPoll);
+	onDestroy(() => {
+		stopAiPoll();
+		clearTimeout(starterTimer);
+		tracking++;
+	});
 
 	$: step = STEPS[$wizardStep] ?? STEPS[0];
 	$: hyperliquidConfigured = Boolean(settings?.hyperliquid_has_key);
-	$: hyperliquidTestnet = settings?.hyperliquid_testnet !== false;
+	$: savedTestnet = settings?.hyperliquid_testnet;
+	$: onMainnet = effectiveRiskReport(settings)?.on_mainnet;
+	// A fresh paper setup starts on Testnet. An existing wallet needs an
+	// explicit selection that agrees with the active network.
+	$: existingWallet = hyperliquidConfigured || settings.hyperliquid_wallet
+		|| settings.hyperliquid_api_address || settings.trading_mode === 'live';
+	$: selectedTestnet = typeof savedTestnet === 'boolean' ? savedTestnet : existingWallet ? null : true;
+	$: hyperliquidTestnet = onMainnet === null || onMainnet === selectedTestnet ? null : selectedTestnet;
 	$: connectedProviderIds = providers
 		.filter((p) => p?.status === 'active')
 		.map((p) => String(p.provider));
 	$: aiSatisfied = connectedProviderIds.length > 0;
 	$: tradingSatisfied = tradingMode === 'paper' || hyperliquidConfigured;
-	$: dataSatisfied = datasetCount > 0 || activeDownloadJobs > 0 || starterDataStarted;
+	$: dataSatisfied = starterJobs.length
+		? !starterStatusUnavailable && starterJobs.every(job => job.status === 'succeeded')
+		: datasetCount > 0;
 
 	$: stepsForRail = STEPS.map((s, idx): WizardRailStep => {
 		let status: WizardRailStep['status'] = 'pending';
@@ -180,7 +202,7 @@
 	});
 
 	$: nextButtonLabel = (() => {
-		if (step.id === 'welcome') return 'Get started →';
+		if (step.id === 'welcome') return 'Continue setup →';
 		if (step.id === 'trading') {
 			if (tradingMode === 'paper') return 'Continue with Paper Trading →';
 			return hyperliquidConfigured ? 'Continue →' : 'Continue anyway →';
@@ -193,7 +215,7 @@
 	})();
 
 	function checkDraft(action: () => void): void {
-		if (finishing || walletBusy || discardAction) return;
+		if (finishing || walletBusy || starterBusy || discardAction) return;
 		if (walletDirty) {
 			discardAction = action;
 			void tick().then(() => dialog?.querySelector<HTMLElement>('[data-wallet-keep]')?.focus());
@@ -217,19 +239,59 @@
 		});
 	}
 
-	function handleDataStatusChange(status: {
-		datasetCount: number;
-		activeJobs: number;
-		starterStarted: boolean;
-	}): void {
+	function handleDataStatusChange(count: number): void {
 		dataStepVisited = true;
-		datasetCount = status.datasetCount;
-		activeDownloadJobs = status.activeJobs;
-		starterDataStarted = status.starterStarted;
+		datasetCount = count;
+	}
+
+	// Keep the batch identity here so changing steps can't turn an unrelated
+	// download into progress, or stop following the starter jobs.
+	function trackStarters(created: DataJob[]): void {
+		tracking++;
+		starterJobs = created;
+		starterStatusUnavailable = false;
+		scheduleStarterCheck();
+	}
+
+	const pending = (job: DataJob) => job.status === 'queued' || job.status === 'running';
+	function scheduleStarterCheck(): void {
+		clearTimeout(starterTimer);
+		if (starterJobs.some(pending)) starterTimer = setTimeout(refreshStarters, 3000);
+	}
+
+	async function refreshStarters(): Promise<void> {
+		clearTimeout(starterTimer);
+		const request = ++tracking;
+		let unavailable = false;
+		const refreshed = await Promise.all(starterJobs.map(async job => {
+			if (!pending(job)) return job;
+			try {
+				const next = await getJob(job.id);
+				if (next.id === job.id) return next;
+			} catch { /* Retain the last known state with a warning and retry. */ }
+			unavailable = true;
+			return job;
+		}));
+		if (request !== tracking) return;
+		starterStatusUnavailable = unavailable;
+		starterJobs = refreshed;
+		scheduleStarterCheck();
+	}
+
+	async function tryExample(): Promise<void> {
+		// Keep the resume marker. The editor still requires explicit load and Run.
+		closeWizard();
+		try {
+			await goto('/backtest/new?example=1');
+		} catch {
+			addToast('Could not open the offline example. Try again from Setup.', 'error');
+		}
 	}
 
 	async function completeWizard(targetRoute?: string): Promise<void> {
-		if (finishing) return;
+		if (finishing || walletBusy || starterBusy || discardAction) return;
+		saveError = '';
+		retryRoute = targetRoute;
 		finishing = true;
 		try {
 			if (aiSatisfied) {
@@ -244,7 +306,7 @@
 			});
 			await onSettingsUpdated?.();
 		} catch {
-			addToast('Could not save setup progress. Please try again.', 'error');
+			saveError = 'Could not save setup progress. You can retry from this step.';
 			finishing = false;
 			return;
 		}
@@ -289,6 +351,15 @@
 	}
 	$: if ($wizardOpen && $wizardStep >= 0) void focusHeading();
 
+	function requestClose(): void {
+		if (finishing || walletBusy || starterBusy) return;
+		if (discardAction) discardAction = null;
+		else if (skipConfirmOpen) {
+			skipConfirmOpen = false;
+			saveError = '';
+		} else checkDraft(closeWizard);
+	}
+
 	function handleKeydown(event: KeyboardEvent): void {
 		if (event.key === 'Tab' && dialog) {
 			const stops = Array.from(dialog.querySelectorAll<HTMLElement>('button:enabled, a[href], input:enabled, select:enabled, textarea:enabled, [tabindex="0"]'))
@@ -299,10 +370,9 @@
 				stops[event.shiftKey ? stops.length - 1 : 0]?.focus();
 			}
 		}
-		if (event.key === 'Escape' && $wizardOpen && !finishing) {
-			if (discardAction) discardAction = null;
-			else if (skipConfirmOpen) skipConfirmOpen = false;
-			else checkDraft(closeWizard);
+		if (event.key === 'Escape' && $wizardOpen) {
+			event.preventDefault();
+			requestClose();
 		}
 	}
 
@@ -316,7 +386,7 @@
 {#if $wizardOpen}
 	<div
 		class="fixed inset-0 z-[100] flex items-center justify-center bg-sc-bg/85 backdrop-blur-[2px] p-3 sm:p-6"
-		on:click|self={closeWizard}
+		on:click|self={requestClose}
 		role="presentation"
 	>
 		<div
@@ -365,8 +435,8 @@
 						<button
 							type="button"
 							class="w-7 h-7 rounded-md flex items-center justify-center text-sc-ink3 hover:text-sc-ink hover:bg-sc-panel2 transition-colors focus:outline-none"
-							disabled={finishing || walletBusy}
-							on:click={() => checkDraft(closeWizard)}
+							disabled={finishing || walletBusy || starterBusy}
+							on:click={requestClose}
 							aria-label="Close setup guide"
 							title="Close for now (resumes where you left off)"
 						>
@@ -380,6 +450,9 @@
 						{:else if step.id === 'trading'}
 							<TradingModeStep
 								{settings}
+								savedNetwork={hyperliquidTestnet}
+								networkUnconfirmed={onMainnet === null}
+								bind:networkMismatch
 								bind:mode={tradingMode}
 								bind:busy={walletBusy}
 								bind:dirty={walletDirty}
@@ -395,16 +468,17 @@
 								{onSettingsUpdated}
 							/>
 						{:else if step.id === 'data'}
-							<MarketDataStep onStatusChange={handleDataStatusChange} />
+							<MarketDataStep onStatusChange={handleDataStatusChange} bind:starting={starterBusy}
+								{starterJobs} onStarted={trackStarters} />
 						{:else if step.id === 'ready'}
 							<ReadyStep
 								{tradingMode}
 								{hyperliquidConfigured}
-								{hyperliquidTestnet}
+								hyperliquidTestnet={networkMismatch ? null : hyperliquidTestnet}
 								{connectedProviderIds}
 								{datasetCount}
-								{activeDownloadJobs}
-								{starterDataStarted}
+								{starterJobs}
+								{starterStatusUnavailable}
 								{finishing}
 								onJumpToStep={goTo}
 								onLaunchRoute={(href) => void completeWizard(href)}
@@ -447,6 +521,18 @@
 					{/if}
 				</div>
 
+				{#if starterStatusUnavailable && (step.id === 'data' || step.id === 'ready')}
+					<div role="status" class="flex flex-wrap items-center justify-between gap-2 px-4 py-2 text-xs text-amber-300">
+						Starter download status unavailable. Showing the last update.
+						<button type="button" class="terminal-button text-xs" on:click={refreshStarters}>Retry check</button>
+					</div>
+				{/if}
+				{#if saveError}
+					<div role="alert" class="flex flex-wrap items-center justify-between gap-2 border-t border-amber-500/30 px-4 py-3 text-xs text-amber-300">
+						{saveError}
+						<button type="button" class="terminal-button text-xs" on:click={() => void completeWizard(retryRoute)}>Retry</button>
+					</div>
+				{/if}
 				{#if discardAction}
 					<div class="shrink-0 border-t border-amber-500/30 bg-amber-500/[0.06] px-4 py-3" role="alert">
 						<p class="text-xs font-medium text-amber-200">Discard unsaved wallet changes?</p>
@@ -457,15 +543,19 @@
 					</div>
 				{:else}
 				<footer class="flex shrink-0 flex-wrap items-center justify-between gap-3 px-6 py-3.5 border-t border-sc-line bg-sc-panel">
-					<button
-						type="button"
-						class="terminal-button text-[12px]"
-						disabled={$wizardStep === 0 || finishing || walletBusy}
-						on:click={() => goTo($wizardStep - 1)}
-					>
-						← Back
-					</button>
-
+					{#if step.id === 'welcome'}
+						<button type="button" class="terminal-button-primary text-[12px]" disabled={finishing}
+							on:click={() => checkDraft(tryExample)}>Try the offline example</button>
+					{:else}
+						<button
+							type="button"
+							class="terminal-button text-[12px]"
+							disabled={finishing || walletBusy || starterBusy}
+							on:click={() => goTo($wizardStep - 1)}
+						>
+							← Back
+						</button>
+					{/if}
 					<div class="flex min-w-0 items-center gap-2">
 						{#if step.id === 'ready'}
 							<button
@@ -480,8 +570,8 @@
 						{:else}
 							<button
 								type="button"
-								class="terminal-button-primary text-[12px]"
-								disabled={finishing || walletBusy}
+								class="{step.id === 'welcome' ? 'terminal-button' : 'terminal-button-primary'} text-[12px]"
+								disabled={finishing || walletBusy || starterBusy}
 								data-testid="wizard-next-btn"
 								on:click={() => goTo($wizardStep + 1)}
 							>

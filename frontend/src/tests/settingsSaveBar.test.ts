@@ -124,7 +124,9 @@ describe('SettingsSaveBar', () => {
 
 	it('preserves a newer edit of the same field even if the user typed the old original again', async () => {
 		let resolveSave!: () => void;
-		updateSettingsSectionMock.mockReturnValueOnce(new Promise<void>((resolve) => { resolveSave = resolve; }));
+		updateSettingsSectionMock.mockReturnValueOnce(new Promise((resolve) => {
+			resolveSave = () => resolve({ status: 'ok' });
+		}));
 		const id = 'risk.max_daily_loss';
 		originalValues.set({ [id]: 200 });
 		markField(id, 100);
@@ -185,6 +187,18 @@ describe('SettingsSaveBar', () => {
 		expect(get(dirtyFields)).toEqual(new Set([budget]));
 		expect(get(pendingValues)).toEqual({ [budget]: 30 });
 		expect(target.textContent).toContain('saved');
+	});
+
+	it('keeps edits when a settings write has no receipt', async () => {
+		const id = 'research.strategy_creation_daily_budget';
+		originalValues.set({ [id]: 12 });
+		markField(id, 30);
+		updateSettingsSectionMock.mockResolvedValueOnce({});
+		startSave({ [id]: 30 });
+		await clickSave();
+		expect(get(originalValues)[id]).toBe(12);
+		expect(get(pendingValues)[id]).toBe(30);
+		expect(target.textContent).toContain('did not confirm the settings write');
 	});
 
 	it('is hidden when no dirty fields', async () => {
@@ -341,17 +355,17 @@ describe('SettingsSaveBar', () => {
 		const saveBtn = buttons.find((b) => (b.textContent || '').includes('Save all'));
 		expect(saveBtn).toBeTruthy();
 		saveBtn!.click();
-		await new Promise((r) => setTimeout(r, 30));
-		await flush();
-
-		expect(updateSettingsSectionMock).toHaveBeenCalledTimes(2);
+		await vi.waitFor(() => {
+			expect(updateSettingsSectionMock).toHaveBeenCalledTimes(2);
+			expect(active).toBe(0);
+			expect(get(dirtyFields).size).toBe(0);
+		});
 		expect(maxActive).toBe(1);
 		expect(order.sort()).toEqual(['research', 'risk']);
 		// The dotted research path produced the full nested body.
 		expect(updateSettingsSectionMock).toHaveBeenCalledWith('research', {
 			research_settings: { strategy_creation_daily_budget: 6 },
 		});
-		expect(get(dirtyFields).size).toBe(0);
 	});
 
 	it('refuses to save while a numeric field is empty (null) and names the field', async () => {

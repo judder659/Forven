@@ -130,6 +130,7 @@ def update_server_row(name: str, changes: dict[str, Any]) -> tuple[sqlite3.Row, 
             values["tools_exclude_json"] = json.dumps(changes["tools_exclude"])
         if values:
             values["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+            values.update(last_status=None, last_status_at=None, last_error=None)
             assignments = ", ".join(f"{key} = ?" for key in values)
             conn.execute(f"UPDATE mcp_servers SET {assignments} WHERE name = ?", (*values.values(), name))
         updated = conn.execute("SELECT * FROM mcp_servers WHERE name = ?", (name,)).fetchone()

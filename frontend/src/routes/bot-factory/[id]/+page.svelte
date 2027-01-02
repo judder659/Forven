@@ -1,4 +1,5 @@
 <script lang="ts">
+	import BotWorkspace from '$lib/components/BotWorkspace.svelte';
 	import { disarmBot, startReviewedBot, savedBotIdentity, stopReceipt } from '$lib/api/botExecution';
 	import BotArmReview from '$lib/components/BotArmReview.svelte';
 	import { forvenDashboard } from '$lib/stores/forven';
@@ -60,6 +61,7 @@
 	let trades: BotTrade[] = [];
 	let decisions: BotDecision[] = [];
 	let versions: BotConfigVersion[] = [];
+	let historyUnavailable = { trades: false, activity: false, versions: false };
 	let loadId = 0;
 	let mounted = false;
 	let loadedId = '';
@@ -71,7 +73,7 @@
 	let stats: BotStats | null = null;
 	let loading = true;
 	let error: string | null = null;
-	let confirmStop = false;
+	let confirmStop: string | null = null;
 	let stopNotice = '';
 	let activeView: 'performance' | 'replay' | 'activity' | 'positions' | 'trades' | 'versions' | 'memory' = 'performance';
 	let botPerf: BotPerformance | null = null;
@@ -116,10 +118,13 @@
 
 	$: botId = $page.params.id;
 	$: statusLabel = bot?.runtime_status || bot?.status || 'unknown';
-	$: isRunning = statusLabel === 'running' || statusLabel === 'paused' || !!bot?.run_id;
+	$: isRunning = statusLabel === 'running' || statusLabel === 'paused' || !!bot?.run_id || !!bot?.pid;
 	$: isLiveMode = bot?.execution_mode === 'live';
 	$: reviewIdentity = bot && JSON.stringify([savedBotIdentity(bot), network, $forvenDashboard?.account?.account_scope]);
+	$: stopIdentity = reviewIdentity && JSON.stringify([reviewIdentity, positions?.open_positions
+		.map(p => [p.trade_id, p.qty, p.execution_type]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))]);
 	$: if (confirmStart && confirmStart !== reviewIdentity) confirmStart = '';
+	$: if (confirmStop && (!isRunning || error || confirmStop !== stopIdentity)) confirmStop = null;
 	$: if (mounted && botId !== loadedId) {
 		loadedId = botId ?? '';
 		bot = null;
@@ -127,14 +132,18 @@
 		chart = null;
 		chartPair = null;
 		positions = null;
+		trades = [];
+		decisions = [];
 		versions = [];
+		historyUnavailable = { trades: false, activity: false, versions: false };
 		activeView = 'performance';
 		closeInspector();
 		compareV1 = compareV2 = null;
 		versionDiff = null;
 		versionDiffError = startError = null;
 		stopNotice = '';
-		confirmStop = confirmGoPaper = goLiveOpen = false;
+		confirmStop = null;
+		confirmGoPaper = goLiveOpen = false;
 		confirmClosePos = null;
 		loading = true;
 		void load();
@@ -204,17 +213,29 @@
 		}
 
 		try {
-			const state = await Promise.all([
+			const [saved, [tradeHistory, activityHistory, configHistory], openPositions, botStats] = await Promise.all([
 				getBot(currentBotId),
-				getBotTrades(currentBotId, 50),
-				getBotDecisions(currentBotId, 100),
-				getBotVersions(currentBotId),
+				Promise.allSettled([
+					getBotTrades(currentBotId, 50),
+					getBotDecisions(currentBotId, 100),
+					getBotVersions(currentBotId),
+				]),
 				getBotPositions(currentBotId).catch(() => null),
 				getBotStats(currentBotId).catch(() => null),
 			]);
 			if (!current()) return;
-			if (!state[0] || state[0].id !== currentBotId) throw new Error('The requested bot is unavailable.');
-			[bot, trades, decisions, versions, positions, stats] = state;
+			if (!saved || saved.id !== currentBotId) throw new Error('The requested bot is unavailable.');
+			bot = saved;
+			positions = openPositions;
+			stats = botStats;
+			trades = tradeHistory.status === 'fulfilled' ? tradeHistory.value : [];
+			decisions = activityHistory.status === 'fulfilled' ? activityHistory.value : [];
+			versions = configHistory.status === 'fulfilled' ? configHistory.value : [];
+			historyUnavailable = {
+				trades: tradeHistory.status === 'rejected',
+				activity: activityHistory.status === 'rejected',
+				versions: configHistory.status === 'rejected',
+			};
 			loading = false;
 			error = null;
 			const chartId = ++chartRequest;
@@ -364,9 +385,9 @@
 	}
 
 	async function handleStop() {
-		if (!botId || !confirmStop || bot?.id !== botId || operationBusy) return;
+		if (!botId || !isRunning || !confirmStop || confirmStop !== stopIdentity || bot?.id !== botId || operationBusy || error) return;
 		operationBusy = true;
-		confirmStop = false;
+		confirmStop = null;
 		try {
 			const target = botId;
 			const live = isLiveMode;
@@ -389,7 +410,6 @@
 
 	$: if (isRunning || isLiveMode || bot?.bot_type !== 'ai') goLiveOpen = false;
 	$: if (isRunning || !isLiveMode) confirmGoPaper = false;
-	$: if (!isRunning) confirmStop = false;
 
 	function armed(updated: BotConfig) {
 		if (updated.id !== botId) return;
@@ -611,19 +631,19 @@
 	<title>{bot?.name || 'Bot'} | Bot Factory | Forven</title>
 </svelte:head>
 
-<div class="mx-auto max-w-6xl px-4 py-6">
+<BotWorkspace page="bot-detail">
 	{#if loading}
 		<div class="py-20 text-center font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Loading…</div>
 	{:else if error || !bot}
 		<div class="py-20 text-center text-sm text-red-400">{error || 'Bot not found'} <button class="underline" on:click={load}>Retry</button><a href="/bot-factory" class="block mt-3 text-sc-ink underline">Back to bots</a></div>
 	{:else}
 		<!-- Header -->
-		<div class="mb-6 border-b border-sc-line pb-4">
-			<button on:click={() => goto('/bot-factory')} class="mb-1 text-[11px] text-sc-ink3 hover:text-sc-ink">&larr; Bot Factory</button>
+		<div class="identity">
+			<button on:click={() => goto('/bot-factory')} class="return-link">&larr; Bot Factory</button>
 			<div class="flex flex-wrap items-start justify-between gap-3 [overflow-wrap:anywhere]">
 				<div>
 					<div class="flex flex-wrap items-center gap-2.5">
-						<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">{bot.name}</h1>
+						<h1>{bot.name}</h1>
 						{#if isLiveMode}
 							<span class="border border-red-900 bg-red-500/10 px-2 py-0.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-red-400">{exchange}</span>
 							{#if bot.live_wallet}
@@ -664,9 +684,9 @@
 							<button on:click={handleStop} disabled={operationBusy} class="terminal-button-danger text-[12px]">
 								{isLiveMode && liveOpenCount > 0 ? `Confirm Stop + Close ${liveOpenCount}` : 'Confirm Stop'}
 							</button>
-							<button on:click={() => (confirmStop = false)} class="terminal-button text-[12px]">Cancel</button>
+							<button on:click={() => (confirmStop = null)} class="terminal-button text-[12px]">Cancel</button>
 						{:else}
-							<button on:click={() => (confirmStop = true)} class="terminal-button-danger text-[12px]">Stop</button>
+							<button on:click={() => (confirmStop = stopIdentity)} class="terminal-button-danger text-[12px]">Stop</button>
 						{/if}
 					{:else}
 						{#if isLiveMode}
@@ -750,7 +770,7 @@
 
 		<!-- Stats bar. Paper shows Capital (the sim sandbox); live drops it — the
 		     real Wallet balance is the only meaningful figure there. -->
-		<div class="rounded-md mb-6 grid grid-cols-2 gap-px border border-sc-line bg-sc-raise {isLiveMode ? 'md:grid-cols-5' : 'md:grid-cols-6'}">
+		<div class="summary-strip">
 			{#if !isLiveMode}
 				<div class="bg-sc-panel px-4 py-3">
 					<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Capital</div>
@@ -776,10 +796,16 @@
 			<div class="bg-sc-panel px-4 py-3">
 				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Drawdown</div>
 				<div class="mt-1 text-base font-bold {drawdownColor}">{drawdownPct.toFixed(2)}% <span class="text-sc-ink3">/ {bot.max_drawdown_pct}%</span></div>
+				{#if positions && bot.max_drawdown_pct > 0}
+					<div class="track" aria-hidden="true"><i class={drawdownColor} style:width={Math.min(100, Math.max(0, 100 * drawdownPct / bot.max_drawdown_pct)) + '%'}></i></div>
+				{/if}
 			</div>
 			<div class="bg-sc-panel px-4 py-3">
 				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">AI Today</div>
 				<div class="mt-1 text-base font-bold text-sc-ink">{bot.llm_calls_today ?? 0} <span class="text-sc-ink3">/ {bot.max_llm_calls_per_day}</span></div>
+				{#if bot.llm_calls_today != null && bot.max_llm_calls_per_day > 0}
+					<div class="track" aria-hidden="true"><i style:width={Math.min(100, Math.max(0, 100 * bot.llm_calls_today / bot.max_llm_calls_per_day)) + '%'}></i></div>
+				{/if}
 				<div class="text-[11px] text-sc-ink3" title="Estimated from prompt and reply length">
 					{fmtCost(bot.llm_cost_today ?? 0)}{bot.max_llm_cost_per_day ? ` / $${bot.max_llm_cost_per_day}` : ''} est.
 				</div>
@@ -793,7 +819,7 @@
 		<!-- Headline trade summary — sourced from getBotStats (ALL trades, not the
 		     last-N slice). -->
 		{#if stats}
-			<div class="rounded-md mb-6 flex flex-wrap items-center gap-x-6 gap-y-2 border border-sc-line bg-sc-panel px-4 py-3 text-sm">
+			<div class="trade-totals terminal-card">
 				<div class="flex items-center gap-1.5">
 					<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Trades</span>
 					<span class="font-bold text-sc-ink">{stats.total}</span>
@@ -826,75 +852,78 @@
 		{/if}
 
 		<!-- View tabs -->
-		<div class="mb-0 flex flex-wrap gap-0 border-b border-sc-line">
+		<div class="views" role="group" aria-label="Bot view">
 			{#each [['performance', 'Performance'], ['replay', 'Replay'], ['activity', 'Activity'], ['positions', 'Positions'], ['trades', 'Trades'], ['memory', 'Memory'], ['versions', 'Versions']] as [key, label]}
 				<button
+					type="button"
 					on:click={() => (activeView = key as typeof activeView)}
 					aria-pressed={activeView === key}
-					class="border-b-2 px-4 py-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] transition-colors {activeView === key ? 'border-sc-ink text-sc-ink' : 'border-transparent text-sc-ink3 hover:text-sc-ink2'}"
 				>
 					{label}
+					{#if key === 'positions' && positions}<span aria-hidden="true">{positions.open_positions.length}</span>{/if}
 				</button>
 			{/each}
 		</div>
 
-		<!-- View content -->
-		<div class="rounded-md border border-t-0 border-sc-line bg-sc-panel">
+		<div class="terminal-card panel">
 			{#if activeView === 'performance'}
 				{#if !botPerf}
 					<div class="p-8 text-center text-sm text-sc-ink3">Performance is unavailable. <button class="underline" on:click={load}>Retry</button></div>
 				{:else}
 					{@const ps = botPerf.summary}
 					{@const benchCoin = ps.benchmark_symbol.split('/')[0]}
-					<div class="grid grid-cols-2 gap-px border-b border-sc-line bg-sc-raise sm:grid-cols-4 lg:grid-cols-8">
-						<div class="bg-sc-panel px-4 py-3" title="Since {formatTime(ps.start_at)}, including open positions and funding">
-							<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Return</div>
-							<div class="mt-1 text-base font-bold {toneOf(ps.return_pct)}">{fmtSignedPct(ps.return_pct)}</div>
-							<div class="text-[11px] text-sc-ink3">{ps.pnl_usd >= 0 ? '+' : '-'}${Math.abs(ps.pnl_usd).toFixed(2)}</div>
+					<div class="performance">
+						<div class="chart">
+							<h2>Equity and drawdown</h2>
+							<p>Compared with holding {benchCoin} since {formatTime(ps.start_at)}</p>
+							{#if botPerf.curve.length >= 2}
+								<EquityChart data={botPerf.curve} benchmarkData={botPerf.benchmark_curve} benchmarkTitle="{benchCoin} hold" height={280} />
+							{:else}
+								<div class="waiting">The curve starts once the bot has run.</div>
+							{/if}
 						</div>
-						<div class="bg-sc-panel px-4 py-3" title="Holding {ps.benchmark_symbol} with the same capital over the same time">
-							<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">vs {benchCoin} hold</div>
-							<div class="mt-1 text-base font-bold {toneOf(ps.excess_return_pct)}">{fmtSignedPct(ps.excess_return_pct)}</div>
-							<div class="text-[11px] text-sc-ink3">{benchCoin} {fmtSignedPct(ps.benchmark_return_pct)}</div>
+						<div class="metrics">
+							<div class="bg-sc-panel px-4 py-3" title="Since {formatTime(ps.start_at)}, including open positions and funding">
+								<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Return</div>
+								<div class="mt-1 text-base font-bold {toneOf(ps.return_pct)}">{fmtSignedPct(ps.return_pct)}</div>
+								<div class="text-[11px] text-sc-ink3">{ps.pnl_usd >= 0 ? '+' : '-'}${Math.abs(ps.pnl_usd).toFixed(2)}</div>
+							</div>
+							<div class="bg-sc-panel px-4 py-3" title="Holding {ps.benchmark_symbol} with the same capital over the same time">
+								<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">vs {benchCoin} hold</div>
+								<div class="mt-1 text-base font-bold {toneOf(ps.excess_return_pct)}">{fmtSignedPct(ps.excess_return_pct)}</div>
+								<div class="text-[11px] text-sc-ink3">{benchCoin} {fmtSignedPct(ps.benchmark_return_pct)}</div>
+							</div>
+							<div class="bg-sc-panel px-4 py-3" title="Annualised, from daily equity; needs a week of history">
+								<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Sharpe</div>
+								<div class="mt-1 text-base font-bold text-sc-ink">{ps.sharpe != null ? ps.sharpe.toFixed(2) : '—'}</div>
+							</div>
+							<div class="bg-sc-panel px-4 py-3">
+								<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Max drawdown</div>
+								<div class="mt-1 text-base font-bold text-sc-ink">{ps.max_drawdown_pct.toFixed(2)}%</div>
+							</div>
+							<div class="bg-sc-panel px-4 py-3" title="Gross wins divided by gross losses">
+								<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Profit factor</div>
+								<div class="mt-1 text-base font-bold text-sc-ink">{ps.profit_factor != null ? ps.profit_factor.toFixed(2) : '—'}</div>
+								<div class="text-[11px] text-sc-ink3">{ps.closed_trades} closed · {ps.win_rate != null ? `${(ps.win_rate * 100).toFixed(0)}% won` : 'none yet'}</div>
+							</div>
+							<div class="bg-sc-panel px-4 py-3" title="Trading fees per closed trade">
+								<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Fees / trade</div>
+								<div class="mt-1 text-base font-bold text-sc-ink">{ps.fees_per_trade_usd != null ? `$${ps.fees_per_trade_usd.toFixed(2)}` : '—'}</div>
+							</div>
+							<div class="bg-sc-panel px-4 py-3" title="Estimated AI spend since the bot first ran">
+								<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">AI cost</div>
+								<div class="mt-1 text-base font-bold text-sc-ink">{fmtCost(ps.ai_cost_usd)}</div>
+								<div class="text-[11px] text-sc-ink3">{ps.ai_cost_pct_of_pnl != null ? `${ps.ai_cost_pct_of_pnl < 1 ? '<1' : ps.ai_cost_pct_of_pnl.toFixed(0)}% of profit` : 'est.'}</div>
+							</div>
+							<div class="bg-sc-panel px-4 py-3" title="Profit or loss after the estimated AI spend">
+								<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">P&L after AI</div>
+								<div class="mt-1 text-base font-bold {toneOf(ps.pnl_after_ai_usd)}">{ps.pnl_after_ai_usd >= 0 ? '+' : '-'}${Math.abs(ps.pnl_after_ai_usd).toFixed(2)}</div>
+							</div>
 						</div>
-						<div class="bg-sc-panel px-4 py-3" title="Annualised, from daily equity; needs a week of history">
-							<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Sharpe</div>
-							<div class="mt-1 text-base font-bold text-sc-ink">{ps.sharpe != null ? ps.sharpe.toFixed(2) : '—'}</div>
-						</div>
-						<div class="bg-sc-panel px-4 py-3">
-							<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Max drawdown</div>
-							<div class="mt-1 text-base font-bold text-sc-ink">{ps.max_drawdown_pct.toFixed(2)}%</div>
-						</div>
-						<div class="bg-sc-panel px-4 py-3" title="Gross wins divided by gross losses">
-							<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Profit factor</div>
-							<div class="mt-1 text-base font-bold text-sc-ink">{ps.profit_factor != null ? ps.profit_factor.toFixed(2) : '—'}</div>
-							<div class="text-[11px] text-sc-ink3">{ps.closed_trades} closed · {ps.win_rate != null ? `${(ps.win_rate * 100).toFixed(0)}% won` : 'none yet'}</div>
-						</div>
-						<div class="bg-sc-panel px-4 py-3" title="Trading fees per closed trade">
-							<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Fees / trade</div>
-							<div class="mt-1 text-base font-bold text-sc-ink">{ps.fees_per_trade_usd != null ? `$${ps.fees_per_trade_usd.toFixed(2)}` : '—'}</div>
-						</div>
-						<div class="bg-sc-panel px-4 py-3" title="Estimated AI spend since the bot first ran">
-							<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">AI cost</div>
-							<div class="mt-1 text-base font-bold text-sc-ink">{fmtCost(ps.ai_cost_usd)}</div>
-							<div class="text-[11px] text-sc-ink3">{ps.ai_cost_pct_of_pnl != null ? `${ps.ai_cost_pct_of_pnl < 1 ? '<1' : ps.ai_cost_pct_of_pnl.toFixed(0)}% of profit` : 'est.'}</div>
-						</div>
-						<div class="bg-sc-panel px-4 py-3" title="Profit or loss after the estimated AI spend">
-							<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">P&L after AI</div>
-							<div class="mt-1 text-base font-bold {toneOf(ps.pnl_after_ai_usd)}">{ps.pnl_after_ai_usd >= 0 ? '+' : '-'}${Math.abs(ps.pnl_after_ai_usd).toFixed(2)}</div>
-						</div>
-					</div>
-					<div class="border-b border-sc-line p-4">
-						<div class="mb-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Equity and drawdown, against holding {benchCoin}</div>
-						{#if botPerf.curve.length >= 2}
-							<EquityChart data={botPerf.curve} benchmarkData={botPerf.benchmark_curve} benchmarkTitle="{benchCoin} hold" height={260} />
-						{:else}
-							<div class="py-8 text-center text-sm text-sc-ink3">The curve starts once the bot has run.</div>
-						{/if}
 					</div>
 					<div class="p-4">
 						<div class="mb-2 flex flex-wrap items-center gap-2">
-							<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Price and trades</span>
+							<h2>Price and trades</h2>
 							{#if chart}
 								<select
 									value={chartPair}
@@ -919,7 +948,9 @@
 			{:else if activeView === 'replay'}
 				{#key bot.id}<BotReplayPanel {bot} />{/key}
 			{:else if activeView === 'activity'}
-				{#if decisions.length === 0}
+				{#if historyUnavailable.activity}
+					<p role="alert" class="p-8 text-center text-sm text-red-400">Bot activity is unavailable. <button class="underline" on:click={load}>Retry</button></p>
+				{:else if decisions.length === 0}
 					<div class="p-8 text-center text-sm text-sc-ink3">
 						No decisions yet. {isRunning ? 'Waiting for market events...' : 'Start the bot to begin trading.'}
 					</div>
@@ -929,7 +960,7 @@
 							{@const action = decision.action_type === 'trade' ? tradeAction(decision) : null}
 							{@const direction = decision.action_type === 'trade' ? tradeDirection(decision) : null}
 							<div class="p-4 {decision.action_type === 'error' ? 'border-l-2 border-red-500/60 bg-red-500/5' : ''}">
-								<div class="flex items-center justify-between">
+								<div class="flex flex-wrap items-center justify-between gap-2">
 									<div class="flex flex-wrap items-center gap-2">
 										<span class="text-base">{actionTypeIcon(decision.action_type)}</span>
 										<span class="text-sm font-medium capitalize {actionTypeColor(decision.action_type)}">{decision.action_type}</span>
@@ -940,7 +971,7 @@
 											<span class="px-1.5 py-px font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] {direction === 'long' ? 'border border-emerald-900 bg-emerald-500/10 text-emerald-400' : 'border border-red-900 bg-red-500/10 text-red-400'}">{direction}</span>
 										{/if}
 									</div>
-									<span class="flex items-center gap-2 text-xs text-sc-ink3">
+									<span class="flex flex-wrap items-center gap-2 text-xs text-sc-ink3">
 										{#if decision.cost_usd != null}
 											<span title="Estimated: {decision.tokens_in ?? 0} tokens in, {decision.tokens_out ?? 0} out">{fmtCost(decision.cost_usd)}</span>
 										{/if}
@@ -959,7 +990,10 @@
 									<p class="mt-2 text-sm leading-relaxed {decision.action_type === 'error' ? 'text-red-300' : 'text-sc-ink2'}">{decision.reasoning}</p>
 								{/if}
 								{#if decision.action_data && (decision.action_type === 'trade' || decision.action_type === 'error')}
-									<div class="mt-2 overflow-x-auto bg-sc-bg p-2 text-xs {decision.action_type === 'error' ? 'text-red-400' : 'text-sc-ink2'} font-mono whitespace-pre">{JSON.stringify(decision.action_data, null, 2)}</div>
+									<details class="payload" open={decision.action_type === 'error'}>
+										<summary>{decision.action_type === 'error' ? 'Error details' : 'Trade details'}</summary>
+										<pre>{JSON.stringify(decision.action_data, null, 2)}</pre>
+									</details>
 								{/if}
 							</div>
 						{/each}
@@ -1078,7 +1112,9 @@
 					</div>
 				{/if}
 			{:else if activeView === 'trades'}
-				{#if trades.length === 0}
+				{#if historyUnavailable.trades}
+					<p role="alert" class="p-8 text-center text-sm text-red-400">Bot trades are unavailable. <button class="underline" on:click={load}>Retry</button></p>
+				{:else if trades.length === 0}
 					<div class="p-8 text-center text-sm text-sc-ink3">No trades yet.</div>
 				{:else}
 					<!-- Overall P&L Summary — aggregate figures come from getBotStats
@@ -1194,7 +1230,9 @@
 			{:else if activeView === 'memory'}
 				{#key bot.id}<BotMemoryPanel botId={bot.id} />{/key}
 			{:else if activeView === 'versions'}
-				{#if versions.length === 0}
+				{#if historyUnavailable.versions}
+					<p role="alert" class="p-8 text-center text-sm text-red-400">Config versions are unavailable. <button class="underline" on:click={load}>Retry</button></p>
+				{:else if versions.length === 0}
 					<div class="p-8 text-center text-sm text-sc-ink3">No config changes recorded yet.</div>
 				{:else}
 					<!-- Compare controls -->
@@ -1309,7 +1347,7 @@
 			{/if}
 		</div>
 	{/if}
-</div>
+</BotWorkspace>
 
 {#if inspecting || inspectLoading || inspectError}
 	<div class="fixed inset-0 z-40 bg-black/50" on:click={closeInspector} role="presentation"></div>
@@ -1391,3 +1429,43 @@
 		</div>
 	</aside>
 {/if}
+
+<style>
+	.identity { margin-bottom: 18px; }
+	.identity span.border { border-radius: 6px; }
+	.track { margin-block: 8px; background: #27364a; height: 5px; border-radius: 3px; color: var(--accent); }
+	.track i { display: block; height: 100%; background: currentColor; border-radius: inherit; }
+	.trade-totals { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; padding: 12px 16px; margin-bottom: 15px; }
+	.trade-totals > div { flex-wrap: wrap; }
+	.views { display: flex; flex-wrap: wrap; gap: 2px 22px; border-bottom: 1px solid var(--line); margin-bottom: 15px; }
+	.views button { display: flex; gap: 6px; align-items: center; color: var(--muted); border-bottom: 2px solid transparent; padding-block: 9px; font-weight: 500; }
+	.views button[aria-pressed=true] { color: var(--accent); border-color: var(--accent); }
+	.views button:hover { color: #eaf4ff; }
+	.views span { padding: 1px 5px; border-radius: 5px; background: #1c293d; font-size: 12px; }
+	.panel { overflow: clip; }
+	.performance { display: grid; grid-template-columns: minmax(0,1.8fr) minmax(355px,1fr); gap: 1px; border-bottom: 1px solid var(--line); background: var(--line); }
+	.chart { background: var(--panel); padding: 18px; min-width: 0; }
+	.chart p { font-size: 13px; color: var(--muted); margin: 4px 0 12px; }
+	.waiting { display: grid; place-items: center; color: var(--muted); font-size: 13px; min-height: 215px; }
+	.metrics { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 1px; }
+	.metrics > div { background: var(--panel); }
+	.metrics .font-bold { font-weight: 550; font-size: 17px; }
+	.payload { margin-top: 9px; color: var(--accent); font-size: 13px; }
+	.payload summary { cursor: pointer; }
+	.payload pre { background: #0c131e; border-radius: 8px; padding: 12px; margin-top: 6px; white-space: pre-wrap; color: #becde2; }
+	aside { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+	aside h3 { text-transform: none; letter-spacing: normal; font-size: 15px; }
+	aside section { padding: 14px; border-radius: 12px; border: 1px solid #253146; font-size: 13px; }
+	aside pre { border-radius: 8px; font-size: 12px; }
+	@container factory (max-width: 900px) {
+		.performance { grid-template-columns: minmax(0,1fr); }
+		.metrics { grid-template-columns: repeat(4,minmax(0,1fr)); }
+		.waiting { min-height: 92px; }
+	}
+	@container factory (max-width: 650px) {
+		.views { gap: 2px 15px; }
+		.metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
+		.trade-totals > span { display: none; }
+		.trade-totals { gap: 9px 15px; }
+	}
+</style>

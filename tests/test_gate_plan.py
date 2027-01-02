@@ -39,11 +39,16 @@ def test_research_door_is_the_default_and_records_the_selection_bias_checks():
     cfg = _config()
     door = paper_door.resolve(cfg)
     assert door["mode"] == "research"
-    assert paper_door.recorded_tests(cfg) == set(paper_door.RECORDABLE_TESTS)
+    assert paper_door.recorded_tests(cfg) == {"regime_split"}
+    assert paper_door.enforced_at_paper(cfg, "walk_forward")
+    assert paper_door.enforced_at_paper(cfg, "param_jitter")
+    assert paper_door.enforced_at_paper(cfg, "monte_carlo")
+    assert paper_door.enforced_at_paper(cfg, "cost_stress")
     assert not paper_door.enforced_at_paper(cfg, "deflated_sharpe")
     assert not paper_door.holdout_at_paper(cfg)
     assert not paper_door.block_missing_reconciliation(cfg)
-    assert paper_door.step_recorded(cfg, "parameter_jitter")
+    assert not paper_door.step_recorded(cfg, "parameter_jitter")
+    assert paper_door.step_recorded(cfg, "regime_split")
 
 
 def test_strict_paper_restores_the_pre_plan_door():
@@ -59,7 +64,7 @@ def test_strict_paper_restores_the_pre_plan_door():
 def test_door_normalisation_rejects_garbage():
     door = paper_door.normalize({"mode": "loud", "walk_forward": "maybe", "min_trades": -4})
     assert door["mode"] == "research"
-    assert door["walk_forward"] == "observe"
+    assert door["walk_forward"] == "enforce"
     assert door["min_trades"] == 1
 
 
@@ -103,6 +108,9 @@ def _gauntlet_metrics() -> dict:
 
 
 def _stub_gauntlet(monkeypatch, wfa_payload: dict) -> None:
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     monkeypatch.setattr(policy, "_load_gauntlet_artifact_counts", lambda sid: {"optimization": 1, "walk_forward": 1})
     monkeypatch.setattr(policy, "_check_artifact_ordering", lambda sid, req=None: (True, "ok"))
     monkeypatch.setattr(policy, "_check_validation_freshness", lambda sid, req=None: (True, "ok"))
@@ -126,7 +134,7 @@ _FAILING_WFA = {"raw_verdict": "PASS", "status": "fail", "passed": False, "folds
 
 def test_research_door_records_a_low_rate_when_the_original_passes(forven_db, monkeypatch):
     _stub_gauntlet(monkeypatch, _FAILING_WFA)
-    cfg = _config(gauntlet={"required_tests": []})
+    cfg = _config(gauntlet={"required_tests": []}, paper_door={"walk_forward": "observe"})
     with get_db() as conn:
         _insert_gauntlet_strategy(conn, "GP-WFA", metrics=_gauntlet_metrics())
 
@@ -178,7 +186,7 @@ def test_research_door_admits_a_recorded_cost_stress_fail_with_artifact_rows_req
     _stub_gauntlet(monkeypatch, {"status": "pass", "passed": True, "folds": 4, "pass_rate": 1.0})
     _record_cost_stress_fail(monkeypatch)
     _require_artifact_rows(monkeypatch)
-    cfg = _config(gauntlet={"required_tests": []})
+    cfg = _config(gauntlet={"required_tests": []}, paper_door={"cost_stress": "observe"})
     with get_db() as conn:
         _insert_gauntlet_strategy(conn, "GP-ROWS", metrics=_gauntlet_metrics())
 

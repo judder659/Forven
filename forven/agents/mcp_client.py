@@ -36,6 +36,7 @@ from typing import Any
 
 import httpx
 
+from forven.agent_context import experiment_review_active
 from forven.db import get_db, get_db_best_effort
 from forven.security.env_allowlist import build_subprocess_env
 
@@ -95,6 +96,7 @@ class MCPServerConfig:
     enabled: bool = True
     tools_include: list[str] | None = None
     tools_exclude: list[str] = field(default_factory=list)
+    updated_at: str | None = None
 
 
 @dataclass
@@ -133,6 +135,7 @@ def _row_to_config(row: Any) -> MCPServerConfig:
             if row["tools_include_json"] else None
         ),
         tools_exclude=json.loads(row["tools_exclude_json"] or "[]"),
+        updated_at=row["updated_at"],
     )
 
 
@@ -147,7 +150,7 @@ def load_server_config(name: str) -> MCPServerConfig | None:
         return _row_to_config(row)
 
 
-def record_status(name: str, ok: bool, error: str | None = None) -> None:
+def record_status(name: str, ok: bool, error: str | None = None, *, expected_updated_at: str | None = None) -> None:
     """Best-effort status update; never raises."""
     status = "ok" if ok else "error"
     err = (error or "")[:500] if not ok else None
@@ -156,8 +159,8 @@ def record_status(name: str, ok: bool, error: str | None = None) -> None:
             conn.execute(
                 "UPDATE mcp_servers SET last_status = ?, "
                 "last_status_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now'), "
-                "last_error = ? WHERE name = ?",
-                (status, err, name),
+                "last_error = ? WHERE name = ? AND (? IS NULL OR COALESCE(updated_at, '') = ?)",
+                (status, err, name, expected_updated_at, expected_updated_at),
             )
     except Exception as exc:
         log.debug("mcp_client.record_status(%s) skipped: %s", name, exc)
@@ -379,11 +382,14 @@ async def connect(config: MCPServerConfig) -> MCPSession:
         # Acknowledge handshake.
         await _rpc_notify(session, "notifications/initialized")
 
-        record_status(config.name, ok=True)
+        record_status(config.name, ok=True, expected_updated_at=config.updated_at)
         return session
     except Exception as exc:
         await close(session)
-        record_status(config.name, ok=False, error=f"{type(exc).__name__}. Check server settings and test the connection.")
+        record_status(
+            config.name, ok=False, error=f"{type(exc).__name__}. Check server settings and test the connection.",
+            expected_updated_at=config.updated_at,
+        )
         raise
 
 
@@ -559,6 +565,8 @@ def _make_mcp_handler(server_name: str, tool_name: str):
     can add per-turn caching at the registry level later.
     """
     async def handler(params: dict) -> str:
+        if experiment_review_active():
+            return "Permission denied: the experiment reviewer cannot call MCP tools."
         config = load_server_config(server_name)
         if config is None:
             return f"[mcp error] server {server_name!r} not configured"

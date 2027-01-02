@@ -82,5 +82,13 @@ describe('Sidebar navigation', () => {
 		await tick();
 		expect(search.value).toBe('');
 		expect(target.querySelector('a[href="/pipeline?tab=code-review"]')).toBeNull();
+		search.value = 'missions';
+		search.dispatchEvent(new Event('input'));
+		await tick();
+		expect(target.querySelector('a[href="/agents?tab=missions"]')).toBeTruthy();
+		search.value = 'Discoveries';
+		search.dispatchEvent(new Event('input'));
+		await tick();
+		expect(target.querySelector('a[href="/agents?tab=discoveries"]')).toBeTruthy();
 	});
 });

@@ -88,6 +88,7 @@
 	});
 </script>
 
+<div id="paper-rechecks" class="scroll-mt-4">
 {#if retryMessage}<p role="status" class="text-[12px] text-sc-ink2">{retryMessage}</p>{/if}
 {#if retryError}<p role="alert" class="text-[12px] text-sc-ink">{retryError}</p>{/if}
 {#if error}
@@ -96,7 +97,7 @@
 		<button class="underline" type="button" disabled={busy} on:click={() => refresh()}>Retry rechecks</button>
 	</div>
 {:else if snapshot && snapshot.total > 0}
-	<section id="paper-rechecks" aria-label="Paper rechecks" class="rounded-md border border-sc-line bg-sc-panel px-4 py-3 text-[12px] text-sc-ink2">
+	<section aria-label="Paper rechecks" class="rounded-md border border-sc-line bg-sc-panel px-4 py-3 text-[12px] text-sc-ink2">
 		<div class="flex flex-wrap items-center justify-between gap-2">
 			<div class="flex flex-wrap items-center gap-x-2">
 				<h2 class="text-sm font-semibold text-sc-ink">Paper rechecks</h2>
@@ -127,7 +128,7 @@
 				<p class="py-2" role="status">Updating rechecks…</p>
 			{:else}
 				{#if snapshot.items.some(item => item.status === 'held' && item.retry_token)}
-					<p class="mt-2">After fixing a data or runtime issue, recheck the saved settings. A pass can resume paper entries. Probation still requires a separate review.</p>
+					<p class="mt-2">Review the reason and the saved settings before rechecking. A pass can resume paper entries. Probation still requires a separate review.</p>
 				{/if}
 				<ul class="mt-1 divide-y divide-sc-line">
 					{#each snapshot.items as item (item.strategy_id)}
@@ -144,7 +145,7 @@
 										{retrying === item.strategy_id ? 'Queuing…' : 'Recheck saved settings'}
 									</button>
 								{/if}
-								{#if item.next_attempt_at && Number.isFinite(Date.parse(item.next_attempt_at))}
+								{#if !item.automatic_paused && item.next_attempt_at && Number.isFinite(Date.parse(item.next_attempt_at))}
 									<span class="text-sc-ink3">Next attempt {new Date(item.next_attempt_at).toLocaleString()}</span>
 								{/if}
 							</div>
@@ -164,3 +165,4 @@
 		{/if}
 	</section>
 {/if}
+</div>

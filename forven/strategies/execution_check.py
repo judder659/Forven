@@ -194,7 +194,7 @@ def _review_candidates(
 
 def eligible_backtests(conn: sqlite3.Connection, row: dict[str, Any]) -> list[dict[str, Any]]:
     """Return eligible live reports without the execution panel's hold explanation."""
-    if row.get("stage") not in LIVE_STAGES:
+    if row.get("stage") not in LIVE_STAGES or live_revalidation.retained_review_required(conn, row["id"]):
         return []
     return _review_candidates(conn, row, _accepted_evidence(conn, row))[0]
 
@@ -279,7 +279,29 @@ def execution_check(strategy_id: str) -> dict[str, Any]:
         live = stage in LIVE_STAGES
         binding, error = contract_module.execution_binding(row, read_conn=conn)
         candidates = []
-        if live and error is not None:
+        if live and live_revalidation.retained_review_required(conn, strategy_id):
+            binding_error = error
+            if error is None:
+                from forven.portfolio.pool_access import permission
+
+                try:
+                    permission(conn, strategy_id)
+                except ValueError as exc:
+                    # These are admission holds from paper_integrity.increase_hold.
+                    # A replay cannot clear them, even with a current binding.
+                    code, separator, detail = str(exc).partition(" · ")
+                    if separator and code in {
+                        "missing_home_evidence", "unresolved_home_evidence", "nonpositive_home", "market_changed",
+                    }:
+                        error = f"Shared-pool approval held. {detail}"
+                    else:
+                        error = "The retained shared-pool approval is unavailable. Check the account and admission history."
+                except (KeyError, TypeError, ArithmeticError):
+                    error = "The retained shared-pool approval is unavailable. Check the account and admission history."
+            if binding_error is not None:
+                base["candidate_block"] = live_revalidation.RETAINED_REVIEW
+                base["pool_review"] = True
+        elif live and error is not None:
             candidates, base["candidate_block"] = _review_candidates(conn, row, accepted)
         contract = _object(accepted.get("contract"))
         verified = accepted.get("verified") is True
@@ -452,6 +474,7 @@ def execution_feedback(strategy_id: str, stage: str) -> dict[str, Any] | None:
             row = dict(found)
             accepted = _accepted_evidence(conn, row)
             binding, error = execution_binding(row, read_conn=conn)
+            retained = live and live_revalidation.retained_review_required(conn, strategy_id)
             queue = None if live else state_by_strategy(conn, strategy_id).get(strategy_id)
     except (sqlite3.Error, ValueError, TypeError, OverflowError):
         return unavailable
@@ -470,7 +493,8 @@ def execution_feedback(strategy_id: str, stage: str) -> dict[str, Any] | None:
     elif live and error:
         action = {
             "key": "review_execution",
-            "label": "Ask the operator to review the current engine and execution evidence on the strategy page.",
+            "label": live_revalidation.RETAINED_REVIEW if retained
+            else "Ask the operator to review the current engine and execution evidence on the strategy page.",
         }
     elif error or binding.get("paper_only"):
         action = {"key": "review_execution", "label": "Review the paper evidence and validate through Gauntlet before probation."}

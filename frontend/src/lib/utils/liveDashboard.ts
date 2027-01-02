@@ -2,8 +2,11 @@
  * Derivations behind the live-first dashboard. Kept out of the components so
  * the live/paper split and the attention rules are unit-testable.
  */
-import type { ForvenDashboardResponse, ForvenRiskStatus, ForvenTrade } from '$lib/api';
-import type { LiveFleet, LiveFleetStrategy, SchedulerJobSummary } from '$lib/api/dashboard';
+import type { ForvenDashboardResponse, ForvenEquityHistory, ForvenRiskStatus, ForvenTrade } from '$lib/api';
+import type { LiveFleet, LiveFleetStrategy, LiveRealizedWindow, SchedulerJobSummary, WalletPnl } from '$lib/api/dashboard';
+import { parseUtc } from './forge/time';
+import { hasMissingNet, measuredNet } from './netMeasurement';
+import { schedulerStatusFailed } from './schedule';
 
 export function isLiveTrade(trade: ForvenTrade): boolean {
 	const execution = String(trade.execution_type ?? '').trim().toLowerCase();
@@ -48,6 +51,7 @@ export function liveActivity(
 	const live = strategyCount + botCount + positionCount > 0;
 	const mismatch = (strategies !== null && fleetStrategies !== null && strategies !== fleetStrategies)
 		|| (bots !== null && fleetBots !== null && bots !== fleetBots)
+		|| (reported !== null && budget !== null && reported !== budget)
 		|| (open !== null && ((reported !== null && reported !== open) || (budget !== null && budget !== open)));
 	const reconciling = Boolean(dashboard?.recovery?.active || dashboard?.recovery?.requires_operator
 		|| risk?.recovery_active || risk?.recovery_requires_operator);
@@ -56,7 +60,12 @@ export function liveActivity(
 		&& trades !== null && trades.every(trade => String(trade.execution_type).toLowerCase() === 'paper');
 	const paperOnly = idle && dashboard?.execution_mode === 'paper';
 	const liveIdle = idle && dashboard?.execution_mode === 'live';
-	return { strategyCount, botCount, positionCount, live, mismatch, paperOnly, liveIdle };
+	const detail = [
+		strategyCount > 0 ? `${strategyCount} ${strategyCount === 1 ? 'strategy' : 'strategies'}` : '',
+		botCount > 0 ? `${botCount} ${botCount === 1 ? 'bot' : 'bots'}` : '',
+		positionCount > 0 ? `${positionCount} open ${positionCount === 1 ? 'position' : 'positions'}` : '',
+	].filter(Boolean).join(' + ');
+	return { strategyCount, botCount, positionCount, detail, live, mismatch, paperOnly, liveIdle };
 }
 
 export function finite(value: unknown): number | null {
@@ -142,7 +151,7 @@ export function killSwitchDisarmed(risk: ForvenRiskStatus | null): boolean {
 }
 
 export function failingJobs(jobs: SchedulerJobSummary[]): SchedulerJobSummary[] {
-	return jobs.filter((job) => job.enabled && job.lastStatus && job.lastStatus !== 'ok');
+	return jobs.filter((job) => job.enabled && schedulerStatusFailed(job.lastStatus));
 }
 
 /** Merge pairwise coin/side conflicts into one entry per coin. */
@@ -185,7 +194,7 @@ export interface AttentionInput {
 const SEVERITY_ORDER: Record<AttentionSeverity, number> = { critical: 0, warning: 1, info: 2 };
 // Scheduler jobs on the live execution path: scanners, close/funding reconciliation,
 // phantom recovery, risk audit, decay demotion, and fill-quality checks.
-const TRADING_JOB_RE = /scanner|reconcile-sweep|funding-history-reconcile|phantom|risk-audit|decay-kill|exec-quality|slippage/i;
+const TRADING_JOB_RE = /scanner|reconcile-sweep|funding-history-reconcile|phantom|risk-audit|decay-kill|exec-quality|slippage|probation-cost-verify/i;
 
 /** Only things an operator can act on. Informational state lives elsewhere on the page. */
 export function buildAttentionItems(input: AttentionInput): AttentionItem[] {
@@ -217,12 +226,12 @@ export function buildAttentionItems(input: AttentionInput): AttentionItem[] {
 	if (risk?.daily_loss_halt) {
 		items.push({ id: 'daily-loss-halt', severity: 'critical', title: 'Daily loss limit hit — new entries halted', href: '/risk' });
 	}
-	if (dashboard?.recovery?.requires_operator) {
+	if (dashboard?.recovery?.requires_operator || risk?.recovery_requires_operator) {
 		items.push({
 			id: 'recovery',
 			severity: 'critical',
 			title: 'Exchange recovery needs you',
-			detail: dashboard.recovery.summary || undefined,
+			detail: (dashboard?.recovery?.requires_operator ? dashboard.recovery.summary : risk?.recovery_summary) || undefined,
 			href: '/live-trades',
 		});
 	}
@@ -273,7 +282,7 @@ export function buildAttentionItems(input: AttentionInput): AttentionItem[] {
 				id: `blocked-${strategy.strategy_id}`,
 				severity: 'warning',
 				title: `${strategy.strategy_id} entries blocked (${blocked.count}× in ${blocked.window_days}d)`,
-				detail: blocked.last_reason || undefined,
+				detail: blocked.in_force_reason || blocked.last_reason || undefined,
 				href: `/lab/strategy/${encodeURIComponent(strategy.strategy_id)}`,
 			});
 		}
@@ -329,6 +338,63 @@ export interface PnlPoint {
 	value: number;
 }
 
+export type PnlRange = keyof LiveFleet['realized'];
+
+export function walletWindow(report: WalletPnl | null, account: ForvenDashboardResponse['account'], range: PnlRange, now: number) {
+	if (!account?.account_scope || account.degraded || account.source !== 'exchange'
+		|| report?.account_scope !== account.account_scope || range === 'all' || !report.as_of
+		|| now - report.as_of > 180_000 || report.as_of - now > 10_000
+		|| Math.floor(now / 86_400_000) !== Math.floor(report.as_of / 86_400_000)) return null;
+	const row = report.windows?.[range];
+	if (!row || ![row.gross, row.fees, row.funding, row.net].every(Number.isFinite)
+		|| !Number.isSafeInteger(row.fills) || row.fills < 0 || !Array.isArray(row.curve)
+		|| row.curve.length < 2 || row.curve.at(-1)?.value !== row.net || row.curve.at(-1)?.time !== report.as_of
+		|| row.curve.some((p, i) => !Number.isSafeInteger(p?.time) || p.time <= 0 || !Number.isFinite(p.value)
+			|| (i > 0 && Math.floor(p.time / 1000) <= Math.floor(row.curve[i - 1].time / 1000)))) return null;
+	return row;
+}
+
+/** The fleet measures each window before rounding. Never infer a total from a partial curve. */
+export function realizedSummary(row: LiveRealizedWindow | undefined) {
+	const closed = count(row?.closed);
+	const measured = count(row?.measured_count) ?? (hasMissingNet(row) ? null : closed);
+	const partial = hasMissingNet(row) || measured !== closed;
+	const amount = !closed || !measured ? null
+		: partial ? finite(row?.measured_net_pnl_usd) : measuredNet(row);
+	const coverage = closed === null || measured === null ? 'Coverage unavailable'
+		: closed === 0 ? 'No closes in this period'
+		: `${measured} of ${closed} closes measured`;
+	return { closed, measured, partial, amount, coverage };
+}
+
+/** The curve and fleet load separately. Do not plot a different set of closes next to the subtotal. */
+export function realizedChart(history: ForvenEquityHistory, fleet: LiveFleet | null, range: PnlRange) {
+	const { amount, measured } = realizedSummary(fleet?.realized?.[range]);
+	const end = parseUtc(fleet?.generated_at);
+	if (amount === null || end === null || !Array.isArray(history.curve)) return [];
+	const windowMs = range === 'all' ? null : (range === '7d' ? 7 : 30) * 86_400_000;
+	const start = windowMs === null ? -Infinity : end - windowMs;
+	let included = 0;
+	const closes = history.curve.filter(point => {
+		if (point.is_current) return false;
+		// The trade report treats zone-less SQLite timestamps as UTC.
+		const ts = parseUtc(point.time);
+		if (ts === null || ts >= end || !Number.isFinite(point.value)) return false;
+		if (ts >= start) included++;
+		return true;
+	});
+	if (included !== measured) return [];
+	const points = cumulativePnlSeries(closes, history.base, windowMs, end);
+	const last = points.at(-1);
+	// The history endpoint rounds each cumulative balance to cents before subtraction.
+	if (!last || Math.abs(last.value - amount) > 0.010001) return [];
+	last.value = amount;
+	if (Math.floor(Date.parse(last.timestamp) / 1000) < Math.floor(end / 1000)) {
+		points.push({ timestamp: new Date(end).toISOString(), value: amount });
+	}
+	return points;
+}
+
 /**
  * Cumulative realized P&L over a trailing window, starting at 0 at the window
  * start, from the equity-history curve ({time, value}; value = base + cumulative).
@@ -340,7 +406,7 @@ export function cumulativePnlSeries(
 	now = Date.now(),
 ): PnlPoint[] {
 	const points = curve
-		.map((point) => ({ ts: parseTime(point.time ?? null), cum: finite(point.value) }))
+		.map((point) => ({ ts: parseUtc(point.time), cum: finite(point.value) }))
 		.filter((point): point is { ts: number; cum: number } => point.ts !== null && point.cum !== null)
 		.map((point) => ({ ts: point.ts, cum: point.cum - base }))
 		.sort((a, b) => a.ts - b.ts);

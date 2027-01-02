@@ -36,8 +36,9 @@ def test_worker_reservation_stays_inside_the_gauntlet_budget(monkeypatch: pytest
 def test_admission_battery_resolves_the_operator_snapshot() -> None:
     from forven.policy import required_paper_tests
 
-    assert required_paper_tests(None) == {"walk_forward", "param_jitter"}
-    assert required_paper_tests({"pipeline_preset": "strict"}) == {"walk_forward", "param_jitter", "cost_stress"}
+    expected = {"walk_forward", "param_jitter", "monte_carlo", "cost_stress"}
+    assert required_paper_tests(None) == expected
+    assert required_paper_tests({"pipeline_preset": "strict"}) == expected
     assert required_paper_tests({"gauntlet": {"required_tests": []}}) == {
         "walk_forward", "param_jitter", "cost_stress", "monte_carlo", "regime_split",
     }

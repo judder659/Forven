@@ -55,7 +55,8 @@ def test_bounded_batches_preserve_result_ids_and_skip_only_invalid_rows(forven_d
         else:
             assert item["signal_result_ids"] == {kind: record["id"]}
             assert record["matched"] == 1 and record["block_reason"] == "evaluation_only"
-            assert json.loads(record["metrics_json"]) == {"rsi": 61}
+            assert json.loads(record["metrics_json"])["rsi"] == 61
+        assert json.loads(record["metrics_json"])["environment"] == "unknown"
 
 
 def test_rolled_back_batch_does_not_publish_result_ids(forven_db, monkeypatch) -> None:

@@ -1,6 +1,7 @@
 """Map probation checks to the same blocker and next step in both readiness views."""
 
 PROBATION_ACTIONS = {
+    "holdout_configuration": ("review_settings", "Verify the protected cutoff in Research settings before continuing."),
     "holdout_reject": ("new_candidate", "Use a new hypothesis. Do not tune against the failed held-back period."),
     "holdout_review": ("review_strategy", "Review the original held-back result. Do not repeat the test for these parameters."),
     "source_reconciliation_pending": ("wait", "Source reconciliation has not measured this pair yet — it runs on schedule"),
@@ -16,6 +17,8 @@ _PROBATION_CHECKS = {
     "paper_window": ("evidence", "invalid_paper_window", ("review_strategy", "Verify when paper trading started")),
     "probation_size": ("evidence", "invalid_probation_size", ("review_settings", "Review both reduced sizes in probation settings")),
     "coin_volume": ("evidence", "low_market_volume", ("review_strategy", "Review liquidity on the home market")),
+    "pool_fit": ("evidence", "trial_size_unavailable", ("review_strategy", "Review the current market and first live size")),
+    "trial_review": ("evidence", "stale_validation", ("review_strategy", "Refresh the offer and review the new terms")),
     "paper_confirmation": ("evidence", "insufficient_paper_evidence", ("wait", "Keep paper trading until its trades confirm the backtest")),
     "held_back": ("evidence", "holdout_pending", ("wait", "Wait for the held-back test")),
     "deflated_sharpe": ("evidence", "dsr_unavailable",
@@ -70,6 +73,8 @@ def classify_probation_check(check: dict) -> tuple[str, str, tuple[str, str]]:
 def _paper_check_override(check: dict, kind: str, code: str, action: tuple[str, str]) -> tuple[str, str, tuple[str, str]]:
     key = check.get("key")
     check_code = str(check.get("code") or "")
+    if key == "pool_fit" and check_code in {"market_lot_unavailable", "stale_validation"}:
+        return "evidence", check_code, ("review_strategy", "Refresh the offer on the strategy page")
     if key == "coin_volume" and (check_code == "market_volume_unavailable" or check.get("ok") is None):
         return "evidence", "market_volume_unavailable", (
             "retry", "Check public market volume and refresh the probation checks"
@@ -87,7 +92,7 @@ def _paper_check_override(check: dict, kind: str, code: str, action: tuple[str, 
         # no code, so the message is the fallback.
         if check_code == "holdout_budget_exhausted" or "budget for the" in str(check.get("detail") or ""):
             return _HOLDOUT_BUDGET_WAIT
-        if check_code == "holdout_review":
+        if check_code in {"holdout_review", "holdout_configuration"}:
             return "evidence", check_code, PROBATION_ACTIONS[check_code]
         if check_code == "holdout_reject" or "held-back test failed" in str(check.get("detail")).lower():
             return "merit", "holdout_reject", PROBATION_ACTIONS["holdout_reject"]

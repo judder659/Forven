@@ -13,7 +13,7 @@ x leverage, net of costs): the unit the backtest records and the one a live fill
 gives regardless of the position's size, so a probation trade at 25% size and a
 full-size trade read the same.
 
-A LEAF (no first-party imports): the database side is ``forven.probation``.
+All sizing arithmetic is pure. The database side is ``forven.probation``.
 """
 
 from __future__ import annotations
@@ -105,7 +105,7 @@ _BOUNDS: dict[str, tuple[float, float, type]] = {
 AUTOMATION_DEFAULTS: dict[str, bool] = {
     "auto_entry": False,  # paper -> probation, and the size steps
     "auto_graduate": False,  # probation -> full size
-    "auto_demote": True,  # demotion only ever reduces risk
+    "auto_demote": False,  # operator approves live demotions
 }
 
 CONFIRM_PHRASE = "PROBATION"
@@ -157,6 +157,14 @@ def settings(config: Mapping[str, Any] | None) -> dict[str, Any]:
     out["step_size_pct"] = max(out["step_size_pct"], out["start_size_pct"])
     out["graduate_trades"] = max(out["graduate_trades"], out["step_trades"])
     return out
+
+
+def confirmation_minimum(knobs: Mapping[str, Any], pace: float | None) -> tuple[bool, int, int]:
+    """Use the same current paper requirements in the gate and account review."""
+    slow = pace is not None and pace < float(knobs["slow_pace_per_month"])
+    if slow:
+        return True, int(knobs["slow_confirm_trades"]), int(knobs["slow_confirm_days"])
+    return False, int(knobs["confirm_trades"]), 0
 
 
 def required_robustness_tests(knobs: Mapping[str, Any]) -> list[tuple[str, str]]:
@@ -375,59 +383,30 @@ def min_order_units(
     buffer: float = 1.05,
     size_step: float | None = None,
 ) -> tuple[float | None, str | None]:
-    """A probation order's units after the exchange's minimum order value.
+    """Floor a stage-authorized order or skip it. A minimum never grants more size.
 
-    Returns (units, None) when the order may go: unchanged when already above the
-    minimum, else raised to the minimum (with ``buffer`` so rounding cannot drop it
-    back under) as long as the loss at the stop stays within the per-trade risk
-    cap. Returns (None, why) when that is not possible, and the entry is skipped
-    rather than sent to be refused.
-
-    The per-trade risk cap is the bound, not the strategy's full-size order. With
-    live capital split into slots, a strategy with a wide stop can have a
-    full-size order under the minimum (S25299: $6.79 off a ~$66 slot) even though
-    a $10 order risks ~0.1% of the account; requiring the raised order to fit
-    inside full size left it unable ever to trade live. When the stop or the cap
-    is unknown the risk cannot be measured, so the full-size order stays the
-    ceiling.
-
-    ``size_step`` is the exchange's order-size step (Hyperliquid's szDecimals,
-    e.g. 0.01 ZEC). The exchange rounds a size DOWN to its step, so a raised
-    order is rounded UP to a whole step here; otherwise 0.0151 ZEC became
-    0.01 ZEC ($7) at the exchange and was refused as under the minimum.
+    The old buffer argument is retained for compatibility and has no effect.
+    Existing callers may omit the lot step when the adapter owns final rounding.
     """
-    if price <= 0 or units <= 0:
-        return units, None
-    if units * price >= min_notional_usd:
-        return units, None
-    risk_measured = bool(stop_price) and risk_cap_usd is not None
-    floor_units = min_notional_usd * buffer / price
-    if not risk_measured:
-        if full_units * price + 1e-9 < min_notional_usd:
+    from forven.portfolio.sizing import check_lots, fmt, positive
+
+    try:
+        requested = positive(units)
+        full = positive(full_units)
+        minimum = positive(min_notional_usd)
+        reference = positive(price)
+        lot = check_lots(
+            units=min(requested, full), price=reference, minimum=minimum,
+            step=positive(size_step) if size_step is not None else None,
+        )
+        if lot.reason:
             return None, (
-                f"too small at probation size: even the full-size order (${full_units * price:,.2f}) "
-                f"is under the exchange's ${min_notional_usd:,.0f} minimum, and with no stop to "
-                f"measure its risk it is not raised past full size"
+                f"{lot.reason}: authorized {fmt(lot.requested)} units round down to {fmt(lot.rounded)} "
+                f"(${fmt(lot.notional)}). Exchange minimum is ${fmt(minimum)}. No size increase."
             )
-        if floor_units > full_units:
-            floor_units = full_units
-    if size_step and size_step > 0:
-        steps = math.ceil(floor_units / size_step - 1e-9)
-        stepped = steps * size_step
-        if not risk_measured and stepped > full_units + 1e-12:
-            stepped = math.floor(full_units / size_step + 1e-9) * size_step
-        if stepped * price + 1e-9 < min_notional_usd:
-            return None, (
-                f"too small at probation size: the exchange trades this coin in steps of {size_step:g}, "
-                f"and the smallest order over its ${min_notional_usd:,.0f} minimum is larger than the "
-                f"full-size order (${full_units * price:,.2f})"
-            )
-        floor_units = round(stepped, 12)
-    if risk_measured:
-        loss = abs(price - float(stop_price)) * floor_units
-        if loss > float(risk_cap_usd) + 1e-9:
-            return None, (
-                f"too small at probation size: the ${min_notional_usd:,.0f} exchange minimum would risk "
-                f"${loss:,.2f}, above the ${float(risk_cap_usd):,.2f} per-trade cap"
-            )
-    return floor_units, None
+        if stop_price is not None and risk_cap_usd is not None:
+            if abs(reference - positive(stop_price)) * lot.rounded > positive(risk_cap_usd):
+                return None, "per_trade_cap: rounded quantity exceeds the per-trade cap"
+        return float(lot.rounded), None
+    except (ArithmeticError, ValueError):
+        return None, "invalid_size: check the quantity, reference price, stop, risk cap and lot step"

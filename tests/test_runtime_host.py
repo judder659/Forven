@@ -212,3 +212,23 @@ def test_loops_are_not_restarted_once_the_runtime_is_stopping(monkeypatch):
 
     asyncio.run(asyncio.wait_for(stack.supervise_background_loop("daemon-loop", daemon_like, restart_seconds=0.01), 5))
     assert calls["n"] == 1
+
+
+def test_default_standby_uses_fast_handoff_then_normal_interval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    supervisor = runtime_host.RuntimeProcessSupervisor(lock_path=tmp_path / "lock")
+    now = [500.0]
+    waits = []
+
+    def wait(seconds: float) -> bool:
+        waits.append(seconds)
+        now[0] += seconds
+        if len(waits) >= 21:
+            supervisor._stop.set()
+        return supervisor._stop.is_set()
+
+    monkeypatch.setattr(runtime_host.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(supervisor._lock, "try_acquire", lambda: False)
+    monkeypatch.setattr(supervisor._stop, "wait", wait)
+    supervisor._run()
+    assert waits == [1.0] * 20 + [runtime_host.LOCK_RETRY_SECONDS]
+    assert supervisor.starts == 0

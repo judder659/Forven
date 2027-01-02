@@ -683,8 +683,28 @@ def build_snapshot(
 
 
 _snapshot_lock = threading.Lock()
-_snapshot_cache: tuple[float, Snapshot] | None = None
+_snapshot_cache: tuple[float, float, Snapshot] | None = None
 _snapshot_generation = 0
+_LAKE_INVALIDATED_KEY = "data:lake_invalidated_at"
+
+
+def _mark_lake_invalidated() -> None:
+    """Publish a cross-process mark so other API workers rebuild after a lake write."""
+    try:
+        from forven.db import kv_set_best_effort
+
+        kv_set_best_effort(_LAKE_INVALIDATED_KEY, time.time())
+    except Exception:
+        pass
+
+
+def _lake_invalidated_at() -> float:
+    try:
+        from forven.db import kv_get
+
+        return float(kv_get(_LAKE_INVALIDATED_KEY, 0.0) or 0.0)
+    except Exception:
+        return 0.0
 
 
 def get_snapshot(*, refresh: bool = False, max_age: float = SNAPSHOT_TTL_SECONDS) -> Snapshot:
@@ -694,8 +714,14 @@ def get_snapshot(*, refresh: bool = False, max_age: float = SNAPSHOT_TTL_SECONDS
     with _snapshot_lock:
         cached = _snapshot_cache
         generation = _snapshot_generation
-    if not refresh and cached is not None and time.monotonic() - cached[0] < max_age:
-        return cached[1]
+    if (
+        not refresh
+        and cached is not None
+        and time.monotonic() - cached[0] < max_age
+        and cached[1] >= _lake_invalidated_at()
+    ):
+        return cached[2]
+    wall_started = time.time()
     snap = build_snapshot()
     with _snapshot_lock:
         # Invalidated mid-build: the lake moved under this answer, so serve it
@@ -703,15 +729,52 @@ def get_snapshot(*, refresh: bool = False, max_age: float = SNAPSHOT_TTL_SECONDS
         # takes seconds to build, and the header, nav badge and health monitor
         # all read it.
         if generation == _snapshot_generation:
-            _snapshot_cache = (time.monotonic(), snap)
+            _snapshot_cache = (time.monotonic(), wall_started, snap)
     return snap
 
 
-def invalidate_snapshot() -> None:
+def invalidate_snapshot(*, shared: bool = True) -> None:
     global _snapshot_cache, _snapshot_generation
     with _snapshot_lock:
         _snapshot_cache = None
         _snapshot_generation += 1
+    if shared:
+        _mark_lake_invalidated()
+
+
+def note_series_rectified(sid: str) -> None:
+    """Clear stale strike/back-off state (and any non-manual strike-out freeze)
+    after fresh bars land outside the collector's own loop (Get data, CSV import),
+    then invalidate both collector and catalog snapshots across workers."""
+    if not sid:
+        return
+    try:
+        with _state_lock:
+            states = _load_series_state()
+            state = dict(states.get(sid) or {})
+            if any(k in state for k in ("strikes", "retry_at", "last_error")):
+                state.pop("strikes", None)
+                state.pop("retry_at", None)
+                state.pop("last_error", None)
+                _save_series_state({sid: state})
+            frozen = load_frozen()
+            entry = frozen.get(sid)
+            if (
+                isinstance(entry, dict)
+                and not entry.get("manual")
+                and not str(entry.get("reason") or "").startswith("delisted")
+            ):
+                frozen.pop(sid, None)
+                _kv_set(FROZEN_KEY, frozen)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("collector: note_series_rectified failed for %s: %s", sid, exc)
+    invalidate_snapshot(shared=True)
+    try:
+        from forven.dataeng import catalog_index
+
+        catalog_index.invalidate(shared=False)
+    except Exception:
+        pass
 
 
 # A finished download/refresh/delete changes the lake: the next census reads it.
@@ -771,6 +834,38 @@ def _in_backoff(state: dict[str, Any] | None, now: pd.Timestamp) -> bool:
         return _utc(retry_at) > now
     except (TypeError, ValueError):
         return False
+
+
+def history_eligible(sid: str, snapshot: Snapshot, start: pd.Timestamp, end: pd.Timestamp) -> bool:
+    """An up-to-date tail does not rule out missing history inside the requested window."""
+    from forven import data
+
+    if not collector_settings()["enabled"] or data.history_source() != "binance":
+        return False
+    row = snapshot.by_id().get(sid)
+    if (not row or row.venue != "canonical" or row.frozen or row.delisted or row.refresher != row.stream
+            or row.stream not in {"funding", "ohlcv", "basis", "oi", "ls_ratio", "taker"}
+            or not row.symbol.endswith("-USDT") or not row.file or row.file.first_ms is None
+            or row.file.source not in {"binanceusdm", "binance-vision"}
+            or row.file.market not in {"perp", None}
+            or sid in load_frozen()
+            or _in_backoff(_load_series_state().get(sid), snapshot.now)):
+        return False
+    if getattr(row.file, "path", None):
+        from forven.research_missions.gap_alignment import provenance
+
+        try:
+            identity = provenance(row.file, row.symbol, row.stream, data)
+        except (ValueError, OSError):
+            return False
+        if identity["market"] != "perp":
+            return False
+    if any(a < end.timestamp() * 1000 and b >= start.timestamp() * 1000
+           for a, b in unfillable_ranges(sid)):
+        return False
+    if row.stream in {"ohlcv", "basis"}:
+        return row.file.first_ms > start.timestamp() * 1000
+    return start < end and start < snapshot.now.floor("D")
 
 
 def build_queue(

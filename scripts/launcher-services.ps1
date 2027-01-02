@@ -1,4 +1,6 @@
 # Shared by the desktop launcher and both existing supervisors. No side effects on import.
+$script:ForvenStartupGraceSeconds = 2100
+
 function Test-LauncherServiceEnabled {
     param([string]$Root, [string]$Service = 'all')
     if (Test-Path -LiteralPath (Join-Path $Root '.tmp/launcher.all.stopped')) { return $false }

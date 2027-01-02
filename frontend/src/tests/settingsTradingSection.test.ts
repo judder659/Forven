@@ -94,6 +94,26 @@ describe('SettingsTrading section', () => {
 		expect(originals['risk.max_daily_loss']).toBeUndefined();
 	});
 
+	it.each([true, false])('keeps enforced limits without inferring a network from the saved toggle (%s)', async (testnet) => {
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		instance = mount(SettingsAreaView, {
+			target,
+			props: {
+				area: 'trading',
+				settings: {
+					hyperliquid_testnet: testnet, mainnet_armed: true, max_daily_loss_pct: 12,
+					risk_effective: { on_mainnet: null, locked: { max_daily_loss_pct: { effective: 6, reason: 'Enforced limit' } } },
+				},
+			},
+		});
+		await flush();
+		expect(target.querySelector('[data-testid="real-money-network"]')?.textContent?.trim()).toBe('Unknown');
+		expect(target.querySelector('[data-testid="real-money-verdict"]')?.textContent).toContain('Network not confirmed');
+		expect(target.querySelector('[data-testid="mainnet-risk-banner"]')).toBeNull();
+		expect(target.querySelector('[data-testid="in-force-risk.max_daily_loss_pct"]')?.textContent).toContain('Enforced limit');
+	});
+
 	it('shows the value in force when mainnet locks replace a saved value', async () => {
 		target = document.createElement('div');
 		document.body.appendChild(target);

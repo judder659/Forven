@@ -405,6 +405,28 @@ def test_untracked_files_do_not_block_but_edits_do(repos):
     assert self_update.apply_update(fetch=False)["status"] == "blocked"
 
 
+@pytestmark_git
+def test_update_never_overwrites_an_ignored_profile_file(repos, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    upstream, user, _ = repos
+    before = _run(user, "rev-parse", "HEAD")
+    (user / ".git/info/exclude").write_text(".env\n", encoding="utf-8")
+    local_env = user / ".env"
+    local_env.write_bytes(b"FORVEN_HOME=synthetic-populated-profile\n")
+    (upstream / ".env").write_bytes(b"FORVEN_HOME=new-default-path\n")
+    _commit(upstream, "new-layout")
+    _release(upstream, "0.2.0")
+    sentinel = Mock()
+    monkeypatch.setattr(self_update, "write_restart_sentinel", sentinel)
+
+    with pytest.raises(RuntimeError, match="conflicting local files"):
+        self_update.apply_update()
+    assert _run(user, "rev-parse", "HEAD") == before
+    assert local_env.read_bytes() == b"FORVEN_HOME=synthetic-populated-profile\n"
+    sentinel.assert_not_called()
+
+
 def test_parse_release_notes_handles_plain_messages():
     notes = self_update.parse_release_notes("Quick fix for the banner\n\nFixed the thing.\n")
     assert notes == {

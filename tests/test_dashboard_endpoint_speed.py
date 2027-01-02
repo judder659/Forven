@@ -9,6 +9,9 @@ loop. The tests pin the shape of the fix, and that the answers did not change.
 from __future__ import annotations
 
 import json
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -19,6 +22,7 @@ from forven.api_domains import live_fleet
 from forven.api_domains import paper as paper_domain
 from forven.control_plane import status as control_plane_status
 from forven.db import get_db
+from forven.portfolio import scanner_reporting
 
 NOW = datetime(2026, 11, 10, 12, 0, tzinfo=timezone.utc)
 SCANNER_TS = "%Y-%m-%dT%H:%M:%S+00:00"
@@ -178,6 +182,85 @@ def test_refusal_query_is_answered_from_the_refused_index(forven_db):
 
     detail = " ".join(str(row[3]) for row in plan)
     assert "COVERING INDEX idx_signal_results_refused" in detail
+
+
+@pytest.fixture
+def scanner_conn() -> Iterator[sqlite3.Connection]:
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""
+            CREATE TABLE scanner_signal_results(
+                id INTEGER PRIMARY KEY, ts TEXT NOT NULL, strategy_id TEXT NOT NULL,
+                symbol TEXT NOT NULL, signal_type TEXT NOT NULL, matched INTEGER NOT NULL,
+                executed INTEGER NOT NULL, price REAL, adx REAL, match_reason TEXT,
+                block_reason TEXT, metrics_json TEXT
+            );
+            CREATE INDEX idx_signal_results_strategy_ts ON scanner_signal_results(strategy_id, ts);
+            CREATE TABLE portfolio_batches(batch_id, as_of_ms, mode, run_id, summary);
+            CREATE TABLE portfolio_decisions(
+                decision_id, batch_id, intent_id, strategy_id, asset, side, payload, reason, outcome
+            );
+        """)
+        scanner_reporting.install(conn)
+        yield conn
+
+
+def test_latest_live_scan_does_not_sort_historical_scans(scanner_conn: sqlite3.Connection) -> None:
+    scanner_conn.execute("""
+        WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM history WHERE n < 4096)
+        INSERT INTO scanner_signal_results(ts, strategy_id, symbol, signal_type, matched, executed, block_reason)
+        SELECT strftime('%Y-%m-%dT%H:%M:%S+00:00', '2026-10-01', '+' || n || ' minutes'),
+               'S1', 'BTC', 'evaluate', 0, 0, 'no_signal' FROM history
+    """)
+    at = NOW.strftime(SCANNER_TS)
+    scanner_conn.execute("""
+        INSERT INTO scanner_signal_results(ts, strategy_id, symbol, signal_type, matched, executed, block_reason)
+        VALUES (?, 'S1', 'BTC', 'exit', 1, 0, 'exit refused')
+    """, (at,))
+    scanner_conn.execute("""
+        INSERT INTO portfolio_scan_refusals(decision_id, strategy_id, symbol, ts, reason, metrics_json)
+        VALUES ('D1', 'S1', 'BTC', ?, 'below_minimum', '{}')
+    """, (at,))
+
+    progress_calls = 0
+
+    def count_work() -> None:
+        nonlocal progress_calls
+        progress_calls += 1
+
+    scanner_conn.set_progress_handler(count_work, 100)
+    try:
+        assert live_fleet._last_scan(scanner_conn, "S1") == {
+            "at": at, "signal_type": "entry", "matched": True, "executed": False, "reason": "below_minimum",
+        }
+    finally:
+        scanner_conn.set_progress_handler(None, 0)
+    assert progress_calls < 10
+
+
+def test_latest_scan_keeps_execution_view_ties_and_shadowing(scanner_conn: sqlite3.Connection) -> None:
+    current = NOW.strftime(SCANNER_TS)
+    prior = (NOW - timedelta(seconds=1)).strftime(SCANNER_TS)
+    scanner_conn.execute("""
+        INSERT INTO scanner_signal_results(id, ts, strategy_id, symbol, signal_type, matched, executed, block_reason)
+        VALUES (1, ?, 'S1', 'BTC', 'evaluate', 0, 0, 'no_signal'),
+               (2, ?, 'S1', 'BTC', 'exit', 1, 0, 'exit refused')
+    """, (current, prior))
+    scanner_conn.execute("""
+        INSERT INTO portfolio_scan_refusals(decision_id, evaluation_id, strategy_id, symbol, ts, reason, metrics_json)
+        VALUES ('D1', 1, 'S1', 'BTC', ?, 'zero_after_rounding', '{}'),
+               ('D2', NULL, 'S1', 'BTC', ?, 'below_minimum', '{}')
+    """, (prior, prior))
+
+    # The newest raw row is hidden by D1. At the latest visible timestamp,
+    # -D2's row ID sorts before both -D1's ID and the raw exit.
+    assert live_fleet._last_scan(scanner_conn, "S1") == {
+        "at": prior, "signal_type": "entry", "matched": True, "executed": False, "reason": "below_minimum",
+    }
+    assert live_fleet._last_scan(scanner_conn, "S1", "paper") == {
+        "at": current, "signal_type": "evaluate", "matched": False, "executed": False, "reason": "no_signal",
+    }
+    assert live_fleet._last_scan(scanner_conn, "missing") is None
 
 
 def test_fleet_splits_entry_and_exit_refusals_from_one_read(forven_db):
@@ -398,7 +481,7 @@ def test_heartbeat_carries_session_headlines_not_full_cards(monkeypatch):
     monkeypatch.setattr(control_plane_status, "get_regime", lambda: {})
     monkeypatch.setattr(control_plane_status, "get_scanner_state", lambda: {})
     monkeypatch.setattr("forven.api_domains.trading.read_open_trades", lambda verify_exchange=False: [])
-    monkeypatch.setattr("forven.api_domains.tasks.get_agent_tasks", lambda: [])
+    monkeypatch.setattr("forven.api_domains.tasks.get_agent_tasks", lambda *, include_details: [] if not include_details else pytest.fail("unneeded task details"))
     monkeypatch.setattr("forven.api_domains.data.get_cached_datasets_stub", lambda: [])
     monkeypatch.setattr("forven.api_domains.analytics.get_research_feed_metrics_stub", lambda: {})
     monkeypatch.setattr("forven.api_domains.analytics.list_scanner_scans_stub", lambda limit=200: [])

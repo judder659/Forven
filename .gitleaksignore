@@ -1,0 +1,23 @@
+# These entries identify single findings by commit, path, rule and line.
+# The audit manifests record SHA-256 file digests. The local Skeptic runner
+# pins the same llama-tokenize binary as the phase 2 manifest.
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:docs/agent-research/phase-1-checks.json:generic-api-key:46
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:docs/agent-research/phase-1-checks.json:generic-api-key:47
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:docs/agent-research/phase-1-checks.json:generic-api-key:105
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:docs/agent-research/phase-1-checks.json:generic-api-key:110
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:docs/agent-research/phase-1-checks.json:generic-api-key:111
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:docs/agent-research/phase-2-audit/checks.json:generic-api-key:65
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:docs/agent-research/phase-2-audit/checks.json:generic-api-key:146
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:docs/agent-research/phase-2-audit/checks.json:generic-api-key:156
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:docs/agent-research/phase-2-audit/checks.json:generic-api-key:253
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:docs/agent-research/phase-2-audit/checks.json:generic-api-key:263
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:docs/agent-research/phase-2-audit/freeze.json:generic-api-key:8
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:docs/agent-research/phase-2-audit/freeze.json:generic-api-key:32
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:docs/agent-research/phase-2-checks.json:generic-api-key:122
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:docs/audits/phase-0/implementation/checks.json:generic-api-key:76
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:docs/audits/phase-0/implementation/inclusion.csv:generic-api-key:242
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:docs/audits/phase-0/implementation/inclusion.csv:generic-api-key:440
+36fdd09d56553c7ec1b1ce146f2b28e1b47c7ae7:scripts/skeptic_local.py:generic-api-key:33
+
+# The Settings test uses a short placeholder for an API wallet address.
+8740e52621c467fb0ff8847514966c5cfbf01451:frontend/src/tests/settingsRoute.test.ts:generic-api-key:328

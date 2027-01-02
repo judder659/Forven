@@ -106,10 +106,13 @@
 						{$updateProgress.done
 							? 'Update installed. Reloading…'
 							: $updateProgress.failed
-								? 'The update stopped.'
-								: 'Updating Forven. Keep this tab open.'}
+								? ($updateProgress.step === 2 ? 'The restart could not be verified.' : 'The update stopped.')
+								: ($updateProgress.step === 2 ? 'Waiting for Forven to restart…' : 'Updating Forven. Keep this tab open.')}
 					</p>
 					<UpdateSteps progress={$updateProgress} />
+					{#if $updateProgress.step === 2 && !$updateProgress.failed}
+						<p class="mt-3 text-[12px] text-sc-ink3">A large profile can take up to 35 minutes to start while Forven verifies its backup and applies migrations.</p>
+					{/if}
 					{#if $updateProgress.failed && $updateProgress.error}
 						<p class="mt-3 rounded-md border border-red-900 bg-red-500/5 px-3 py-2 text-[12px] leading-snug text-red-300" role="alert">
 							{$updateProgress.error}

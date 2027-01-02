@@ -18,7 +18,7 @@ from typing import Any, Mapping, Sequence
 from forven.discovery import (
     ALL_CONDITIONS, ALL_EVENTS, HORIZON, INTERVAL, PANEL_TRIALS, PANEL_VERSION, VERSION, Evidence, Probe,
 )
-from forven.research_holdout import HOLDOUT_RESULT_TYPE, current_cutoff, normalize_settings, utc
+from forven.research_holdout import HOLDOUT_RESULT_TYPE, normalize_settings, protected_cutoff, utc
 
 # Prompts ask for a causal distinction and a negative control. These are not
 # rules to implement verbatim. Keep unscreened slots for genuinely new ideas.
@@ -89,7 +89,7 @@ DESIGNS = {
 }
 
 LIVE_ATTRIBUTION_SUMMARY_KEY = "forven:live_attribution:summary"
-_FEEDBACK_SCHEMA_VERSION = 2
+_FEEDBACK_SCHEMA_VERSION = 3
 _SETTINGS_KV_KEY = "forven:settings"
 DEFAULT_FEEDBACK_MAX_AGE_DAYS = 14
 MIN_LIVE_DECAY_COUNT = 5
@@ -340,7 +340,7 @@ def _load_holdout_budget_status(
         raw_holdout = research_block.get("research_holdout") if isinstance(research_block, Mapping) else None
         cfg = normalize_settings(raw_holdout)
 
-    cutoff = current_cutoff(cfg, now=now_dt)
+    cutoff = protected_cutoff(cfg, now=now_dt)
     limit = int(cfg.get("max_family_shots") or 0)
     if cutoff is None or str(cfg.get("paper_mode") or "").lower() == "off" or limit <= 0:
         return [], {}, 0
@@ -410,6 +410,16 @@ def load_discovery_feedback(
     feedback["max_family_shots"] = limit
 
     summary = _read_kv_json(conn, LIVE_ATTRIBUTION_SUMMARY_KEY)
+    return feedback_from_summary(summary, now_dt, feedback=feedback, max_age_days=max_age_days)
+
+
+def feedback_from_summary(
+    summary: Mapping[str, Any] | None, now_dt: datetime, *,
+    feedback: dict[str, Any] | None = None, max_age_days: int = DEFAULT_FEEDBACK_MAX_AGE_DAYS,
+) -> dict[str, Any]:
+    """Recalculate the performance component without accessing sealed research."""
+    if feedback is None:
+        feedback = empty_discovery_feedback()
     age_limit = timedelta(days=max(1, int(max_age_days)))
     if isinstance(summary, Mapping) and summary.get("schema_version") == _FEEDBACK_SCHEMA_VERSION:
         generated_at = _parse_utc(summary.get("generated_at"))
@@ -434,7 +444,12 @@ def load_discovery_feedback(
                     # contributes to decay. Total reconciled closes can be larger.
                     live_count = _safe_nonneg_int(stats.get("decay_count"))
                     decay_bps = _safe_finite_float(stats.get("decay_bps"))
-                    if not live_count or live_count > _safe_nonneg_int(stats.get("count")) or decay_bps is None:
+                    # Missing receipts are not random. A partial cohort cannot
+                    # justify steering the next generation away from a family.
+                    total = _safe_nonneg_int(stats.get("count"))
+                    incomplete = _safe_nonneg_int(stats.get("incomplete_count"))
+                    if (not live_count or live_count > total or decay_bps is None
+                            or 5 * live_count < 4 * (total + incomplete)):
                         continue
                     win_rate = _safe_finite_float(stats.get("win_rate"))
                     strategy_count = _safe_nonneg_int(stats.get("strategy_count"))
@@ -627,11 +642,23 @@ def _feedback_penalty(key: str, compiled: Mapping[str, Any] | None) -> int:
     return min(MAX_FEEDBACK_PENALTY, exhausted_penalty + decay_penalty + overlap_penalty)
 
 
+# Only the open-ended, internal questions use this shortlist. Predeclared
+# panel challenges have their own matched evidence and sealed replay protocol.
+QUESTION_INPUTS = {
+    "risk_transfer": {"long_liq_usd"},
+    "costly_urgency": {"taker_buy_sell_ratio"},
+    "crowded_carry": {"funding_rate"},
+    "funding_basis_divergence": {"funding_rate", "basis"},
+    "btc_relative_regime": {"btc_close"},
+}
+
+
 def assign_questions(
     slots: Sequence[tuple[int, str | None]], *,
     probes: Sequence[Probe], end: str, fee_bps: float, slippage_bps: float,
     recent: Sequence[tuple[str, str, str]], outcomes: Mapping[str, Mapping[str, int]],
     feedback: Mapping[str, Any] | None = None,
+    available_inputs: Mapping[int, set[str]] | None = None,
 ) -> dict[int, Assignment]:
     """Give at most half the recent internal tasks a screen-derived question.
 
@@ -689,7 +716,13 @@ def assign_questions(
             allocated[ordinal] = assignment
             allowance -= 1
         else:
-            key = min(QUESTIONS, key=lambda k: priority(k, symbol, use_feedback=use_feedback))
+            choices = [
+                k
+                for k in QUESTIONS
+                if available_inputs is None
+                or QUESTION_INPUTS.get(k, set()) <= available_inputs.get(ordinal, set())
+            ]
+            key = min(choices, key=lambda k: priority(k, symbol, use_feedback=use_feedback))
             design = tuple(DESIGNS)[(market_visits[symbol, key] + tuple(QUESTIONS).index(key)) % len(DESIGNS)]
             record: dict[str, Any] = {
                 "version": VERSION, "kind": "explore", "mechanism_id": key, "design": design, "trials": 0,

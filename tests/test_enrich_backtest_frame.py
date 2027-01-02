@@ -417,4 +417,7 @@ def test_load_backtest_candles_market_join_oi_is_not_replaced_by_lake(tmp_path, 
     with _patch_dirs(tmp_path):
         frame = backtest_mod.load_backtest_candles("BTC-USDT", bars=48, timeframe="1h")
 
-    assert (frame["open_interest"] == 7.0).all()
+    # Preserve the direct venue's observation for one hour. An outage cannot
+    # borrow either a stale print or replacement points from the other source.
+    assert frame["open_interest"].iloc[:2].eq(7.0).all()
+    assert frame["open_interest"].iloc[2:].isna().all()

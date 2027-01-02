@@ -26,11 +26,16 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from forven.db import agent_task_is_retired, get_db, get_db_immediate, task_approval_blocks_resume
+from forven.db import (
+    UNRESOLVED_AGENT_CALL_SQL,
+    agent_task_is_mission, agent_task_is_retired, get_db, get_db_immediate, preserve_legacy_charge,
+    record_queue_reentry, task_approval_blocks_resume, tool_outcome_unknown, unresolved_agent_call,
+)
 
 log = logging.getLogger("forven.task_progress")
 
 INTERRUPTED_STATUS = "interrupted"
+NOT_INTERRUPTED = "task not found or not interrupted"
 
 
 def _now_iso() -> str:
@@ -154,14 +159,22 @@ def list_resumable_tasks(*, include_payload: bool = True) -> list[dict]:
         rows = conn.execute(
             f"""SELECT t.id, t.display_id, t.agent_id, t.type, t.title, t.started_at,
                        t.completed_at AS interrupted_at, c.checkpoint_key, c.created_at, c.updated_at,
-                       {payload} AS payload,
+                       {payload} AS payload, k.updated_at AS worker_updated,
+                       CASE WHEN json_valid(k.value) THEN
+                           json_type(k.value,'$.messages')='array' AND json_array_length(k.value,'$.messages')>0
+                       END AS worker_progress,
+                       EXISTS(SELECT 1 FROM agent_call_reservations r
+                              WHERE r.task_id=t.id AND r.state IN ('pending','unverified')) AS review_receipt,
+                       EXISTS(SELECT 1 FROM agent_call_reservations
+                              WHERE task_id=t.id AND {UNRESOLVED_AGENT_CALL_SQL}) AS provider_receipt_hold,
                        (SELECT COUNT(*) FROM task_checkpoints WHERE task_id = t.id) AS checkpoint_count
                   FROM agent_tasks t
+                  LEFT JOIN kv k ON k.key='agent_checkpoint:' || t.id
                   LEFT JOIN task_checkpoints c ON c.id = (
                       SELECT cp.id FROM task_checkpoints cp WHERE cp.task_id = t.id
                       ORDER BY cp.updated_at DESC, cp.id DESC LIMIT 1
                   )
-                 WHERE t.status = ?
+                 WHERE t.status = ? AND t.dismissed_at IS NULL
                  ORDER BY t.completed_at DESC, t.id DESC""",
             (INTERRUPTED_STATUS,),
         ).fetchall()
@@ -181,6 +194,14 @@ def list_resumable_tasks(*, include_payload: bool = True) -> list[dict]:
                 "created_at": row["created_at"],
                 "updated_at": row["updated_at"],
             }
+        # The runner stores its conversation separately. Project only its
+        # presence and timestamp, even when a local caller asks for payloads.
+        worker_progress = bool(row["worker_progress"])
+        if worker_progress and (not latest or (row["worker_updated"] or "") >= latest["updated_at"]):
+            latest = {
+                "key": "agent_checkpoint", "payload": None,
+                "created_at": row["worker_updated"], "updated_at": row["worker_updated"],
+            }
         out.append({
             "id": int(row["id"]),
             "display_id": row["display_id"],
@@ -190,40 +211,56 @@ def list_resumable_tasks(*, include_payload: bool = True) -> list[dict]:
             "started_at": row["started_at"],
             "interrupted_at": row["interrupted_at"],
             "latest_checkpoint": latest,
-            "checkpoint_count": row["checkpoint_count"],
+            "checkpoint_count": row["checkpoint_count"] + int(worker_progress),
+            "review_receipt": bool(row["review_receipt"]),
+            "provider_receipt_hold": bool(row["provider_receipt_hold"]),
         })
     return out
 
 
-def resume_task(task_id: int) -> bool:
-    """Flip an interrupted task back to ``pending`` so the runner picks it up.
-
-    Returns True if a row was updated. Does NOT touch checkpoints — the
-    agent reads them on resume.
-    """
+def resume_interrupted_task(task_id: int) -> str | None:
+    """Atomically queue the task or explain why it remains interrupted."""
     with get_db_immediate() as conn:
         task = conn.execute(
-            "SELECT agent_id,type,display_id FROM agent_tasks WHERE id=? AND status=?", (task_id, INTERRUPTED_STATUS),
+            "SELECT agent_id,type,display_id,dismissed_at FROM agent_tasks WHERE id=? AND status=?",
+            (task_id, INTERRUPTED_STATUS),
         ).fetchone()
-        if not task or agent_task_is_retired(conn, task["agent_id"], task["type"]):
-            return False
+        if not task:
+            return NOT_INTERRUPTED
+        if task["dismissed_at"] or agent_task_is_retired(conn, task["agent_id"], task["type"]):
+            return "This task was dismissed or retired."
+        if agent_task_is_mission(conn, task_id):
+            return "Review this task in Missions."
         if task_approval_blocks_resume(conn, task_id, task["display_id"]):
-            return False
-        cursor = conn.execute(
-            "UPDATE agent_tasks SET status = 'pending', started_at = NULL, completed_at = NULL, error = NULL "
+            return "Review the task approval before resuming."
+        if unresolved_agent_call(conn, task_id):
+            return "Reconcile the outstanding provider receipt before resuming."
+        if tool_outcome_unknown(conn, task_id):
+            return "Review the interrupted tool's outcome before resuming."
+        preserve_legacy_charge(conn, task_id)
+        conn.execute(
+            "UPDATE agent_tasks SET status='pending', started_at=NULL, completed_at=NULL, error=NULL, retry_at=NULL "
             "WHERE id = ? AND status = ?",
             (task_id, INTERRUPTED_STATUS),
         )
-        return int(cursor.rowcount or 0) > 0
+        record_queue_reentry(conn, task_id)
+        return None
+
+
+def resume_task(task_id: int) -> bool:
+    """Return True only when this call has queued the interrupted task."""
+    return resume_interrupted_task(task_id) is None
 
 
 __all__ = [
     "INTERRUPTED_STATUS",
+    "NOT_INTERRUPTED",
     "checkpoint",
     "read_checkpoint",
     "list_checkpoints",
     "clear_checkpoints",
     "mark_interrupted",
     "list_resumable_tasks",
+    "resume_interrupted_task",
     "resume_task",
 ]

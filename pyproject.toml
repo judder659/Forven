@@ -21,6 +21,7 @@ classifiers = [
 # patch/minor upgrades still flow; raise one on purpose after testing, never by
 # accident. Un-bounded entries below are non-critical / cosmetic deps.
 dependencies = [
+    "apsw>=3.55.0.0,<3.56",
     "click>=8.0",
     "rich>=13.0",
     "httpx>=0.25",

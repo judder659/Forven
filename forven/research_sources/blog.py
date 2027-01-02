@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import logging
+from io import BytesIO
 from typing import Any
 
 import feedparser
+import httpx
 import trafilatura
 
-from forven.research_sources._http import RateLimitExceeded, SourceHttpClient
+from forven.research_sources._http import RateLimitExceeded, SourceHttpClient, UnsafeUrlError
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +34,29 @@ def _matches_query(text: str, query: str) -> bool:
     return any(t in blob for t in terms)
 
 
+def _feed_entries(client: SourceHttpClient, url: str) -> tuple[list[Any], str | None]:
+    try:
+        resp = client.get(url)
+    except RateLimitExceeded:
+        return [], "rate_limited"
+    except (httpx.HTTPError, httpx.InvalidURL, UnsafeUrlError, OSError):
+        # The shared client owns access checks, retries and per-host budgets.
+        return [], "unavailable"
+    if not 200 <= resp.status_code < 300:
+        return [], _error_code_for_status(resp.status_code)
+
+    # Give the parser only the bytes already fetched by the shared client.
+    try:
+        parsed = feedparser.parse(BytesIO(resp.content))
+    except (ValueError, LookupError, OverflowError):
+        return [], "parse"
+    # Feedparser can recover real entries from imperfect XML. An HTML error
+    # page or unparseable document is different from a valid empty feed.
+    if not parsed.entries and (not parsed.get("version") or parsed.get("bozo")):
+        return [], "parse"
+    return parsed.entries, None
+
+
 def search_blog_articles(
     query: str,
     *,
@@ -45,16 +70,14 @@ def search_blog_articles(
         return {"ok": False, "error_code": "invalid_input", "error": "no feeds configured"}
     client = client or _client()
     hits: list[dict[str, Any]] = []
-    for feed_url in feeds:
-        try:
-            resp = client.get(feed_url)
-        except RateLimitExceeded as exc:
-            return {"ok": False, "error_code": "rate_limited", "error": str(exc)}
-        if resp.status_code >= 400:
-            log.warning("blog feed unavailable %s status=%s", feed_url, resp.status_code)
+    failures: list[str] = []
+    for index, feed_url in enumerate(feeds, start=1):
+        entries, error = _feed_entries(client, feed_url)
+        if error:
+            failures.append(error)
+            log.warning("blog feed %d unavailable (%s)", index, error)
             continue
-        parsed = feedparser.parse(resp.text)
-        for entry in parsed.entries:
+        for entry in entries:
             title = getattr(entry, "title", "") or ""
             summary = getattr(entry, "summary", "") or ""
             if not _matches_query(f"{title}\n{summary}", query):
@@ -70,6 +93,9 @@ def search_blog_articles(
                 break
         if len(hits) >= limit:
             break
+    if len(failures) == len(feeds):
+        code = failures[0] if len(set(failures)) == 1 else "unavailable"
+        return {"ok": False, "error_code": code, "error": f"No blog feed could be read ({code})."}
     return {
         "ok": True,
         "source": "blog",

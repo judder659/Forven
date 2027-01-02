@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone
 from typing import Any
 
 from forven.brain import resolve_brain_provider_model
 from forven.brain_memory import get_memory_with_meta
-from forven.db import create_pending_task, get_db, get_db_immediate, log_activity
+from forven.db import (
+    PENDING_APPROVAL_SQL,
+    UNEXPIRED_APPROVAL_SQL,
+    create_pending_task,
+    get_db,
+    get_db_immediate,
+    log_activity,
+)
 from forven.redact import redact
+from forven.scheduler_status import scheduler_status_failed
 
 
 def _row_to_dict(row: Any) -> dict[str, Any]:
@@ -25,6 +34,33 @@ _NEGATION_PREFIX = re.compile(
 )
 _CRITICAL_RE = re.compile(r"\bcritical\b")
 _BLOCKER_RE = re.compile(r"\b(?:blocked|broken|failing|failure)\b")
+_WORK_LIMIT = 20
+_TASK_FIELDS = (
+    "id, display_id, agent_id, type, title, status, strategy_id, "
+    "priority, created_at, started_at, completed_at, error"
+)
+_WORK = "(COALESCE(assigned_by, '') = 'brain' OR agent_id = 'brain') AND dismissed_at IS NULL"
+_TASK_STATUS = "lower(COALESCE(status, ''))"
+_HELD = f"{_TASK_STATUS} IN ('blocked', 'paused_manual')"
+_UNFINISHED = f"{_WORK} AND {_TASK_STATUS} IN ('running', 'pending', 'blocked', 'paused_manual')"
+_FAILED = f"{_WORK} AND {_TASK_STATUS} IN ('failed', 'error')"
+# Use the completion and Brain status indexes before normalizing timestamps.
+# The date guard accommodates both legacy UTC and offset-bearing timestamps.
+_RECENT_FAILURES = f"""
+    SELECT id, type, datetime(completed_at) AS failed_at
+    FROM (
+        SELECT id AS task_id FROM agent_tasks
+        WHERE completed_at >= date(:read_at, '-2 days')
+        LIMIT -1 OFFSET 0
+    ) recent
+    CROSS JOIN agent_tasks ON id = recent.task_id
+    WHERE {_FAILED} AND datetime(completed_at) BETWEEN datetime(:read_at, '-24 hours') AND datetime(:read_at)
+    UNION ALL
+    SELECT id, type, datetime(created_at) AS failed_at FROM agent_tasks
+    WHERE {_FAILED} AND (completed_at IS NULL OR completed_at = '')
+      AND created_at >= date(:read_at, '-2 days')
+      AND datetime(created_at) BETWEEN datetime(:read_at, '-24 hours') AND datetime(:read_at)
+"""
 
 
 def _has_unnegated_match(body: str, pattern: re.Pattern[str]) -> bool:
@@ -112,7 +148,11 @@ def _load_brain_runtime_status(conn: Any) -> dict[str, Any]:
             "next_run_at": r["next_run_at"],
             "running_since": r["running_since"],
             "last_status": r["last_status"],
-            "last_error": "Check the job in Scheduler for details." if r["last_error"] else None,
+            "last_error": (
+                "Check the job in Scheduler for details."
+                if r["enabled"] and r["last_error"] and scheduler_status_failed(r["last_status"])
+                else None
+            ),
         }
         for r in sched_rows
     ]
@@ -134,6 +174,8 @@ def overview() -> dict[str, Any]:
     body = str(memory.get("body") or "")
 
     with get_db() as conn:
+        conn.execute("BEGIN")
+        read_at = datetime.now(timezone.utc).isoformat()
         activity_rows = conn.execute(
             "SELECT id, level, source, message, data, created_at "
             "FROM activity_log "
@@ -142,58 +184,44 @@ def overview() -> dict[str, Any]:
         ).fetchall()
 
         recent_task_rows = conn.execute(
-            "SELECT id, display_id, agent_id, type, title, status, strategy_id, "
-            "priority, created_at, started_at, completed_at, error "
-            "FROM agent_tasks "
-            "WHERE COALESCE(assigned_by, '') = 'brain' OR agent_id = 'brain' "
-            "ORDER BY created_at DESC, id DESC LIMIT 20"
+            f"SELECT {_TASK_FIELDS} FROM agent_tasks WHERE {_WORK} "
+            "ORDER BY created_at DESC, id DESC LIMIT ?",
+            (_WORK_LIMIT,),
         ).fetchall()
 
         active_task_rows = conn.execute(
-            "SELECT id, display_id, agent_id, type, title, status, strategy_id, "
-            "priority, created_at, started_at, completed_at, error "
-            "FROM agent_tasks "
-            "WHERE (COALESCE(assigned_by, '') = 'brain' OR agent_id = 'brain') "
-            "AND lower(COALESCE(status, '')) IN "
-            "('pending', 'running', 'blocked', 'paused_manual', 'failed') "
-            "ORDER BY "
-            "CASE lower(COALESCE(status, '')) "
-            "WHEN 'failed' THEN 0 WHEN 'blocked' THEN 1 WHEN 'running' THEN 2 "
-            "WHEN 'pending' THEN 3 ELSE 4 END, "
-            "created_at DESC, id DESC LIMIT 20"
+            f"SELECT {_TASK_FIELDS} FROM agent_tasks WHERE {_UNFINISHED} "
+            f"ORDER BY CASE {_TASK_STATUS} WHEN 'running' THEN 0 WHEN 'pending' THEN 1 "
+            "WHEN 'blocked' THEN 2 ELSE 3 END, created_at DESC, id DESC LIMIT ?",
+            (_WORK_LIMIT,),
         ).fetchall()
-
-        active_task_count = int(
-            conn.execute(
-                "SELECT COUNT(*) AS c FROM agent_tasks "
-                "WHERE (COALESCE(assigned_by, '') = 'brain' OR agent_id = 'brain') "
-                "AND lower(COALESCE(status, '')) IN "
-                "('pending', 'running', 'blocked', 'paused_manual', 'failed')"
-            ).fetchone()["c"]
-        )
-
-        recent_window_sql = "datetime(created_at) >= datetime('now', '-24 hours')"
-
-        failed_count = int(
-            conn.execute(
-                "SELECT COUNT(*) AS c FROM agent_tasks "
-                "WHERE (COALESCE(assigned_by, '') = 'brain' OR agent_id = 'brain') "
-                "AND lower(COALESCE(status, '')) = 'failed' "
-                f"AND {recent_window_sql}"
-            ).fetchone()["c"]
-        )
-        blocked_count = int(
-            conn.execute(
-                "SELECT COUNT(*) AS c FROM agent_tasks "
-                "WHERE (COALESCE(assigned_by, '') = 'brain' OR agent_id = 'brain') "
-                "AND lower(COALESCE(status, '')) IN ('blocked', 'paused_manual') "
-                f"AND {recent_window_sql}"
-            ).fetchone()["c"]
-        )
+        unfinished = conn.execute(
+            f"SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE {_HELD}) AS held "
+            f"FROM agent_tasks WHERE {_UNFINISHED}"
+        ).fetchone()
+        failure_groups = conn.execute(
+            f"SELECT type, COUNT(*) AS count, SUM(COUNT(*)) OVER () AS total FROM ({_RECENT_FAILURES}) "
+            "GROUP BY type ORDER BY count DESC, type LIMIT 5",
+            {"read_at": read_at},
+        ).fetchall()
+        failed_count = failure_groups[0]["total"] if failure_groups else 0
+        blocked_count = unfinished["held"]
+        active_task_count = unfinished["total"] + failed_count
+        remaining = _WORK_LIMIT - len(active_task_rows)
+        if failed_count and remaining:
+            active_task_rows.extend(conn.execute(
+                f"""
+                SELECT {_TASK_FIELDS} FROM (
+                    SELECT id AS task_id, failed_at FROM ({_RECENT_FAILURES})
+                    ORDER BY failed_at DESC, id DESC LIMIT :remaining
+                ) recent CROSS JOIN agent_tasks ON id = recent.task_id
+                ORDER BY recent.failed_at DESC, id DESC
+                """,
+                {"read_at": read_at, "remaining": remaining},
+            ).fetchall())
         pending_approval_count = int(
             conn.execute(
-                "SELECT COUNT(*) AS c FROM approvals "
-                "WHERE lower(COALESCE(status, '')) IN ('pending_approval', 'pending')"
+                f"SELECT COUNT(*) AS c FROM approvals WHERE {PENDING_APPROVAL_SQL} AND {UNEXPIRED_APPROVAL_SQL}"
             ).fetchone()["c"]
         )
         decisions_count = int(
@@ -204,15 +232,6 @@ def overview() -> dict[str, Any]:
                 "SELECT COUNT(*) AS c FROM agent_tasks WHERE lower(COALESCE(type, '')) = 'recall'"
             ).fetchone()["c"]
         )
-
-        repeated_failure_rows = conn.execute(
-            "SELECT type, COUNT(*) AS count FROM agent_tasks "
-            "WHERE (COALESCE(assigned_by, '') = 'brain' OR agent_id = 'brain') "
-            "AND lower(COALESCE(status, '')) = 'failed' "
-            f"AND {recent_window_sql} "
-            "GROUP BY type HAVING COUNT(*) >= 3 "
-            "ORDER BY count DESC LIMIT 5"
-        ).fetchall()
 
         runtime_status = _load_brain_runtime_status(conn)
 
@@ -233,8 +252,8 @@ def overview() -> dict[str, Any]:
             {
                 "kind": "tasks",
                 "severity": "warning",
-                "title": f"{failed_count} Brain-assigned tasks failed in the last 24h",
-                "detail": "Inspect fresh recurring failures on the Runs view.",
+                "title": f"{failed_count} Brain tasks failed in the last 24h",
+                "detail": "Inspect undismissed failures on the Runs view.",
                 "href": "/agents?tab=tasks&status=failed",
                 "action_label": "Inspect failures",
             }
@@ -244,7 +263,7 @@ def overview() -> dict[str, Any]:
             {
                 "kind": "tasks",
                 "severity": "warning",
-                "title": f"{blocked_count} Brain-assigned tasks are blocked",
+                "title": f"{blocked_count} Brain tasks are blocked or paused",
                 "detail": "Blocked or paused work may need operator intervention.",
                 "href": "/agents?tab=tasks&status=blocked",
                 "action_label": "Inspect blocked",
@@ -289,7 +308,7 @@ def overview() -> dict[str, Any]:
         "activity": [_row_to_dict(r) for r in activity_rows],
         "active_tasks": [_row_to_dict(r) for r in active_task_rows],
         "recent_tasks": [_row_to_dict(r) for r in recent_task_rows],
-        "repeated_failures": [_row_to_dict(r) for r in repeated_failure_rows],
+        "repeated_failures": [{"type": row["type"], "count": row["count"]} for row in failure_groups if row["count"] >= 3],
     }
 
 
@@ -345,6 +364,10 @@ def queue_cycle(message: str | None, *, allow_duplicate: bool = False) -> dict[s
 _LINKED = "EXISTS (SELECT 1 FROM agent_tasks a WHERE a.brain_decision_id=d.id)"
 _OUTCOME = f"""
     CASE
+      WHEN d.cycle_id GLOB 'research-*' THEN COALESCE((
+          SELECT e.state FROM research_decisions r JOIN research_decision_events e ON e.decision_id=r.id
+          WHERE r.brain_id=d.id AND d.cycle_id='research-' || r.id ORDER BY e.version DESC LIMIT 1
+      ), NULLIF(d.outcome_observed,''), 'pending')
       WHEN COALESCE(d.outcome_observed, '') <> '' THEN d.outcome_observed
       WHEN t.id IS NULL OR {_LINKED} THEN 'pending'
       WHEN t.status IN ('pending','claimed','running') THEN 'running'

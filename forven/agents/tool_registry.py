@@ -29,17 +29,26 @@ import asyncio
 import gzip
 import inspect
 import logging
+import sqlite3
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
+from functools import wraps
 from typing import Any, Callable
 
+from forven.agent_billing import BillingHold
+from forven.agent_claims import ClaimLost, current_claim, current_tool, require_claim
+from forven.agent_context import BudgetNotReserved, ToolDeferred, experiment_review_active
 from forven.agents.context import (
     _current_agent_id_var,
     _current_task_display_id_var,
     _current_tools_context_var,
 )
-from forven.db import get_db
+from forven.agents.execution_state import IncompleteTask, current_execution
+from forven.db import agent_task_is_mission, get_db
 from forven.redact import redact
+from forven.research_missions import guidance
+from forven.roster import REVIEW_TASK_TYPE, is_experiment_review
 
 # ---------------------------------------------------------------------------
 # Tool output discipline (Hermes-inspired Phase 0)
@@ -102,7 +111,9 @@ _CONTEXT_DEFAULT_DENY: dict[str, frozenset[str]] = {
     "develop": frozenset({"catastrophic"}),
 }
 
-VALID_CONTEXTS: tuple[str, ...] = ("scheduled", "interactive", "recovery", "research", "develop")
+CONFIGURABLE_CONTEXTS = ("scheduled", "interactive", "recovery", "research", "develop")
+VALID_CONTEXTS = (*CONFIGURABLE_CONTEXTS, REVIEW_TASK_TYPE)
+_REVIEW_DENIAL = "Permission denied: experiment reviews use only the supplied evidence packet."
 
 # Canonical role tokens come from the roster (execution-trader retired
 # 2026-06-30 — deliberately absent so no agent can be granted its tools).
@@ -150,7 +161,11 @@ def _role_tokens_from_text(value: object) -> set[str]:
     return tokens
 
 
-def _permission_subjects(agent_id: str | None) -> frozenset[str | None]:
+def _permission_subjects(
+    agent_id: str | None, *, connection: sqlite3.Connection | None = None,
+) -> frozenset[str | None]:
+    if experiment_review_active(agent_id):
+        return frozenset()
     subjects: set[str | None] = {agent_id}
     normalized_agent_id = str(agent_id or "").strip()
     if not normalized_agent_id:
@@ -162,9 +177,11 @@ def _permission_subjects(agent_id: str | None) -> frozenset[str | None]:
     if normalized_agent_id in _CANONICAL_AGENT_ROLES:
         subjects.add(f"role:{normalized_agent_id}")
     try:
-        with get_db() as conn:
+        with nullcontext(connection) if connection is not None else get_db() as conn:
             row = conn.execute("SELECT name, role FROM agents WHERE id = ?", (normalized_agent_id,)).fetchone()
     except Exception:
+        if connection is not None:
+            raise
         row = None
     if row:
         for token in _role_tokens_from_text(row["name"]):
@@ -175,7 +192,7 @@ def _permission_subjects(agent_id: str | None) -> frozenset[str | None]:
     # The `*` wildcard is never added here; ``mcp:<server>`` subjects must
     # be granted by row in ``agent_mcp_grants``.
     try:
-        with get_db() as conn:
+        with nullcontext(connection) if connection is not None else get_db() as conn:
             grants = conn.execute(
                 "SELECT server_name FROM agent_mcp_grants WHERE agent_id = ?",
                 (normalized_agent_id,),
@@ -185,7 +202,8 @@ def _permission_subjects(agent_id: str | None) -> frozenset[str | None]:
                 if server:
                     subjects.add(f"mcp:{server}")
     except Exception:
-        pass
+        if connection is not None:
+            raise
     return frozenset(subjects)
 
 
@@ -205,8 +223,8 @@ def register_tool(
 ) -> Callable:
     """Decorator that registers a tool handler in the global registry.
 
-    The original function is returned *unchanged* so it can still be called
-    directly in tests or by other code.
+    Preserve the original signature and calling convention for internal use.
+    Even an internal call under the scoped reviewer cannot invoke a tool.
 
     ``category`` (Phase 5 / P5-T05) drives per-context filtering. Common
     values: ``general`` (default), ``research``, ``exchange``, ``destructive``,
@@ -215,7 +233,20 @@ def register_tool(
     perms = frozenset(permissions) if permissions else frozenset({"*"})
 
     def decorator(fn: Callable) -> Callable:
-        adapter = _build_adapter(fn, is_async=is_async, run_in_thread=run_in_thread)
+        if inspect.iscoroutinefunction(fn):
+            @wraps(fn)
+            async def guarded(*args: Any, **kwargs: Any) -> Any:
+                if experiment_review_active():
+                    return _REVIEW_DENIAL
+                return await fn(*args, **kwargs)
+        else:
+            @wraps(fn)
+            def guarded(*args: Any, **kwargs: Any) -> Any:
+                if experiment_review_active():
+                    return _REVIEW_DENIAL
+                return fn(*args, **kwargs)
+
+        adapter = _build_adapter(guarded, is_async=is_async, run_in_thread=run_in_thread)
 
         _REGISTRY[name] = ToolDef(
             name=name,
@@ -225,7 +256,7 @@ def register_tool(
             permissions=perms,
             category=str(category or "general"),
         )
-        return fn  # return original — not the adapter
+        return guarded
 
     return decorator
 
@@ -263,16 +294,24 @@ def _build_adapter(
             async def _a(p: dict) -> str:
                 return await fn(**_extract_kwargs(sig, p))
     elif run_in_thread:
+        def dispatch(*args: Any, **kwargs: Any) -> str:
+            # The thread pool may have queued this call before a cancellation
+            # or grant change. Check again where the handler actually starts.
+            if current_claim.get():
+                with get_db() as conn:
+                    require_active_tool_grant(conn)
+            return fn(*args, **kwargs)
+
         if takes_single_dict:
             async def _a(p: dict) -> str:
-                return await asyncio.to_thread(fn, p)
+                return await asyncio.to_thread(dispatch, p)
         elif takes_no_args:
             async def _a(p: dict) -> str:
-                return await asyncio.to_thread(fn)
+                return await asyncio.to_thread(dispatch)
         else:
             async def _a(p: dict) -> str:
                 kw = _extract_kwargs(sig, p)
-                return await asyncio.to_thread(fn, **kw)
+                return await asyncio.to_thread(dispatch, **kw)
     else:
         # Sync handler called in-loop (no thread). Rare — only if explicitly
         # marked ``run_in_thread=False, is_async=False``.
@@ -303,16 +342,18 @@ def _extract_kwargs(sig: inspect.Signature, params: dict) -> dict:
 # Public query / dispatch API
 # ---------------------------------------------------------------------------
 
-def _load_toolset_overrides(agent_id: str | None, context: str) -> dict[str, bool]:
+def _load_toolset_overrides(
+    agent_id: str | None, context: str, *, connection: sqlite3.Connection | None = None,
+) -> dict[str, bool]:
     """Return ``{rule_key: enabled}`` map for (agent_id, context).
 
     Rule keys can be exact tool names, ``mcp:<server>``, or ``category:<cat>``.
     """
-    if not agent_id:
+    if not agent_id or experiment_review_active(agent_id, context):
         return {}
     out: dict[str, bool] = {}
     try:
-        with get_db() as conn:
+        with nullcontext(connection) if connection is not None else get_db() as conn:
             rows = conn.execute(
                 "SELECT tool_name, enabled FROM agent_toolset_overrides "
                 "WHERE agent_id = ? AND context = ?",
@@ -323,6 +364,8 @@ def _load_toolset_overrides(agent_id: str | None, context: str) -> dict[str, boo
             if key:
                 out[key] = bool(int(row["enabled"]))
     except Exception:
+        if connection is not None:
+            raise
         return {}
     return out
 
@@ -389,6 +432,10 @@ def _resolve_tool_enabled(
     context: str,
 ) -> bool:
     """Override-resolution order: exact name > mcp:<server> > category:<cat> > default."""
+    if tool.name == guidance.TOOL and not guidance.enabled(context):
+        return False
+    if is_experiment_review(None, context):
+        return False
     if tool.name in overrides:
         return overrides[tool.name]
 
@@ -421,6 +468,14 @@ def get_tools_for_agent(
     when one of ``scheduled|interactive|recovery|research``. ``None`` (default)
     keeps the legacy permission-only behavior.
     """
+    if experiment_review_active(agent_id, context):
+        return []
+    scoped_names = None
+    if ref := _current_task_display_id_var.get():
+        from forven.strategy_creation import challenge_tools
+
+        with get_db() as conn:
+            scoped_names = challenge_tools(conn, ref)
     result: list[dict] = []
     subjects = _permission_subjects(agent_id)
     overrides: dict[str, bool] = {}
@@ -428,11 +483,13 @@ def get_tools_for_agent(
     if use_context:
         overrides = _load_toolset_overrides(agent_id, context or "")
     for tool in _REGISTRY.values():
+        if scoped_names is not None and tool.name not in scoped_names:
+            continue
         if "*" not in tool.permissions and not any(
             subject in tool.permissions for subject in subjects
         ):
             continue
-        if use_context and not _resolve_tool_enabled(tool, overrides, context or ""):
+        if (use_context or tool.name == guidance.TOOL) and not _resolve_tool_enabled(tool, overrides, context or ""):
             continue
         result.append({
             "name": tool.name,
@@ -458,8 +515,10 @@ def filter_tools_for_context(
     No-op when *context* is None or not one of ``VALID_CONTEXTS``. Tool names
     not present in the registry are kept (fail open on unknown names).
     """
+    if experiment_review_active(agent_id, context):
+        return []
     if context not in VALID_CONTEXTS:
-        return tools
+        return [entry for entry in tools if entry.get("name") != guidance.TOOL]
     overrides = _load_toolset_overrides(agent_id, context or "")
     out: list[dict] = []
     for entry in tools:
@@ -480,7 +539,7 @@ def compute_effective_toolset(
     ``"default-deny"`` when context default-deny applied,
     or ``"default-allow"`` otherwise. Used by the toolset-matrix UI preview.
     """
-    if context not in VALID_CONTEXTS:
+    if context not in VALID_CONTEXTS or experiment_review_active(agent_id, context):
         return []
     subjects = _permission_subjects(agent_id)
     overrides = _load_toolset_overrides(agent_id, context)
@@ -495,7 +554,10 @@ def compute_effective_toolset(
         # Determine the matching rule + result.
         source = "default-allow"
         enabled = True
-        if tool.name in overrides:
+        if tool.name == guidance.TOOL and not guidance.enabled(context):
+            enabled = False
+            source = "default-deny"
+        elif tool.name in overrides:
             enabled = overrides[tool.name]
             source = f"override:tool:{tool.name}"
         elif tool.name.startswith("mcp_"):
@@ -761,6 +823,11 @@ _TOOL_ALIASES: dict[str, str] = {
 }
 
 
+def canonical_tool_name(name: str) -> str:
+    """Use the same registered name for a request's offered set and for dispatch."""
+    return name if name in _REGISTRY else _TOOL_ALIASES.get(name, name)
+
+
 # Made-up tool names models reach for when they want to run code. Agents have no
 # shell; run_code (sandboxed Python) is the nearest real tool.
 _SHELL_LIKE_TOOL_WORDS = ("bash", "shell", "cmd", "command", "exec", "python", "terminal")
@@ -786,17 +853,89 @@ def _unknown_tool_message(tool_name: str, agent_id: str | None, context: str | N
     return f"Unknown tool: {tool_name}. Did you mean: {', '.join(suggestions)}?"
 
 
+def _grant_denial(tool: ToolDef, conn: sqlite3.Connection | None) -> str:
+    """Check the live role, MCP grant and context controls at each use."""
+    if experiment_review_active():
+        return _REVIEW_DENIAL
+    agent_id = _current_agent_id_var.get()
+    context = _current_tools_context_var.get()
+    if tool.name == guidance.TOOL and not guidance.enabled(context):
+        return "Research guidance is unavailable."
+    claim = current_claim.get()
+    if claim is not None:
+        if not conn or claim.agent_id != agent_id or context not in VALID_CONTEXTS:
+            raise IncompleteTask("The active tool grant no longer matches the queue claim.")
+        require_claim(conn, claim.task_id, dispatch=True)
+    subjects = _permission_subjects(agent_id, connection=conn)
+    if "*" not in tool.permissions and not subjects.intersection(tool.permissions):
+        roles = ", ".join(sorted(p for p in tool.permissions if p is not None))
+        return f"Permission denied: only {roles} can use '{tool.name}'"
+    if context in VALID_CONTEXTS and not _resolve_tool_enabled(
+        tool, _load_toolset_overrides(agent_id, context, connection=conn), context,
+    ):
+        return f"Tool '{tool.name}' (category '{tool.category}') is disabled in the '{context}' context."
+    return ""
+
+
+def require_active_tool_grant(conn: sqlite3.Connection) -> None:
+    """A nested provider must not spend against a revoked or replaced tool."""
+    if experiment_review_active():
+        raise BillingHold(_REVIEW_DENIAL)
+    name = current_tool.get()
+    if name:
+        tool = _REGISTRY.get(name)
+        if tool is None or _grant_denial(tool, conn):
+            raise BillingHold(f"Tool '{name}' is no longer authorized for this request.")
+
+
+def _may_mutate(name: str) -> bool:
+    """Unclassified tools (including external MCP handlers) need a durable boundary."""
+    from forven.agents.tool_definitions import CHAT_AUTO_READONLY_TOOL_NAMES
+
+    return name != guidance.TOOL and name not in CHAT_AUTO_READONLY_TOOL_NAMES
+
+
+async def _dispatch_tool(tool: ToolDef, payload: dict) -> str:
+    """A queued coroutine may start after its caller has lost the grant."""
+    from forven.async_utils import contain_process_exit
+
+    if experiment_review_active():
+        return _REVIEW_DENIAL
+    if current_claim.get():
+        with get_db() as conn:
+            require_active_tool_grant(conn)
+    return await contain_process_exit(tool.handler(payload))
+
+
 async def execute_tool(tool_name: str, tool_input: dict) -> str:
     """Dispatch a tool call — replaces the old elif chain in runner.py.
 
     Handles permission gating, heartbeat logging, execution, duration
     tracking, and audit logging.
     """
+    # Refuse before decoding aliases, logging argument previews or looking up MCP.
+    if experiment_review_active():
+        return _REVIEW_DENIAL
     tool_payload = tool_input if isinstance(tool_input, dict) else {}
     current_agent_id = _current_agent_id_var.get()
     current_task_display_id = _current_task_display_id_var.get()
+    if current_task_display_id:
+        # Old callers can set a task context without a queue claim. Refuse
+        # before logging any input or resolving an external tool handler.
+        with get_db() as conn:
+            if agent_task_is_mission(conn, current_task_display_id):
+                return "Permission denied: directed comparisons can only run through Missions."
+            from forven.strategy_creation import challenge_tools
+
+            permitted = challenge_tools(conn, current_task_display_id)
+            if permitted is not None and canonical_tool_name(tool_name) not in permitted:
+                return "Permission denied: this discovery task permits only the frozen comparison and its registration."
     started = time.monotonic()
     result = ""
+    state = current_execution.get()
+    record_effect = False
+    deferred = False
+    hold = False
 
     try:
         # ── Heartbeat ──
@@ -814,44 +953,43 @@ async def execute_tool(tool_name: str, tool_input: dict) -> str:
             pass
 
         # ── Lookup ──
-        tool = _REGISTRY.get(tool_name) or _REGISTRY.get(_TOOL_ALIASES.get(tool_name, ""))
+        tool = _REGISTRY.get(canonical_tool_name(tool_name))
         if not tool:
             result = _unknown_tool_message(tool_name, current_agent_id, _current_tools_context_var.get())
         else:
-            # ── Permission check ──
-            subjects = _permission_subjects(current_agent_id)
-            current_context = _current_tools_context_var.get()
-            if "*" not in tool.permissions and not any(subject in tool.permissions for subject in subjects):
-                result = (
-                    f"Permission denied: only "
-                    f"{', '.join(sorted(p for p in tool.permissions if p is not None))} "
-                    f"can use '{tool_name}'"
-                )
-            elif (
-                current_context in VALID_CONTEXTS
-                and not _resolve_tool_enabled(
-                    tool, _load_toolset_overrides(current_agent_id, current_context or ""), current_context or ""
-                )
-            ):
-                # Defense in depth: even if a denied tool slips into the model's
-                # tool list, refuse to dispatch it in this context. List-hiding
-                # alone is not an authorization boundary.
-                result = (
-                    f"Tool '{tool_name}' (category '{tool.category}') is disabled "
-                    f"in the '{current_context}' context."
-                )
-            else:
-                try:
-                    from forven.async_utils import contain_process_exit
+            with get_db() if current_claim.get() else nullcontext(None) as conn:
+                result = _grant_denial(tool, conn)
+            if not result:
+                record_effect = bool(state and current_claim.get() and _may_mutate(tool.name))
+                prior = state.begin_effect(tool.name, tool_payload) if record_effect else None
+                if prior is not None:
+                    record_effect = False
+                    result = prior
+                else:
+                    active = current_tool.set(tool.name)
+                    try:
+                        result = await asyncio.wait_for(_dispatch_tool(tool, tool_payload), timeout=120)
+                    except asyncio.TimeoutError:
+                        # Cancelling a to_thread await cannot stop a write in progress.
+                        result = f"Tool '{tool_name}' timed out after 120s"
+                        hold = record_effect
+                    finally:
+                        current_tool.reset(active)
 
-                    result = await asyncio.wait_for(
-                        contain_process_exit(tool.handler(tool_payload)), timeout=120,
-                    )
-                except asyncio.TimeoutError:
-                    result = f"Tool '{tool_name}' timed out after 120s"
-
+    except ClaimLost:
+        raise
     except Exception as e:
         result = f"Tool error: {e}"
+        hold = record_effect or isinstance(e, (BillingHold, IncompleteTask))
+        # This handler reads a cached artifact, makes one model request,
+        # then records gaps. No write precedes reservation. A refusal in
+        # any other handler cannot prove that its earlier work was harmless.
+        deferred = (
+            isinstance(e, BudgetNotReserved) and record_effect
+            and tool.name == "extrapolate_strategy_spec_from_artifact"
+        )
+        if deferred:
+            result = f"No model request or gap write occurred. {e}"
 
     # ── Redact + truncate (Hermes-inspired Phase 0) ──
     # Applied to whatever string `result` ended up as — including error
@@ -864,6 +1002,8 @@ async def execute_tool(tool_name: str, tool_input: dict) -> str:
             tool_name=tool_name,
             task_display_id=current_task_display_id,
             agent_id=current_agent_id,
+            # A gap receipt is a single bounded JSON object with a verified fingerprint.
+            max_chars_per_line=DEFAULT_MAX_BYTES if tool_name == "inspect_gap_evidence" else DEFAULT_MAX_CHARS_PER_LINE,
         )
     except Exception as exc:
         log.warning("tool output post-processing failed for %s: %s", tool_name, exc)
@@ -884,4 +1024,10 @@ async def execute_tool(tool_name: str, tool_input: dict) -> str:
         except Exception as exc:
             log.debug("Task tool audit log skipped for %s: %s", current_task_display_id, exc)
 
+    if deferred:
+        raise ToolDeferred(str(result))
+    if hold:
+        raise IncompleteTask(f"{result}. Review the tool outcome before retrying.")
+    if record_effect:
+        state.finish_effect(str(result))
     return result

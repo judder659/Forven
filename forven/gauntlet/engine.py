@@ -15,6 +15,7 @@ from forven.gauntlet.queries import (
     NO_APPROVAL_SQL,
     NO_OPERATOR_HOLD_SQL,
     OPERATOR_STAGES,
+    STEP_STATUS_SCAN_SQL,
     STRATEGY_STAGE_SQL,
     TERMINAL_STAGES,
 )
@@ -31,7 +32,7 @@ log = logging.getLogger("forven.gauntlet.engine")
 # Workflow statuses that should NOT be advanced by the periodic tick.
 _TERMINAL_WORKFLOW_STATUSES = WORKFLOW_TERMINAL_STATUSES
 _SEPARATED_SCREEN_VERSION = 14
-_SCREEN_HISTORY_HOLDS = {"prior_research_overlap", "prior_research_unverified"}
+_SCREEN_HISTORY_HOLDS = {"prior_research_overlap", "prior_research_unverified", "pinned_inputs_changed"}
 
 _OPERATOR_CLEANUP_REASON = "strategy reached operator-owned stage (paper/live); gauntlet workflow cancelled"
 
@@ -124,6 +125,8 @@ _NO_DRAIN_REASON_CODES = {
     # artifact was deleted/compacted no longer has a cached stub standing in for it, so
     # the gate reports MISSING evidence. Missing != failed: the sweep re-queues the run.
     "missing_evidence",
+    "peer_coverage",
+    "paper_evidence_invalid",  # A corrupt measurement needs revalidation, never an archive.
     # WFA produced too few judgeable folds for the window — re-runnable, says
     # nothing about edge quality (S06127).
     "wfa_window_insufficient",
@@ -313,6 +316,33 @@ def _refresh_workflow_status(conn, workflow_id: str) -> dict[str, Any]:
     return dict(row)
 
 
+class _WorkflowMissing(ValueError):
+    """A requested workflow was absent under the claim lock."""
+
+
+def _withdrawal_recorded(workflow_id: str) -> bool:
+    """Recognize an intake withdrawal after selection. Fail closed on ambiguous evidence."""
+    from forven.db import get_db_best_effort
+
+    try:
+        with get_db_best_effort(0.25) as conn:
+            # Read outside the claim lock and bound this exceptional lookup.
+            # A missing or expired receipt remains an operator-visible error.
+            return conn.execute(
+                """SELECT 1 FROM (
+                       SELECT tool_name,input_json FROM task_audit_log ORDER BY id DESC LIMIT 1024
+                   ) a WHERE tool_name='withdraw_no_signal_candidate'
+                     AND json_extract(input_json,'$.workflow_id')=?
+                     AND length(json_extract(input_json,'$.strategy_id'))>0
+                     AND NOT EXISTS (SELECT 1 FROM strategies s WHERE s.id=json_extract(a.input_json,'$.strategy_id'))
+                     AND NOT EXISTS (SELECT 1 FROM gauntlet_workflows w WHERE w.id=?)
+                   LIMIT 1""",
+                (workflow_id, workflow_id),
+            ).fetchone() is not None
+    except sqlite3.Error:
+        return False
+
+
 def claim_next_step(workflow_id: str) -> dict[str, Any] | None:
     """Atomically claim the next runnable step of ``workflow_id`` (or None).
 
@@ -345,7 +375,7 @@ def claim_next_step(workflow_id: str) -> dict[str, Any] | None:
                LEFT JOIN strategies s ON s.id=w.strategy_id WHERE w.id=?""", (clean_workflow_id,),
         ).fetchone()
         if not workflow:
-            raise ValueError(f"workflow {clean_workflow_id!r} not found")
+            raise _WorkflowMissing(f"workflow {clean_workflow_id!r} not found")
         if workflow["owner_id"] is None:
             raise ValueError("Workflow strategy not found. Check the matching profile backup before resuming.")
         if not workflow["available"]:
@@ -371,6 +401,21 @@ def claim_next_step(workflow_id: str) -> dict[str, Any] | None:
             break
         if not candidate:
             _refresh_workflow_status(conn, clean_workflow_id)
+            return None
+
+        # A paper admission changes the peer list for every other candidate.
+        # Serialize this last comparison across workers using the existing
+        # claim transaction. Leave other gates queued without spending an
+        # attempt. A crashed runner can defer peers for at most one job
+        # timeout, and the final receipt check still guards every transition.
+        if candidate["step_key"] == "paper_promotion_gate" and conn.execute(
+            f"""SELECT 1 FROM {STEP_STATUS_SCAN_SQL}
+                JOIN gauntlet_workflows w ON w.id=st.workflow_id
+                JOIN strategies s ON s.id=w.strategy_id
+                WHERE st.status='running' AND st.step_key='paper_promotion_gate'
+                  AND datetime(st.started_at)>datetime('now','-5 minutes')
+                  AND {ACTIVE_WORKFLOW_SQL} LIMIT 1""",
+        ).fetchone():
             return None
 
         now = _now()
@@ -631,6 +676,23 @@ def operator_recovery(conn: sqlite3.Connection, strategy_id: str) -> dict[str, A
     }
     if code in _SCREEN_HISTORY_HOLDS:
         return {**recovery, "action": "restart_screen"}
+    if step["step_key"] == "paper_promotion_gate" and code == "redundant_correlated_twin":
+        # Older workflows mislabeled a measured rejection as an operator
+        # hold. Re-evaluate the final gate against today's peers and policy.
+        transition = result_object(error.get("transition")) or {}
+        snapshot = result_object(error.get("gauntlet_status")) or {}
+        fit = result_object(snapshot.get("portfolio_fit")) or {}
+        if (error.get("merit") is False and error.get("retryable") is False
+                and transition.get("strategy_id") == strategy_id and not transition.get("approval_id")
+                and transition.get("reason_code") == "gate_failure" and transition.get("gate_reason_code") == code
+                and fit.get("status") == "measured" and fit.get("verdict") == "FAIL"
+                and fit.get("blocking") is True and fit.get("replacement_candidate") is False
+                and not conn.execute(
+                    "SELECT 1 FROM approvals WHERE target_type='strategy' AND target_id=? AND status='running'",
+                    (strategy_id,),
+                ).fetchone()):
+            return {**recovery, "action": "retry_gate"}
+        return None
     reruns = error.get("validation_reruns")
     if (step["step_key"] != "paper_promotion_gate" or not isinstance(reruns, dict)
             or error.get("merit") is not False
@@ -692,7 +754,7 @@ def retry_step(
             recovery = operator_recovery(conn, step["owner_id"])
             if recovery and recovery["step_id"] == clean_step_id:
                 if recovery["action"] == "restart_screen":
-                    return _restart_for_fresh_history(conn, step, actor)
+                    return _restart_for_fresh_history(conn, step, actor, recovery)
                 if not recovery["action"]:
                     raise ValueError("Restore the removed validation or run it again before retrying the gate.")
         ended_review = None
@@ -819,7 +881,7 @@ def recover_stale_running_steps(
     """
     from forven.db import get_db
     from forven.gauntlet.store import _insert_event
-    from forven.gauntlet.worker import job_is_active
+    from forven.gauntlet.worker import job_is_active, owner_is_alive
 
     try:
         threshold = datetime.now(timezone.utc) - timedelta(minutes=max(int(stale_after_minutes), 1))
@@ -831,14 +893,15 @@ def recover_stale_running_steps(
         init_gauntlet_schema(conn)
         rows = conn.execute(
             f"""
-            SELECT st.*, s.id AS owner_id FROM gauntlet_steps st
+            SELECT st.*, s.id AS owner_id, datetime(st.started_at) >= datetime(?) AS fresh
+            FROM {STEP_STATUS_SCAN_SQL}
             LEFT JOIN gauntlet_workflows w ON w.id=st.workflow_id
             LEFT JOIN strategies s ON s.id=w.strategy_id
             WHERE st.status = 'running'
               AND (s.id IS NULL OR ({ACTIVE_WORKFLOW_SQL}))
-              AND (datetime(st.started_at) IS NULL OR datetime(st.started_at) < datetime(?))
+              AND (? OR datetime(st.started_at) IS NULL OR datetime(st.started_at) < datetime(?))
             """,
-            (threshold.isoformat(),),
+            (threshold.isoformat(), refund_restart_attempt, threshold.isoformat()),
         ).fetchall()
         for row in rows:
             # A historical partial restore can contain evidence without its
@@ -851,6 +914,17 @@ def recover_stale_running_steps(
             job_id = output.get("background_job_id") if isinstance(output, dict) else None
             if job_id and job_is_active(output):
                 continue
+            if row["fresh"]:
+                # A quick restart can beat the one-minute startup scan. An
+                # identified dead process has lost its claim even then. Keep
+                # the ordinary lease for legacy or synchronous work.
+                if (not isinstance(job_id, str) or not job_id.strip()
+                        or output.get("background_attempt") != row["attempt_count"]):
+                    continue
+                pid, birth = output.get("owner_pid"), output.get("owner_created_at")
+                if (type(pid) is not int or pid <= 0 or type(birth) not in (float, int)
+                        or not 0 < birth < float("inf") or owner_is_alive(output)):
+                    continue
             if (
                 row["step_key"] == "validation_optimization" and isinstance(output, dict)
                 and output.get("status") in {"running", "waiting", "polling"}
@@ -1273,7 +1347,9 @@ def list_active_workflow_ids(*, max_workflows: int | None = None) -> list[str]:
 _PREPAPER_STAGES = ("quick_screen", "gauntlet")
 
 
-def _restart_for_fresh_history(conn: sqlite3.Connection, step: sqlite3.Row, actor: str) -> dict[str, Any]:
+def _restart_for_fresh_history(
+    conn: sqlite3.Connection, step: sqlite3.Row, actor: str, review: dict[str, Any],
+) -> dict[str, Any]:
     """An explicit retry of the history hold must start with a new, dated screen."""
     from forven.engine_provenance import BACKTEST_ENGINE_VERSION
     from forven.gauntlet.store import WORKFLOW_DEFINITION_VERSION
@@ -1294,6 +1370,7 @@ def _restart_for_fresh_history(conn: sqlite3.Connection, step: sqlite3.Row, acto
     now = _now()
     _reset_workflow_to_pending(
         conn, wid, now, reason=f"Fresh history requested by {actor} for screen dated {current['created_at']}",
+        details={"previous_review": review},
     )
     conn.execute(
         """UPDATE gauntlet_workflows SET created_at=?,
@@ -1318,7 +1395,7 @@ def _reset_observed_close(conn: sqlite3.Connection, workflow_id: str, strategy_i
     latest = None
     calendar = None
     steps = conn.execute(
-        """SELECT step_key, status, result_id, output_json, error_json FROM gauntlet_steps
+        """SELECT id, step_key, status, result_id, output_json, error_json FROM gauntlet_steps
            WHERE workflow_id=? AND step_key IN ('quick_screen','validation_optimization','confirmation_backtest')
              AND status NOT IN ('pending','queued','running','skipped') ORDER BY order_index""",
         (workflow_id,),
@@ -1328,6 +1405,25 @@ def _reset_observed_close(conn: sqlite3.Connection, workflow_id: str, strategy_i
         failure = result_object(step["error_json"]) or {}
         key = step["step_key"]
         result_id = step["result_id"] or output.get("result_id") or failure.get("result_id")
+        if not result_id and failure.get("reason_code") == "pinned_inputs_changed":
+            # The worker can lose its acknowledgement after publishing a
+            # score. That window has already been inspected, particularly
+            # when a confirmation ran up to the reserved period's end.
+            prior = conn.execute(
+                """SELECT b.result_id FROM gauntlet_workflows w
+                   JOIN backtest_results b ON b.strategy_id=w.strategy_id
+                   WHERE w.id=? AND b.result_type='backtest'
+                     AND CASE WHEN json_valid(b.config_json) THEN
+                       json_extract(b.config_json, '$.as_of') IS NOT NULL AND (
+                         (json_extract(b.config_json, '$.pinned_request.step_id')=?
+                          AND julianday(b.created_at)>=julianday(w.created_at))
+                         OR (json_extract(b.config_json, '$.as_of')=w.created_at
+                             AND json_extract(b.config_json, '$.coverage_snapshot') IS NOT NULL))
+                     END
+                   ORDER BY julianday(b.end_date) DESC LIMIT 1""",
+                (workflow_id, step["id"]),
+            ).fetchone()
+            result_id = prior["result_id"] if prior else None
         if not result_id and not (
             step["status"] == "passed" or (step["status"] == "failed_gate" and failure.get("merit") is not False)
         ):
@@ -2020,6 +2116,9 @@ _ENGINE_SWEEP_VERDICT_TYPES = (
 # re-runs the full gauntlet. Active-strategy re-validation shares the caller's
 # limit; revivals are paced separately and more slowly.
 _ENGINE_SWEEP_REVIVE_LIMIT = 5
+# Bound the number of archives whose report JSON can be read in a tick.
+# The revival limit alone only bounds successful transitions.
+_ARCHIVE_SWEEP_PAGE = 128
 
 
 def _engine_rebaseline_marker_key(strategy_id: str) -> str:
@@ -2121,6 +2220,27 @@ def _strategy_reproducibly_crashes(strategy_id: str) -> str | None:
         return None
 
 
+def _archive_needs_fresh_history(conn: sqlite3.Connection, workflow_id: str, strategy_id: str) -> bool:
+    """An engine replay keeps the original date. Only a fresh screen can replace used confirmation bars."""
+    from forven.gauntlet.history import ResearchCalendar
+    from forven.transition_evidence import evidence_timestamp, result_object
+
+    screen = conn.execute(
+        """SELECT output_json FROM gauntlet_steps
+           WHERE workflow_id=? AND step_key='quick_screen' AND status='passed'""",
+        (workflow_id,),
+    ).fetchone()
+    output = (result_object(screen[0]) or {}) if screen else {}
+    if "research_calendar" not in output:
+        return False  # Undated workflows still go through the existing history checks.
+    try:
+        calendar = ResearchCalendar.from_dict(output["research_calendar"])
+    except ValueError:
+        return True
+    observed = evidence_timestamp(_reset_observed_close(conn, workflow_id, strategy_id))
+    return observed is None or observed > calendar.validation_not_before
+
+
 def _reset_stale_workflow(
     conn: sqlite3.Connection, strategy_id: str, workflow_id: str, expected_stage: str, action: str
 ) -> str | None:
@@ -2159,6 +2279,8 @@ def _reset_stale_workflow(
         return None
     if _workflow_has_running_step(conn, workflow_id):
         return None
+    if action == "revived" and _archive_needs_fresh_history(conn, workflow_id, strategy_id):
+        return None
     now = _now()
     if not _latest_verdict_artifacts_stale(conn, strategy_id):
         if action != "reset":
@@ -2195,9 +2317,9 @@ def requeue_stale_engine_artifacts(*, limit: int = 20, revive_limit: int = _ENGI
         whole chain (screen -> optimization -> confirmation -> robustness) re-runs
         on the current engine (the re-baseline sweep);
       * ARCHIVED strategies killed by a ``failed_gate`` verdict from the old
-        engine are revived to quick_screen and their workflow reset — the old
-        engine's kill is unproven on the current engine. The v14 separation
-        upgrade leaves prior archives for explicit operator recheck.
+        engine can be revived to quick_screen if the dated confirmation
+        window is still unused. Previously observed windows and pre-v14
+        archives stay archived for explicit operator recheck.
 
     Anti-churn invariants:
       * one action per strategy per engine version — a KV marker
@@ -2229,43 +2351,58 @@ def requeue_stale_engine_artifacts(*, limit: int = 20, revive_limit: int = _ENGI
         # Do not queue archived work faster than the configured intake can
         # drain. Existing quick-screen and Gauntlet runs still need new proof.
         revive_limit = min(max(int(revive_limit), 0), archive_recheck_room(conn))
-        stages = ("quick_screen", "gauntlet", "archived") if revive_limit else ("quick_screen", "gauntlet")
-        # Prefilter: strategies in a sweep-eligible stage with ANY verdict row
-        # explicitly stamped by a different engine version. json_extract returns
-        # NULL for unstamped rows, so pre-provenance history never matches.
+        # Walk the archive by strategy ID, independently of the active queue.
+        # Page before looking for old verdicts so even a fully current archive
+        # costs one bounded page. Wrap to revisit holds that have since cleared.
+        cursor_key = f"forven:gauntlet:archive_cursor:v{BACKTEST_ENGINE_VERSION}"
+        cursor = ""
+        archive_ids: list[str] = []
+        if revive_limit:
+            saved = conn.execute("SELECT value FROM kv WHERE key=?", (cursor_key,)).fetchone()
+            if saved:
+                cursor = str(json.loads(saved[0]) or "")
+            archive_ids = [r[0] for r in conn.execute(
+                """SELECT id FROM strategies WHERE id > ? AND LOWER(TRIM(stage))='archived'
+                   ORDER BY id LIMIT ?""", (cursor, _ARCHIVE_SWEEP_PAGE),
+            )]
+        archive_clause = ""
+        if archive_ids:
+            archive_clause = f"OR (LOWER(TRIM(s.stage))='archived' AND s.id IN ({','.join('?' for _ in archive_ids)}))"
+
+        # Probe reports by strategy only after lifecycle, approval and marker
+        # checks. Joining reports first made SQLite parse the entire history
+        # before dispatching even one workflow. EXISTS also stops at one hit.
         candidates = conn.execute(
             f"""
-            SELECT DISTINCT s.id, LOWER(TRIM(COALESCE(s.stage, ''))) AS stage, w.id AS workflow_id
+            SELECT s.id, LOWER(TRIM(s.stage)) AS stage, w.id AS workflow_id
             FROM strategies s
             LEFT JOIN gauntlet_workflows w ON w.strategy_id=s.id AND w.definition_version=?
-            JOIN backtest_results br ON br.strategy_id = s.id
-            WHERE LOWER(TRIM(COALESCE(s.stage, ''))) IN ({",".join("?" for _ in stages)})
+            WHERE (LOWER(TRIM(s.stage)) IN ('quick_screen','gauntlet') {archive_clause})
               AND LOWER(TRIM(COALESCE(s.owner,''))) <> 'system'
               AND (LOWER(TRIM(s.stage))='archived' OR ({CANDIDATE_SQL}))
               AND {NO_APPROVAL_SQL}
-              -- An untestable archive was never killed by a verdict, so a new
-              -- engine version does not make it testable; only Recover (which
-              -- re-runs the intake checks) brings one back.
               AND COALESCE(s.status_reason, '') NOT LIKE 'untestable:%'
-              AND {VISIBLE_EVIDENCE_SQL}
+              AND NOT EXISTS (SELECT 1 FROM kv WHERE key = ? || s.id)
               AND COALESCE(w.status, '') NOT IN ('running','cancelled','blocked_operator','blocked_data')
               AND NOT EXISTS (SELECT 1 FROM gauntlet_steps held WHERE held.workflow_id=w.id
                               AND held.status IN ('running','blocked_operator','blocked_data'))
-              AND (LOWER(TRIM(COALESCE(br.result_type, ''))) IN ({placeholders}) OR (
-                   s.stage IN ('quick_screen','gauntlet') AND br.result_type IN ('backtest','optimization')
-                   AND EXISTS (SELECT 1 FROM gauntlet_steps st WHERE st.workflow_id=w.id
-                               AND st.status='passed' AND st.result_id=br.result_id)))
-              AND json_valid(br.config_json)
-              AND json_extract(br.config_json, '$.engine_version') IS NOT NULL
-              AND CAST(json_extract(br.config_json, '$.engine_version') AS INTEGER) <> ?
-              AND (LOWER(TRIM(s.stage)) <> 'archived' OR ? <> ?
-                   OR CAST(json_extract(br.config_json, '$.engine_version') AS INTEGER) >= ?)
-              AND NOT EXISTS (SELECT 1 FROM kv WHERE key = ? || s.id)
+              AND EXISTS (
+                  SELECT 1 FROM backtest_results br WHERE br.strategy_id=s.id
+                    AND (LOWER(TRIM(COALESCE(br.result_type, ''))) IN ({placeholders}) OR (
+                         s.stage IN ('quick_screen','gauntlet') AND br.result_type IN ('backtest','optimization')
+                         AND EXISTS (SELECT 1 FROM gauntlet_steps st WHERE st.workflow_id=w.id
+                                     AND st.status='passed' AND st.result_id=br.result_id)))
+                    AND {VISIBLE_EVIDENCE_SQL}
+                    AND json_valid(br.config_json)
+                    AND CAST(json_extract(br.config_json, '$.engine_version') AS INTEGER) <> ?
+                    -- Earlier research windows still require manual review.
+                    AND (LOWER(TRIM(s.stage)) <> 'archived'
+                         OR CAST(json_extract(br.config_json, '$.engine_version') AS INTEGER) >= ?)
+              )
             ORDER BY s.id
             """,
-            (WORKFLOW_DEFINITION_VERSION, *stages, *_ENGINE_SWEEP_VERDICT_TYPES, BACKTEST_ENGINE_VERSION,
-             BACKTEST_ENGINE_VERSION, _SEPARATED_SCREEN_VERSION, _SEPARATED_SCREEN_VERSION,
-             _engine_rebaseline_marker_key("")),
+            (WORKFLOW_DEFINITION_VERSION, *archive_ids, _engine_rebaseline_marker_key(""),
+             *_ENGINE_SWEEP_VERDICT_TYPES, BACKTEST_ENGINE_VERSION, _SEPARATED_SCREEN_VERSION),
         ).fetchall()
         # Reuse the scan connection while taking an independent writer lock
         # per strategy. A bad row rolls back only its own reset and marker.
@@ -2315,6 +2452,11 @@ def requeue_stale_engine_artifacts(*, limit: int = 20, revive_limit: int = _ENGI
                     continue  # an engine update is not authorization to undo cancellation
                 if workflow_id and _workflow_has_running_step(conn, workflow_id):
                     continue  # in flight — retry once idle, no marker
+                # Check before running probes, then again under the lifecycle
+                # writer lock. Leave the archive and its evidence intact.
+                if (workflow_id and workflow["status"] == "failed_gate"
+                        and _archive_needs_fresh_history(conn, workflow_id, strategy_id)):
+                    continue
 
             if stage == "archived":
                 if not workflow or str(workflow["status"] or "").strip().lower() != "failed_gate":
@@ -2418,6 +2560,13 @@ def requeue_stale_engine_artifacts(*, limit: int = 20, revive_limit: int = _ENGI
         except Exception:
             log.exception("Engine re-baseline: failed to re-queue strategy %s", strategy_id)
 
+    # Keep the page when capacity ran out. Completed rows have durable
+    # markers, and unvisited candidates get first chance on the next tick.
+    if revive_limit and summary["revived"] < revive_limit:
+        next_cursor = archive_ids[-1] if len(archive_ids) == _ARCHIVE_SWEEP_PAGE else ""
+        if next_cursor != cursor:
+            kv_set(cursor_key, next_cursor)
+
     if summary["reset"] or summary["revived"]:
         log.info(
             "Engine re-baseline (v%d): %d workflow(s) reset, %d archived strategy(ies) revived, %d converged",
@@ -2455,9 +2604,9 @@ def requeue_retryable_blocked_steps(*, limit: int = 50) -> int:
         init_gauntlet_schema(conn)
         rows = conn.execute(
             f"""
-            SELECT st.id, st.workflow_id, st.status, st.attempt_count, st.max_attempts, st.error_json,
+            SELECT st.id, st.workflow_id, st.step_key, st.status, st.attempt_count, st.max_attempts, st.error_json,
                    st.updated_at, st.completed_at
-            FROM gauntlet_steps st
+            FROM {STEP_STATUS_SCAN_SQL}
             JOIN gauntlet_workflows w ON w.id = st.workflow_id
             JOIN strategies s ON s.id = w.strategy_id
             WHERE st.status IN ({placeholders})
@@ -2470,6 +2619,7 @@ def requeue_retryable_blocked_steps(*, limit: int = 50) -> int:
         # exhausted retries, or long backoffs must not hide later runnable work.
         eligible = []
         pool_full = None
+        peer_snapshot = None
         for row in rows:
             error = _loads(row["error_json"], {})
             if isinstance(error, dict) and error.get("retryable") is False:
@@ -2481,7 +2631,22 @@ def requeue_retryable_blocked_steps(*, limit: int = 50) -> int:
             ):
                 continue  # exhausted: drain_exhausted_blocked_steps owns this step
             blocked_at = _parse_timestamp(row["updated_at"]) or _parse_timestamp(row["completed_at"])
-            if blocked_at is not None:
+            fit = {}
+            if row["step_key"] == "paper_promotion_gate" and isinstance(error, dict):
+                from forven.gauntlet.peer_replay import blocked_fit, changed as peers_changed
+                from forven.gauntlet.portfolio_fit import peer_snapshot as current_peers
+
+                fit = blocked_fit(error)
+            if fit:
+                from forven.paper_door import enforced_at_paper
+
+                if peer_snapshot is None:
+                    stored = conn.execute("SELECT value FROM kv WHERE key='forven:pipeline_thresholds'").fetchone()
+                    enforced = enforced_at_paper(_loads(stored[0], {}) if stored else {}, "portfolio_correlation")
+                    peer_snapshot = current_peers(conn)
+                if enforced and not peers_changed(fit, *peer_snapshot):
+                    continue
+            elif blocked_at is not None:
                 backoff = timedelta(minutes=_requeue_backoff_minutes(row["attempt_count"], reason_code))
                 if now_dt - blocked_at < backoff:
                     continue  # still inside the retry backoff window
@@ -2555,7 +2720,7 @@ def drain_exhausted_blocked_steps(*, limit: int = 50) -> int:
         rows = conn.execute(
             f"""
             SELECT st.id, st.workflow_id, st.status, st.attempt_count, st.updated_at, st.error_json
-            FROM gauntlet_steps st
+            FROM {STEP_STATUS_SCAN_SQL}
             JOIN gauntlet_workflows w ON w.id = st.workflow_id
             JOIN strategies s ON s.id = w.strategy_id
             WHERE st.status IN ({placeholders})
@@ -2616,6 +2781,71 @@ def drain_exhausted_blocked_steps(*, limit: int = 50) -> int:
     return drained
 
 
+def recover_empty_confirmations(*, limit: int = 50) -> int:
+    """Correct only the historical automatic sizing error, preserving approvals and unrelated holds."""
+    from forven.db import get_db_immediate
+    from forven.gauntlet.recovery import empty_confirmation
+    from forven.gauntlet.store import WORKFLOW_DEFINITION_VERSION, _insert_event
+    from forven.strategies.execution_contract import parameter_identity
+    from forven.strategies.identity import source_identity
+    from forven.strategies.live_revalidation import _same_market
+    from forven.transition_evidence import confirmation_metrics, result_object, workflow_confirmation
+
+    old = {
+        "reason_code": "missing_evidence", "status": "blocked_operator", "merit": False, "retryable": False,
+        "message": "Execution differs from its promotion backtest: backtest sizing was not produced by the shared execution kernel",
+    }
+    count = 0
+    with get_db_immediate() as conn:
+        rows = conn.execute(
+            f"""SELECT st.id, st.workflow_id, st.error_json, s.id AS sid, s.symbol, s.timeframe,
+                       COALESCE(NULLIF(s.runtime_type,''),s.type) AS runtime, s.params
+                FROM {STEP_STATUS_SCAN_SQL} JOIN gauntlet_workflows w ON w.id=st.workflow_id
+                JOIN strategies s ON s.id=w.strategy_id
+                WHERE st.status='blocked_operator' AND st.step_key='walk_forward'
+                  AND w.status='blocked_operator' AND w.current_step_key=st.step_key AND w.definition_version=?
+                  AND s.stage='gauntlet' AND s.status='gauntlet' AND {CANDIDATE_SQL} AND {NO_APPROVAL_SQL}
+                  AND NOT EXISTS (SELECT 1 FROM approvals WHERE target_type='strategy' AND target_id=s.id AND status='running')
+                  AND NOT EXISTS (SELECT 1 FROM gauntlet_steps other WHERE other.workflow_id=w.id
+                      AND other.id<>st.id AND other.status NOT IN ('passed','pending','skipped'))""",
+            (WORKFLOW_DEFINITION_VERSION,),
+        ).fetchall()
+        for row in rows:
+            if result_object(row["error_json"]) != old:
+                continue
+            result = workflow_confirmation(conn, row["sid"])
+            if (not result or result["workflow_id"] != row["workflow_id"] or not result["result_id"]
+                    or not _same_market(result["symbol"], row["symbol"]) or result["timeframe"] != row["timeframe"]):
+                continue
+            metrics = confirmation_metrics(result) or {}
+            cfg = result_object(result["config_json"]) or {}
+            contract = cfg.get("execution_contract")
+            if (not isinstance(contract, dict) or contract.get("execution_model") != "unverified"
+                    or contract != metrics.get("execution_contract") or cfg.get("whole_window") is not True
+                    or any(metrics.get(k) != result[k] for k in ("start_date", "end_date"))):
+                continue
+            params = result_object(row["params"])
+            if (params is None or contract.get("runtime_type") != row["runtime"]
+                    or contract.get("params_hash") != parameter_identity(row["runtime"], params)
+                    or not contract.get("execution_identity")
+                    or contract["execution_identity"] != source_identity(row["runtime"])):
+                continue
+            issue = empty_confirmation(metrics, result["result_id"])
+            if not issue:
+                continue
+            conn.execute(
+                "UPDATE gauntlet_steps SET status='failed_gate',error_json=?,updated_at=? WHERE id=?",
+                (json.dumps(issue), _now(), row["id"]),
+            )
+            _insert_event(conn, workflow_id=row["workflow_id"], step_id=row["id"],
+                          event_type="zero_trade_confirmation", message=issue["message"], payload={"previous": old})
+            _refresh_workflow_status(conn, row["workflow_id"])
+            count += 1
+            if count >= limit:
+                break
+    return count
+
+
 def repair_market_conflicts(*, limit: int = 50) -> int:
     """Restart research once. A correction never attests to a result or changes a stage."""
     from forven.backtest_publication import metrics_for_new_run
@@ -2628,7 +2858,7 @@ def repair_market_conflicts(*, limit: int = 50) -> int:
 
     with get_db() as conn:
         ids = conn.execute(
-            """SELECT workflow_id FROM gauntlet_steps WHERE status='blocked_operator'
+            f"""SELECT workflow_id FROM {STEP_STATUS_SCAN_SQL} WHERE status='blocked_operator'
                AND step_key='paper_promotion_gate' AND CASE WHEN json_valid(error_json)
                THEN json_extract(error_json,'$.reason_code')='execution_market_conflict' END
                ORDER BY updated_at, id""",
@@ -2741,6 +2971,13 @@ def tick_active_gauntlet_workflows(
 
     _loop_start = _time.monotonic()
     _deadline_monotonic = (_loop_start + float(deadline_seconds)) if deadline_seconds is not None else None
+    sweep_errors: list[dict[str, Any]] = []
+
+    def _record_sweep_error(sweep: str) -> None:
+        # Keep independent work moving. A failed maintenance pass still
+        # needs to reach the scheduler, even if no workflows were runnable.
+        log.exception("Gauntlet tick: %s failed", sweep)
+        sweep_errors.append({"workflow_id": None, "sweep": sweep, "error": f"{sweep} failed"})
 
     # Engine-version re-baseline FIRST: it may revive archived strategies and reset
     # failed_gate workflows to pending, and must land before this tick's demote
@@ -2750,41 +2987,74 @@ def tick_active_gauntlet_workflows(
     try:
         engine_rebaseline = requeue_stale_engine_artifacts(limit=max_workflows)
     except Exception:
-        log.exception("Gauntlet tick: engine re-baseline sweep failed")
+        _record_sweep_error("engine re-baseline")
         engine_rebaseline = {"reset": 0, "revived": 0, "converged": 0}
-    backfilled = backfill_missing_quick_screen_workflows(limit=max_workflows)
+    try:
+        backfilled = backfill_missing_quick_screen_workflows(limit=max_workflows)
+    except Exception:
+        _record_sweep_error("quick screen backfill")
+        backfilled = 0
     from forven.gauntlet.recovery import resolve_dead_market_blocks, resolve_evidence_blocks
 
-    evidence_recovery = resolve_evidence_blocks(limit=max_workflows)
+    try:
+        evidence_recovery = resolve_evidence_blocks(limit=max_workflows)
+    except Exception:
+        _record_sweep_error("evidence block recovery")
+        evidence_recovery = {}
+    try:
+        evidence_recovery["zero_trade_confirmations"] = recover_empty_confirmations(limit=max_workflows)
+    except Exception:
+        _record_sweep_error("zero-trade recovery")
     try:
         evidence_recovery["market_identities_repaired"] = repair_market_conflicts(limit=max_workflows)
     except Exception:
-        log.exception("Gauntlet tick: market identity recovery failed")
+        _record_sweep_error("market identity recovery")
     try:
         evidence_recovery.update(resolve_dead_market_blocks(limit=max_workflows))
     except Exception:
-        log.exception("Gauntlet tick: dead-market sweep failed")
+        _record_sweep_error("dead-market sweep")
     # Re-queue retryable blocked steps BEFORE demoting failed_gate strategies, so a
     # transiently-blocked (not failed) step is re-driven rather than mistaken for a
     # stuck workflow. demote_failed_gate only archives workflows whose status is
     # failed_gate, which this pass never produces.
-    requeued = requeue_retryable_blocked_steps(limit=max_workflows)
+    try:
+        requeued = requeue_retryable_blocked_steps(limit=max_workflows)
+    except Exception:
+        _record_sweep_error("retryable blocked-step requeue")
+        requeued = 0
     # Drain steps whose retries are exhausted (neither requeue nor demote handles them)
     # BEFORE demoting, so the freshly-failed_gate workflows are archived in the same tick.
-    drained = drain_exhausted_blocked_steps(limit=max_workflows)
-    demoted = demote_failed_gate_strategies(limit=max_workflows)
+    try:
+        drained = drain_exhausted_blocked_steps(limit=max_workflows)
+    except Exception:
+        _record_sweep_error("exhausted blocked-step drain")
+        drained = 0
+    try:
+        demoted = demote_failed_gate_strategies(limit=max_workflows)
+    except Exception:
+        _record_sweep_error("failed gate demotion")
+        demoted = 0
     # Drain workflows for strategies that have reached an operator-owned stage
     # (paper/live) so they are not re-armed by stale-step recovery and churn the
     # frozen strategy.
-    cancelled_param_locked = cancel_param_locked_workflows(limit=max_workflows)
+    try:
+        cancelled_param_locked = cancel_param_locked_workflows(limit=max_workflows)
+    except Exception:
+        _record_sweep_error("locked workflow cancellation")
+        cancelled_param_locked = 0
     # And workflows whose strategy is already dead (archived/rejected) — zombie
     # rows that otherwise clutter the Forge forever and can be re-armed by
     # stale-step recovery.
-    cancelled_orphaned = cancel_orphaned_terminal_workflows(limit=max_workflows)
+    try:
+        cancelled_orphaned = cancel_orphaned_terminal_workflows(limit=max_workflows)
+    except Exception:
+        _record_sweep_error("orphaned workflow cancellation")
+        cancelled_orphaned = 0
     workflow_ids = list_active_workflow_ids(max_workflows=max_workflows)
     summary: dict[str, Any] = {
-        "ok": True,
+        "ok": not sweep_errors,
         "workflows_seen": len(workflow_ids),
+        "withdrawn": 0,
         "engine_rebaseline": engine_rebaseline,
         "backfilled": backfilled,
         "evidence_recovery": evidence_recovery,
@@ -2795,7 +3065,7 @@ def tick_active_gauntlet_workflows(
         "cancelled_orphaned_terminal": cancelled_orphaned,
         "advanced": 0,
         "no_progress": 0,
-        "errors": [],
+        "errors": list(sweep_errors),
         "deadline_hit": False,
         "skipped_for_deadline": 0,
     }
@@ -2819,6 +3089,10 @@ def tick_active_gauntlet_workflows(
             summary["no_progress"] += 1
 
     def _record_error(wf_id: str, exc: BaseException) -> None:
+        if isinstance(exc, _WorkflowMissing) and _withdrawal_recorded(wf_id):
+            summary["withdrawn"] += 1
+            log.info("Candidate withdrawn before the scheduled claim for workflow %s", wf_id)
+            return
         log.exception(
             "tick_active_gauntlet_workflows: workflow %s failed to advance: %s",
             wf_id,

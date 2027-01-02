@@ -49,7 +49,9 @@
 </script>
 
 <select
-	class={`w-full min-w-0 rounded-md border bg-sc-bg font-plex-mono text-sc-ink outline-none transition-colors focus:border-sc-ink4 disabled:opacity-60 ${compact ? 'px-2 py-1 text-[11.5px]' : 'px-2.5 py-1.5 text-[12px]'} ${orphan ? 'border-[#e7b24a]/60' : 'border-sc-line2'}`}
+	class="terminal-select"
+	class:compact
+	title={known.has(value) ? fullName(known.get(value)!) : orphanText || unsetLabel || undefined}
 	aria-label={ariaLabel}
 	{disabled}
 	{value}
@@ -76,3 +78,23 @@
 		</optgroup>
 	{/each}
 </select>
+
+<style>
+	select.terminal-select {
+		min-width: 0;
+		height: 36px;
+		border-radius: 8px;
+		border-color: #2b3b53;
+		background-color: #0c1420;
+		background-size: 16px;
+		background-position: right 10px center;
+		color: #e9f1fe;
+		font-family: inherit;
+		font-size: 13px;
+		text-overflow: ellipsis;
+	}
+	select.compact { color: #b0c4df; }
+	select:enabled:hover { border-color: #516581; }
+	select:focus-visible { outline: 2px solid #8dbfff; outline-offset: 2px; }
+	select:disabled { opacity: .6; cursor: not-allowed; }
+</style>

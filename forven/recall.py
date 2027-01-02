@@ -232,7 +232,7 @@ def _call_aux_llm(prompt: str, routing: dict) -> str:
     never enforced): on timeout it raises, and the caller degrades to FTS5-only
     recall rather than letting a wedged auxiliary model stall the path.
     """
-    from forven.ai import call_ai
+    from forven.agent_billing import agent_text
 
     provider = routing.get("provider") or ""
     model_id = routing.get("model_id") or ""
@@ -242,7 +242,7 @@ def _call_aux_llm(prompt: str, routing: dict) -> str:
 
     async def _invoke() -> str:
         return await asyncio.wait_for(
-            call_ai(provider=provider, model=model_id, prompt=prompt, fallback=False, route=route),
+            agent_text(provider=provider, model=model_id, prompt=prompt, fallback=False, route=route),
             timeout=LATENCY_BUDGET_SECONDS,
         )
 
@@ -255,10 +255,12 @@ def _call_aux_llm(prompt: str, routing: dict) -> str:
         return asyncio.run(_invoke())
 
     import concurrent.futures
+    from contextvars import copy_context
+
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         # Wall-clock guard slightly above the asyncio budget so a wedged call
         # can't pin the worker thread past the budget either.
-        return pool.submit(asyncio.run, _invoke()).result(
+        return pool.submit(copy_context().run, asyncio.run, _invoke()).result(
             timeout=LATENCY_BUDGET_SECONDS + 2.0
         )
 

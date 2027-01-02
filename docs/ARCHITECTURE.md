@@ -59,6 +59,12 @@ Thin [routers](../forven/routers/) validate requests and delegate to [control-pl
 
 `START_BOT=0` and `START_DAEMON=0` control separate Discord and daemon processes. The API can still run workers. `FORVEN_API_CONTROL_PLANE_ONLY=1` suppresses in-process runtime workers and running-bot recovery, but initialization, recovery writes and registration of enabled MCP servers can still occur. Use isolated homes, data, result trees and credentials for tests. Block external connectivity when rehearsing an upgrade.
 
+### Optional research coordinator
+
+[Research coordination](agent-research/phase-4-pilot.md) is isolated behind paper, control-plane and additional feature switches. The operator API reads projections on a SQLite snapshot. An explicit check or separate foreground runner evaluates a bounded set of sources. Shadow replay has a separate clock. A queue grant samples queue pressure alone.
+
+[Admission](../forven/research_missions/mandates.py) ties a decision to its policy revision, authority, worker identity, evidence, grant debit and mission. A failed admission can leave a visible acceptance and hold without a task. Dedicated mission leases recheck authority before effects. The original operator owner remains separate from the initiating mode. A paper follow-up has no model task. [Planning receipts](../forven/research_missions/research_routes.py) are exercised with recording fakes. Legacy scheduling and validation keep their existing owners.
+
 ## Strategy evidence and execution
 
 - [Quick Screen](../forven/quick_screen_rule.py) and [policy](../forven/policy.py) evaluate the current candidate against the active requirements. An ordinary backtest is distinct from an offline example, a what-if experiment, a validation run or a held-back result. [Engine provenance](../forven/engine_provenance.py) identifies results needing revalidation.

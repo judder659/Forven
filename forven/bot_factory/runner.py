@@ -10,6 +10,7 @@ import os
 import signal
 import sys
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -809,6 +810,7 @@ class BotRunner:
             "open_live", lambda **order: open_live(self._config, **order),
             ticker=ticker, direction=direction, qty=qty, ref_price=market_price, reasoning=reasoning,
             size_pct=(levels or {}).get("size_pct", 100.0),
+            request_id=uuid.uuid4().hex, requested_ms=time.time_ns() // 1_000_000,
         )
         if pos is None:
             logger.warning("Bot %s live open %s %s refused: %s", self.bot_id, action, ticker, message)

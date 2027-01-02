@@ -134,3 +134,37 @@ describe('comparable backtest windows', () => {
 		expect(dates.annualized_return).toBeCloseTo(9.98, 2);
 	});
 });
+
+describe('whole-window confirmations', () => {
+	const last = {
+		start_date: '2025-09-05T00:00:00+00:00', end_date: '2026-06-30T20:00:00+00:00',
+		backtest_months: 9.8179, total_trades: 55, total_return_pct: 0.09494, annualized_return_reliable: true
+	};
+	const empty = { total_trades: 0, total_return_pct: 0, start_date: null, end_date: null, backtest_months: null };
+	const warmup = { ...empty, start_date: '2025-08-01', end_date: '2025-09-04', backtest_months: 1.1 };
+
+	it('uses the scored dates for the empty placeholder and older warmup format', () => {
+		for (const first of [empty, warmup]) {
+			const row = parseManagerRow({ metrics: {
+				...last, scored_window: 'whole', in_sample: first, out_of_sample: last,
+				backtest_months: null, annualized_return_reliable: false
+			} });
+			expect(row.backtest_start).toBe('2025-09-05');
+			expect(row.backtest_end).toBe('2026-06-30');
+			expect(row.backtest_months).toBe(9.8179);
+			expect(tradesPerMonth(row)).toBeCloseTo(5.602);
+			expect(row.annualized_return).toBeCloseTo((1.09494 ** (12 / 9.8179) - 1) * 100);
+		}
+	});
+
+	it('keeps a dated zero-trade split and withholds rates for missing split history', () => {
+		for (const scored_window of ['split', undefined]) {
+			const base = { ...last, scored_window, out_of_sample: last };
+			const row = parseManagerRow({ metrics: { ...base, in_sample: warmup } });
+			expect(row.backtest_months).toBeCloseTo(10.9179);
+			const unknown = parseManagerRow({ metrics: { ...base, in_sample: empty } });
+			expect(unknown.backtest_months).toBeNull();
+			expect(unknown.annualized_return).toBeNull();
+		}
+	});
+});

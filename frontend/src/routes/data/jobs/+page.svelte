@@ -3,11 +3,12 @@
 	// ETA, Cancel), then queued, failed (in words, with Retry) and finished.
 	// Automatic collection ticks are hidden unless asked for; each is one row.
 	import { onDestroy } from 'svelte';
-	import { listJobs, type JobsQuery } from '$lib/api/dataManager';
+	import { clearFailedJobs, listJobs, type JobsQuery } from '$lib/api/dataManager';
 	import type { DataJob, DataJobKind, DataJobStatus } from '$lib/api/dataManagerTypes';
 	import JobRow from '$lib/components/data-manager/JobRow.svelte';
 	import SectionState from '$lib/components/data-manager/SectionState.svelte';
-	import { formatCount, JOB_KIND_LABEL } from '$lib/components/data-manager/format';
+	import { runAction } from '$lib/components/data-manager/actions';
+	import { formatCount, JOB_KIND_LABEL, plural } from '$lib/components/data-manager/format';
 	import { DM } from '$lib/components/data-manager/links';
 	import { createRequestGuard, jobsSummary, loading, settle, type Loadable } from '$lib/stores/dataManager';
 
@@ -38,7 +39,8 @@
 	let origin = '';
 	let kind: DataJobKind | '' = '';
 	let showRoutine = false;
-	let limit = LIMIT;
+	let offset = 0;
+	let clearing = false;
 	let jobs: Loadable<{ total: number; jobs: DataJob[] }> = loading();
 	const guard = createRequestGuard();
 
@@ -48,14 +50,29 @@
 			origin: origin || undefined,
 			kind: kind ? [kind] : undefined,
 			routine: showRoutine ? undefined : false,
-			limit,
+			limit: LIMIT,
+			offset,
 		};
 	}
 
 	async function load() {
 		const { signal, current } = guard.next();
 		const next = await settle(listJobs(query(), signal), jobs);
-		if (current()) jobs = next;
+		if (!current()) return;
+		if (!next.error && next.data && !next.data.jobs.length && offset > 0) {
+			const lastOffset = Math.max(0, Math.floor((next.data.total - 1) / LIMIT) * LIMIT);
+			if (lastOffset < offset) {
+				goToPage(lastOffset);
+				return;
+			}
+		}
+		jobs = next;
+	}
+
+	function goToPage(next: number) {
+		offset = next;
+		jobs = loading();
+		void load();
 	}
 
 	// Filters changed: reload from the first page.
@@ -63,16 +80,29 @@
 	let appliedKey = '';
 	$: if (filterKey !== appliedKey) {
 		appliedKey = filterKey;
-		limit = LIMIT;
-		void load();
+		goToPage(0);
 	}
 	// Follow the summary poll (fast while anything runs).
-	let seenAt = -1;
+	let seenAt = $jobsSummary.at;
 	$: if ($jobsSummary.at !== seenAt) {
 		seenAt = $jobsSummary.at;
 		if (appliedKey) void load();
 	}
 	onDestroy(() => guard.cancel());
+
+	async function clearFailed() {
+		clearing = true;
+		const res = await runAction(
+			'Clearing failed jobs',
+			() => clearFailedJobs(showRoutine ? undefined : false),
+			{
+				success: (r) => (r.deleted ? `Cleared ${plural(r.deleted, 'failed job', 'failed jobs')}.` : 'No failed jobs to clear.'),
+				poke: true,
+			},
+		);
+		clearing = false;
+		if (res) void load();
+	}
 
 	$: list = jobs.data?.jobs ?? [];
 	$: groups = GROUPS.map((g) => ({ ...g, jobs: list.filter((j) => g.statuses.includes(j.status)) })).filter((g) => g.jobs.length);
@@ -83,19 +113,19 @@
 <svelte:head><title>Data · Jobs | Forven</title></svelte:head>
 
 <div class="space-y-3 p-4 pb-24">
-	<div class="flex flex-wrap items-center gap-2">
+	<div class="data-filters flex flex-wrap items-center gap-2">
 		<div class="flex flex-wrap gap-1" role="group" aria-label="Status">
 			{#each Object.entries(STATUS) as [key, s] (key)}
 				<button type="button" class={chip(status === key)} aria-pressed={status === key} on:click={() => (status = key as StatusFilter)}>{s.label}</button>
 			{/each}
 		</div>
 		<label class="flex items-center gap-1 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Started by
-			<select bind:value={origin} class="rounded-md border border-sc-line2 bg-sc-bg px-1.5 py-1 text-[10px] normal-case text-sc-ink outline-none focus:border-sc-ink">
+			<select bind:value={origin} class="rounded-md border border-sc-line2 bg-sc-bg px-1.5 py-1 text-[12px] normal-case text-sc-ink outline-none focus:border-sc-ink">
 				{#each ORIGINS as o}<option value={o.value}>{o.label}</option>{/each}
 			</select>
 		</label>
 		<label class="flex items-center gap-1 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Kind
-			<select bind:value={kind} class="rounded-md border border-sc-line2 bg-sc-bg px-1.5 py-1 text-[10px] normal-case text-sc-ink outline-none focus:border-sc-ink">
+			<select bind:value={kind} class="rounded-md border border-sc-line2 bg-sc-bg px-1.5 py-1 text-[12px] normal-case text-sc-ink outline-none focus:border-sc-ink">
 				<option value="">All kinds</option>
 				{#each Object.entries(JOB_KIND_LABEL) as [value, label]}<option {value}>{label}</option>{/each}
 			</select>
@@ -103,7 +133,7 @@
 		<label class="flex items-center gap-1.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3" title="Automatic collection runs every minute; each run is one row">
 			<input type="checkbox" bind:checked={showRoutine} class="accent-white" /> Show collection ticks
 		</label>
-		{#if jobs.data}<span class="ml-auto text-[10px] text-sc-ink3"><span class="font-mono text-sc-ink2">{formatCount(jobs.data.total)}</span> jobs</span>{/if}
+		{#if jobs.data}<span class="ml-auto text-[12px] text-sc-ink3"><span class="font-mono text-sc-ink2">{formatCount(jobs.data.total)}</span> jobs</span>{/if}
 	</div>
 
 	<section class="rounded-md border border-sc-line bg-sc-panel" aria-label="Jobs">
@@ -118,13 +148,23 @@
 				</div>
 			{:else}
 				{#each groups as group (group.key)}
-					<h2 class="text-[14px] font-semibold border-b border-sc-line bg-sc-panel px-3 py-1.5 text-sc-ink3">{group.label} <span class="font-normal text-sc-ink3">· {group.jobs.length}</span></h2>
+					<div class="flex items-center justify-between gap-2 border-b border-sc-line px-4 py-3">
+						<h2 class="m-0 text-[15px] font-semibold text-sc-ink">{group.label} <span class="font-normal text-sc-ink3">· {group.jobs.length}</span></h2>
+						{#if group.key === 'failed'}
+							<button type="button" disabled={clearing} on:click={clearFailed}
+								class="rounded-md border border-sc-line2 px-2.5 py-1 text-[11.5px] text-sc-ink2 hover:border-sc-ink hover:text-sc-ink disabled:opacity-40">
+								{clearing ? 'Clearing…' : 'Clear all failed jobs'}
+							</button>
+						{/if}
+					</div>
 					{#each group.jobs as job (job.id)}<JobRow {job} on:changed={load} />{/each}
 				{/each}
-				{#if jobs.data && jobs.data.total > list.length}
-					<button type="button" on:click={() => { limit += LIMIT; void load(); }}
-						class="w-full border-t border-sc-line px-3 py-2 text-left text-[12px] text-sc-ink2 hover:text-sc-ink">
-						Show more ({formatCount(jobs.data.total - list.length)} older)</button>
+				{#if jobs.data && (offset > 0 || jobs.data.total > LIMIT)}
+					<div class="flex items-center gap-2 border-t border-sc-line px-3 py-2 text-[12px] text-sc-ink3">
+						<span>{formatCount(offset + 1)}–{formatCount(offset + list.length)} of {formatCount(jobs.data.total)}</span>
+						<button type="button" class="terminal-button ml-auto" disabled={offset === 0} on:click={() => goToPage(Math.max(0, offset - LIMIT))}>← Newer jobs</button>
+						<button type="button" class="terminal-button" disabled={offset + LIMIT >= jobs.data.total} on:click={() => goToPage(offset + LIMIT)}>Older jobs →</button>
+					</div>
 				{/if}
 			{/if}
 		</SectionState>

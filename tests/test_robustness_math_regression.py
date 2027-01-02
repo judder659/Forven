@@ -36,13 +36,8 @@ def test_default_wfa_gate_thresholds_are_stable():
     # the strict paper->live gate instead. Intentionally lowered from 0.3.
     assert gauntlet["wfa_min_oos_sharpe"] == pytest.approx(0.0)
     assert gauntlet["wfa_min_folds"] == 2
-    # Default preset requires the two cheap overfitting probes; cost_stress is a
-    # strict-LIVE concern deferred to the paper->live gate (re-added by the Strict
-    # preset). walk_forward must always be present (the OOS gate, self-healed in
-    # _normalize_pipeline_config if a config ever drops it).
-    required = set(gauntlet["required_tests"])
-    assert {"walk_forward", "param_jitter"}.issubset(required)
-    assert "cost_stress" not in required  # Default no longer requires it pre-paper
+    # All four enforced robustness grades must have evidence before paper.
+    assert set(gauntlet["required_tests"]) == {"walk_forward", "param_jitter", "monte_carlo", "cost_stress"}
 
 
 def test_load_pipeline_config_preserves_robustness_thresholds(forven_db):

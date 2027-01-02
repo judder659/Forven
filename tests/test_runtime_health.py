@@ -12,6 +12,20 @@ from forven.db import kv_set
 from forven.runtime_health import normalize_daemon_state, pid_exists
 
 
+def test_runtime_fingerprint_tracks_execution_and_backup_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest = runtime_health.compute_runtime_code_fingerprint()
+    assert {"forven/migrations.py", "forven/portfolio/guards.py", "forven/storage_archive/direct.py",
+            "forven/scanner.py", "forven/portfolio/schema.py"} <= set(manifest["files"])
+    assert runtime_health.portfolio_runtime(manifest["fingerprint"])["daemon_matches_disk"] is True
+    assert runtime_health.portfolio_runtime(None)["daemon_matches_disk"] is None
+    assert runtime_health.portfolio_runtime("sensitive value")["daemon"] is None
+    monkeypatch.setattr(runtime_health, "compute_runtime_code_fingerprint", lambda: {"fingerprint": "b"*64})
+    changed = runtime_health.portfolio_runtime(manifest["fingerprint"])
+    assert changed["api_matches_disk"] is changed["daemon_matches_disk"] is False
+    monkeypatch.setattr(runtime_health, "compute_runtime_code_fingerprint", lambda: {"fingerprint": None})
+    assert runtime_health.portfolio_runtime(manifest["fingerprint"])["api_matches_disk"] is None
+
+
 def test_protection_health_reports_missing_and_stale_checks_without_private_data() -> None:
     from forven.control_plane.status import _protection_health
 
@@ -197,3 +211,51 @@ def test_invalid_or_truncated_pid_is_ignored(tmp_path: Path, raw: bytes) -> None
     path = tmp_path / "daemon.lock"
     path.write_bytes(raw)
     assert runtime_health.read_daemon_lock_pid(path) is None
+
+
+def test_manual_idle_daemon_only_skips_expected_inactivity(forven_db: Path) -> None:
+    from forven import db
+    from forven.control_plane.status import _runtime_health_summary
+    from forven.system_pause import set_system_mode
+
+    now = datetime.now(timezone.utc)
+    state = {
+        "running": True, "started_at": (now - timedelta(minutes=2)).isoformat(),
+        "market_loop_status": "paused_manual", "last_price_source": "manual_pause",
+    }
+    set_system_mode("manual")
+    kv_set("daemon_state", state)
+
+    def warnings() -> list[str]:
+        with db.kv_read_scope() as conn:
+            return [issue for issue in _runtime_health_summary(conn)["issues"] if "price checks" in issue]
+
+    assert not warnings()
+    kv_set("daemon_state", {**state, "mark_check_failures": 1})
+    assert warnings()
+    kv_set("daemon_state", state)
+    set_system_mode("auto")
+    assert warnings()
+    set_system_mode("manual")
+    with db.get_db() as conn:
+        conn.execute(
+            """INSERT INTO portfolio_positions(trade_id, asset, direction, strategy, risk_pct)
+               VALUES ('reserved-check', 'BTC', 'long', 'test', 0.01)"""
+        )
+    assert warnings()
+    with db.get_db() as conn:
+        conn.execute("DELETE FROM portfolio_positions WHERE trade_id='reserved-check'")
+    assert not warnings()
+    for status in ("OPEN", " Pending ", "Open"):
+        with db.get_db() as conn:
+            conn.execute(
+                """INSERT OR REPLACE INTO trades(id, strategy, asset, direction, execution_type, status)
+                   VALUES ('open-check', 'test', 'BTC', 'long', 'paper', ?)""", (status,),
+            )
+        assert warnings(), status
+    with db.get_db() as conn:
+        conn.execute("UPDATE trades SET status='CLOSED' WHERE id='open-check'")
+    assert not warnings()
+    with db.get_db() as conn:
+        conn.execute("DROP TABLE portfolio_positions")
+    assert warnings()

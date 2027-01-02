@@ -141,6 +141,9 @@ def _stub_gate_prereqs(monkeypatch, payloads=None):
         "regime_split": {"status": "pass", "passed": True},
     }
     effective.update(payloads or {})
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     monkeypatch.setattr(
         policy, "_load_gauntlet_artifact_counts",
         lambda sid: {"optimization": 1, "walk_forward": 1},

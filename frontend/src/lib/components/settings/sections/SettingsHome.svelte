@@ -1,7 +1,9 @@
 <script lang="ts">
+	import AgentIcon from '$lib/components/agents/AgentIcon.svelte';
 	import { onMount } from 'svelte';
 	import SettingsSearch from '$lib/components/settings/shell/SettingsSearch.svelte';
 	import { getSettingsAuditLog, getForvenDashboard, type ForvenDashboardResponse, type SettingsAuditEntry } from '$lib/api';
+	import { effectiveRiskReport } from '$lib/settings/effective';
 	import { openWizard } from '$lib/stores/setupWizard';
 
 	export let settings: Record<string, unknown> = {};
@@ -68,7 +70,9 @@
 		: dashboard?.daemon_running === true ? 'Running' : missingStatus;
 	$: killSwitchActive = dashboard?.risk?.kill_switch_active;
 	$: haltStatus = killSwitchActive === true ? 'TRIPPED' : killSwitchActive === false ? 'Not tripped' : 'Unknown';
-	$: network = settings.hyperliquid_testnet === true ? 'Testnet' : settings.hyperliquid_testnet === false ? 'Mainnet' : 'Unknown';
+	// The form's Testnet default can coexist with an external Mainnet wallet.
+	$: onMainnet = effectiveRiskReport(settings)?.on_mainnet;
+	$: network = onMainnet === true ? 'Mainnet' : onMainnet === false ? 'Testnet' : 'Unknown';
 	$: mainnetArmed = settings.mainnet_armed === true;
 	$: realMoney = network === 'Mainnet' && mainnetArmed;
 	$: liveStrategies = dashboard?.live_strategy_count;
@@ -83,14 +87,15 @@
 		const issues: Issue[] = [];
 
 		const exchange = (settings.exchange as string | undefined) ?? '';
-		if (exchange === 'hyperliquid' && (settings.trading_mode !== 'paper' || realMoney || (liveStrategies ?? 0) > 0 || (liveBots ?? 0) > 0)) {
+		const savedMainnetArmed = settings.hyperliquid_testnet === false && mainnetArmed;
+		if (exchange === 'hyperliquid' && (settings.trading_mode !== 'paper' || savedMainnetArmed || (liveStrategies ?? 0) > 0 || (liveBots ?? 0) > 0)) {
 			const wallet = settings.hyperliquid_wallet as string | undefined;
 			const apiAddr = settings.hyperliquid_api_address as string | undefined;
 			const hasKey = settings.hyperliquid_has_key as boolean | undefined;
 			if (!wallet && !apiAddr && !hasKey) {
 				issues.push({
 					key: 'hl-creds',
-					label: 'Hyperliquid is selected but no credentials are configured.',
+					label: 'No Hyperliquid credentials are saved in Settings.',
 					area: 'hyperliquid',
 					id: 'hyperliquid.actual_wallet_address',
 				});
@@ -101,14 +106,18 @@
 	})();
 </script>
 
-<div class="space-y-6">
-	<div class="flex">
+<div class="overview">
+	<div class="work-card search">
+		<div class="min-w-0 flex-1 basis-64">
+			<h2>Jump to a setting</h2>
+			<SettingsSearch />
+		</div>
 		<button
 			type="button"
 			on:click={openWizard}
-			class="terminal-button text-[12px]"
+			class="work-button"
 		>
-			Open setup wizard
+			<AgentIcon name="setup" /> Open setup wizard
 		</button>
 	</div>
 
@@ -119,14 +128,14 @@
 		</div>
 	{/if}
 	<!-- Daily-control tiles -->
-	<div class="rounded-md grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-px border border-sc-line bg-sc-raise">
+	<div class="statuses">
 		<button
 			type="button"
 			aria-label="Open system settings (status: {systemStatus ?? 'unknown'})"
 			on:click={() => jumpTo('system')}
 			class="bg-sc-panel px-4 py-3 text-left hover:bg-sc-panel2 transition-colors"
 		>
-			<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">System</div>
+			<div class="area"><AgentIcon name="tasks" />System</div>
 			<div class="mt-1 text-lg font-bold text-sc-ink">
 				{systemStatus}
 			</div>
@@ -139,7 +148,7 @@
 			on:click={() => jumpTo('hyperliquid')}
 			class="bg-sc-panel px-4 py-3 text-left hover:bg-sc-panel2 transition-colors"
 		>
-			<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Real money · exchange network</div>
+			<div class="area"><AgentIcon name="overview" />Real money · exchange network</div>
 			<div class="mt-1 text-lg font-bold" class:text-red-400={realMoney} class:text-sc-ink={!realMoney} data-testid="home-network">
 				{network}{network === 'Testnet' ? ' · simulated' : realMoney ? ' · armed' : ''}
 			</div>
@@ -151,7 +160,7 @@
 				{:else if realMoney}
 					Mainnet can use real funds.
 				{:else if settings.mainnet_armed === false}
-					Mainnet orders are blocked until armed.
+					New Mainnet entries are blocked until armed.
 				{:else}
 					Arming status unknown. Verify before trading.
 				{/if}
@@ -166,7 +175,7 @@
 			aria-label="Open the Risk page — kill switch ({haltStatus})"
 			class="block bg-sc-panel px-4 py-3 text-left hover:bg-sc-panel2 transition-colors"
 		>
-			<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Kill Switch</div>
+			<div class="area"><AgentIcon name="setup" />Kill Switch</div>
 			<div class="mt-1 text-lg font-bold" class:text-red-400={killSwitchActive === true} class:text-sc-ink2={killSwitchActive !== true}>
 				{haltStatus}
 			</div>
@@ -179,7 +188,7 @@
 			on:click={() => jumpTo('automation')}
 			class="bg-sc-panel px-4 py-3 text-left hover:bg-sc-panel2 transition-colors"
 		>
-			<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Automation</div>
+			<div class="area"><AgentIcon name="brief" />Automation</div>
 			<div class="mt-1 text-lg font-bold text-sc-ink">
 				{systemMode ? SYSTEM_MODE_LABELS[systemMode] ?? systemMode : missingStatus}
 			</div>
@@ -187,16 +196,11 @@
 		</button>
 	</div>
 
-	<!-- Search -->
-	<div class="terminal-card p-4">
-		<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3 mb-2">Jump to a setting</div>
-		<SettingsSearch />
-	</div>
-
+	<div class="changes">
 	<!-- Needs configuration -->
 	<div class="terminal-card">
-		<div class="flex items-baseline justify-between border-b border-sc-line px-4 py-2">
-			<h3 class="text-[13px] font-semibold text-sc-ink2">Needs configuration</h3>
+		<div class="work-card-heading">
+			<h3 class="text-[15px] font-semibold">Needs configuration</h3>
 			<span class="text-xs text-sc-ink3">{needsConfig.length} issue{needsConfig.length === 1 ? '' : 's'}</span>
 		</div>
 		<div class="p-4">
@@ -215,9 +219,9 @@
 							<button
 								type="button"
 								on:click={() => jumpTo(issue.area, issue.id)}
-								class="rounded-md w-full text-left px-3 py-2 border border-yellow-900 bg-yellow-500/5 hover:border-yellow-700 text-[12px] text-yellow-400 transition-colors"
+								class="issue"
 							>
-								{issue.label}
+								{issue.label}<AgentIcon name="chevron" />
 							</button>
 						</li>
 					{/each}
@@ -228,8 +232,8 @@
 
 	<!-- Recently changed -->
 	<div class="terminal-card">
-		<div class="flex items-baseline justify-between border-b border-sc-line px-4 py-2">
-			<h3 class="text-[13px] font-semibold text-sc-ink2">Recently changed</h3>
+		<div class="work-card-heading">
+			<h3 class="text-[15px] font-semibold">Recently changed</h3>
 			{#if auditState === 'ready'}<span class="text-xs text-sc-ink3">last {auditLog.length} change{auditLog.length === 1 ? '' : 's'}</span>{/if}
 		</div>
 		<div class="p-4">
@@ -263,3 +267,19 @@
 		</div>
 	</div>
 </div>
+</div>
+
+<style>
+	.overview { display: grid; grid-template-columns: minmax(0,1fr); gap: 16px; }
+	.search { padding: 16px; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; background: linear-gradient(115deg,#15283f,#101824); }
+	h2 { font-size: 16px; font-weight: 600; margin-bottom: 9px; }
+	.statuses, .changes { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%,195px),1fr)); gap: 12px; }
+	.statuses > * { display: flex; flex-direction: column; border: 1px solid #253146; border-radius: 13px; background: #101824; gap: 4px; padding: 16px; }
+	.statuses > *:hover { background: #182538; border-color: #395779; }
+	.statuses .area { font-size: 13px; font-weight: 500; display: flex; align-items: center; gap: 8px; color: #c1d3ec; }
+	.area :global(svg) { color: #8dbfff; }
+	.statuses .text-lg { font-size: 18px; font-weight: 600; line-height: 1.3; }
+	.changes { grid-template-columns: repeat(auto-fit, minmax(min(100%,350px),1fr)); gap: 16px; align-items: start; }
+	.issue { display: flex; gap: 8px; width: 100%; align-items: center; justify-content: space-between; padding: 10px 12px; border-radius: 8px; font-size: 13px; color: #c4d9f7; text-align: left; background: #182538; }
+	.issue:hover { background: #20314a; color: white; }
+</style>

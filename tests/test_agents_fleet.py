@@ -42,6 +42,19 @@ def _task(agent_id: str, status: str, *, created: timedelta, started: timedelta 
     return int(task_id)
 
 
+def test_run_filters_count_agents_whose_names_look_like_private_fields(forven_db: object) -> None:
+    for slug in ("new-token", "analyst"):
+        _agent(slug)
+        for status in ("running", "blocked", "failed", "error"):
+            _task(slug, status, created=-timedelta(minutes=2), title="token=private-example")
+
+    fleet = agents_fleet.build_fleet(now=NOW)
+
+    for slug in ("new-token", "analyst"):
+        assert fleet["run_counts"][slug] == {"running": 1, "blocked": 1, "failed": 2}
+    assert "private-example" not in json.dumps(fleet)
+
+
 def test_window_counts_come_from_the_table_not_a_truncated_list(forven_db):
     _agent("simulation-agent")
     # 250 finished runs inside the window: more than any list the old page read.
@@ -167,11 +180,19 @@ def test_spend_reads_the_daily_ledger_and_scheduler_errors_surface(forven_db):
                 "VALUES (?, 'strategy-developer', 1, ?, 10, 5)",
                 ((NOW - timedelta(days=days_back)).date().isoformat(), cost),
             )
-        conn.execute(
+        conn.executemany(
             "INSERT OR REPLACE INTO scheduler_jobs (id, name, enabled, schedule_type, schedule_expr, command, "
-            "last_status, last_error, last_run_at) VALUES ('forven-scanner-hourly', 'Live Scanner Execution Worker', "
-            "1, 'interval', '300000', 'scanner', 'error', 'Job execution timed out', ?)",
-            (_iso(-timedelta(minutes=4)),),
+            "last_status, last_error, last_run_at) VALUES (?, ?, ?, 'interval', '300000', 'scanner', ?, ?, ?)",
+            [
+                (job, name, enabled, status, note, _iso(-timedelta(minutes=4)))
+                for job, name, enabled, status, note in (
+                    ("forven-scanner-hourly", "Live Scanner Execution Worker", 1, "ERROR", "Job execution timed out"),
+                    ("fleet-failed", "Legacy failure", 1, " failed ", "Last job failed"),
+                    ("fleet-timeout", "Legacy timeout", 1, "timeout", "Last job timed out"),
+                    ("fleet-finished", "Completed job", 1, "ok", "0 eligible of 18 scanned"),
+                    ("fleet-disabled", "Disabled job", 0, "failed", "Earlier failure"),
+                )
+            ],
         )
 
     fleet = agents_fleet.build_fleet("7d", now=NOW)
@@ -180,7 +201,9 @@ def test_spend_reads_the_daily_ledger_and_scheduler_errors_surface(forven_db):
     assert agent["spend"]["today"] == 1.5
     assert agent["spend"]["d7"] == 3.5
     assert agent["spend"]["d30"] == 7.5
-    assert [job["name"] for job in fleet["attention"]["scheduler"]] == ["Live Scanner Execution Worker"]
+    assert {job["name"] for job in fleet["attention"]["scheduler"]} == {
+        "Live Scanner Execution Worker", "Legacy failure", "Legacy timeout",
+    }
     assert fleet["window"] == "7d"
 
 

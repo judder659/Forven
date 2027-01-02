@@ -6,6 +6,7 @@ home. The host accepts only a current, matching, complete admission proof.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
@@ -166,30 +167,39 @@ def _same_window(inputs: dict, baseline: sqlite3.Row) -> bool:
 
 
 def _copy_trades(row: sqlite3.Row, folder: Path) -> bool:
-    """Only use a complete, bounded trade pair, never a chart or a linked file."""
+    """Copy only the bounded, verified trade pair and its scored equity ledger."""
     from forven.config import repo_results_dir
-    from forven.result_artifacts import open_result_file, safe_result_artifact_key
+    from forven.paper_revalidation import _replay_manifest
+    from forven.result_artifacts import open_result_file, write_artifact
 
-    key = safe_result_artifact_key(row["result_id"])
-    if key != row["result_id"]:
-        return False
-    destination = repo_results_dir()
-    destination.mkdir(parents=True, exist_ok=True)
-    metrics = result_object(row["metrics_json"]) or {}
-    for suffix, portion in (("trades", "out_of_sample"), ("trades_is", "in_sample")):
-        name = f"{key}_{suffix}.json"
-        try:
+    limit = 8 * 1024**2
+    try:
+        files = _replay_manifest(row)
+        metrics = result_object(row["metrics_json"]) or {}
+        copies = {}
+        for suffix, digest in files.items():
+            name = f"{row['result_id']}_{suffix}.json"
             with open(folder / name, "rb", opener=open_result_file) as fh:
-                if os.fstat(fh.fileno()).st_size > 8 * 1024**2:
+                if os.fstat(fh.fileno()).st_size > limit:
                     return False
-                data = fh.read()
-            trades = json.loads(data)
-            expected = (metrics.get(portion) or {}).get("total_trades", 0)
-            if not isinstance(trades, list) or len(trades) != expected or not all(isinstance(t, dict) for t in trades):
+                data = fh.read(limit + 1)
+            if len(data) > limit or hashlib.sha256(data).hexdigest() != digest:
                 return False
-            (destination / name).write_bytes(data)
-        except (OSError, ValueError, TypeError):
-            return False
+            if suffix != "equity":
+                trades = json.loads(data)
+                portion = "out_of_sample" if suffix == "trades" else "in_sample"
+                section = metrics.get(portion) or {}
+                expected = section.get("total_trades", 0) if isinstance(section, dict) else None
+                if (type(expected) is not int or not isinstance(trades, list) or len(trades) != expected
+                        or not all(isinstance(t, dict) for t in trades)):
+                    return False
+            copies[name] = data.decode("utf-8")
+        destination = repo_results_dir()
+        destination.mkdir(parents=True, exist_ok=True)
+        for name, text in copies.items():
+            write_artifact(destination, name, text)
+    except (OSError, ValueError, TypeError, RecursionError):
+        return False
     return True
 
 
@@ -610,6 +620,23 @@ def _battery_after_confirmation(workflow: dict, metrics: dict, config: dict, req
     return _battery(workflow, required)
 
 
+def run_in_scratch(inputs: dict) -> dict:
+    """Run one fixed-window backtest through the normal writer inside the offline worker."""
+    from forven.api_models import BacktestSubmitBody
+    from forven.db import get_db
+    from forven.gauntlet.tasks import _submit_backtest
+
+    strategy, contract = inputs["strategy"], inputs["contract"]
+    with get_db() as conn:
+        _insert(conn, "strategies", dict(strategy, stage="gauntlet", status="gauntlet", metrics="{}"))
+    result = _submit_backtest(BacktestSubmitBody(
+        strategy_id=strategy["id"], symbol=strategy["symbol"], whole_window=True,
+        start=inputs["start"], end=inputs["end"], as_of=inputs["as_of"],
+        **{k: contract[k] for k in ("timeframe", "leverage", "initial_capital", "fee_bps", "slippage_bps", "trade_mode")},
+    ))
+    return {"reason_code": "comparison", "result_id": result["result_id"]}
+
+
 def replay(inputs: dict, source: Path, results: Path) -> dict:
     from forven import policy
     from forven.config import FORVEN_DB, repo_results_dir
@@ -635,6 +662,8 @@ def replay(inputs: dict, source: Path, results: Path) -> dict:
     # Only load the accepted custom module. Imported code remains sandboxed.
     package = "custom" if module.startswith("forven.strategies.custom.") else "imported"
     discover_for_single_module(name, package)
+    if inputs.get("purpose") == "peer_comparison":
+        return run_in_scratch(inputs)
     with closing(sqlite3.connect(source.resolve().as_uri() + "?mode=ro", uri=True)) as origin:
         origin.row_factory = sqlite3.Row
         origin.execute("PRAGMA query_only=ON")
@@ -648,7 +677,10 @@ def replay(inputs: dict, source: Path, results: Path) -> dict:
     # Do not retain the input DB handle while executing any strategy code.
     workflow, result_id, contract, metrics = _confirmation(inputs, row, optimizer, profile_trials=profiles)
     required = policy._required_battery(config["gauntlet"])
-    tests = _battery_after_confirmation(workflow, metrics, config, required)
+    from forven.robustness.engine import replay_search_dimensions
+
+    with replay_search_dimensions():
+        tests = _battery_after_confirmation(workflow, metrics, config, required)
     from forven.pipeline_comparisons import capture
 
     with capture() as comparisons:

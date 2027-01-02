@@ -253,6 +253,36 @@ def test_bom_carrying_modules_are_in_the_graph(import_graph: dict[str, set[str]]
         )
 
 
+def test_research_receipts_never_reach_runtime(import_graph: dict[str, set[str]]) -> None:
+    """Late billing and profile migration must not depend on a running coordinator.
+
+    Traverse imports inside functions too. A delayed import of policy or route
+    selection made the profile writer depend on the entire research runtime.
+    """
+    storage = {
+        "forven.research_missions." + name for name in (
+            "authority_schema", "availability", "creation_status", "events", "journal",
+            "mission_receipts", "planning_ledger", "shadow_schema", "brain_missions",
+        )
+    }
+    assert storage <= import_graph.keys()
+    pending = list(storage)
+    visited = set()
+    while pending:
+        module = pending.pop()
+        if module in visited:
+            continue
+        visited.add(module)
+        pending.extend(import_graph[module] - visited)
+    forbidden = {
+        "forven.db", "forven.config", "forven.agent_billing", "forven.billing_guard",
+        "forven.strategy_creation", "forven.research_missions.policy",
+        "forven.research_missions.research_policy", "forven.research_missions.research_routes",
+        "forven.research_missions.coordination", "forven.research_missions.dispatch",
+    }
+    assert not visited & forbidden, sorted(visited & forbidden)
+
+
 def test_largest_import_cycle_does_not_grow(import_graph: dict[str, set[str]]) -> None:
     """RATCHET: the largest mutually-importing cluster may shrink, never grow.
 
@@ -306,6 +336,7 @@ DB_ALLOWED_FIRST_PARTY_IMPORTS = frozenset(
         "forven.task_timeouts",     # pure timeout table
         "forven.secret_storage",    # credential encryption primitives
         "forven.gauntlet.store",    # sibling schema init
+        "forven.research_missions.brain_missions",  # SQLite task ownership check only, see below
         "forven.strategies.sizing", # pure risk-param lifting, no back edge
         "forven.backups",           # snapshot retention; backups.py owns the
                                     # policy, db.py owns backup_db beneath it
@@ -403,6 +434,15 @@ def test_db_imports_stay_within_the_frozen_allowlist() -> None:
         "dependency points UP, move the enclosing function into the module that "
         "owns the concern instead of importing it from storage."
     )
+
+
+def test_db_only_uses_the_brain_assignment_storage_guard(import_graph: dict[str, set[str]]) -> None:
+    """Claiming pending work must park stale assignments within the same SQLite transaction."""
+    storage = "forven.research_missions.brain_missions"
+    assert {name for module, name, _ in _db_import_pairs() if module == storage} <= {"hold_inactive_assignment"}
+    leaves = {storage, "forven.research_missions", "forven.research_missions.brain_feedback", "forven.research_missions.mission_evidence"}
+    for module in leaves:
+        assert import_graph[module] <= leaves
 
 
 def test_db_does_not_import_higher_layers() -> None:

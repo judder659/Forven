@@ -1836,16 +1836,14 @@ def post_universe_config(payload: dict) -> dict:
     """Update the research-universe sizing config (Settings-grade knobs surfaced
     next to the Seed button: presets are premades, every number stays editable).
     Only known keys are accepted; the seed itself remains strictly manual."""
-    from forven.dataeng.settings import load_data_engine_settings, save_data_engine_settings
+    from forven.dataeng.settings import DataEngineSettings, save_data_engine_settings
 
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="config payload must be an object")
 
-    settings = load_data_engine_settings()
-    config = dict(settings.research_universe) if isinstance(settings.research_universe, dict) else {}
-
+    changes: dict = {}
     if "enabled" in payload:
-        config["enabled"] = bool(payload["enabled"])
+        changes["enabled"] = bool(payload["enabled"])
     for key, lo, hi in (
         ("size", 1, 500),
         ("intraday_top", 0, 500),
@@ -1859,7 +1857,7 @@ def post_universe_config(payload: dict) -> dict:
                 raise HTTPException(status_code=400, detail=f"{key} must be an integer")
             if not (lo <= value <= hi):
                 raise HTTPException(status_code=400, detail=f"{key} must be between {lo} and {hi}")
-            config[key] = value
+            changes[key] = value
     if "asset_classes" in payload:
         from forven.dataeng.universe import ASSET_CLASSES
 
@@ -1867,15 +1865,17 @@ def post_universe_config(payload: dict) -> dict:
         chosen = [str(value).strip().lower() for value in raw] if isinstance(raw, list) else []
         if not chosen or any(value not in ASSET_CLASSES for value in chosen):
             raise HTTPException(status_code=400, detail=f"asset_classes must be a non-empty subset of {list(ASSET_CLASSES)}")
-        config["asset_classes"] = [value for value in ASSET_CLASSES if value in chosen]
-    # Tier tops can't exceed the universe size (a 1m tier larger than the plan
-    # is meaningless and confuses the estimate).
-    config["intraday_top"] = min(int(config.get("intraday_top", 20)), int(config.get("size", 50)))
-    config["minute_top"] = min(int(config.get("minute_top", 10)), int(config.get("intraday_top", 20)))
+        changes["asset_classes"] = [value for value in ASSET_CLASSES if value in chosen]
 
-    settings.research_universe = config
-    save_data_engine_settings(settings)
-    return {"config": config}
+    def apply_changes(settings: DataEngineSettings) -> None:
+        config = {**settings.research_universe, **changes}
+        # Clamp the tiers against the universe size in this same revision.
+        config["intraday_top"] = min(int(config.get("intraday_top", 20)), int(config.get("size", 50)))
+        config["minute_top"] = min(int(config.get("minute_top", 10)), config["intraday_top"])
+        settings.research_universe = config
+
+    saved = save_data_engine_settings(apply_changes)
+    return {"config": saved.research_universe}
 
 
 def post_refresh_universe_registry() -> dict:

@@ -46,14 +46,12 @@ from forven.db import create_pending_task, kv_get, kv_set, kv_set_best_effort
 from forven.model_routing import get_default_model_for_provider
 from forven.notification_policy import DEFAULT_RESPONSE_CHANNEL_ALIASES
 from forven.notification_renderers import summarize_discord_text
-from forven.ai import _is_rate_limit_exception, is_transient_provider_exception, normalize_provider_and_model
+from forven.notifications import discord_delivery_allowed
+from forven.ai import _is_rate_limit_exception, normalize_provider_and_model
 from forven.runtime_health import pid_exists
 from forven.task_timeouts import coerce_stale_recovery_minutes
 
 log = logging.getLogger("forven.bot")
-_BRAIN_RATE_LIMIT_BACKOFF_SECONDS = (60, 120, 300)
-_BRAIN_TRANSIENT_BACKOFF_SECONDS = (120, 300, 900)
-_MAX_BRAIN_PROVIDER_RETRIES = 3
 _TASK_WORKER_HEARTBEAT_KEY = "bot:task_worker:last_seen"
 
 
@@ -256,12 +254,14 @@ def should_queue_bootstrap_brain_cycle(*, now: datetime | None = None) -> bool:
     local development. Guard against repeated startup Brain tasks by treating any
     recent bootstrap task as an active bootstrap window, regardless of status.
     """
-    from forven.db import get_db
+    from forven.db import agent_enabled, get_db
 
     current = now or datetime.now(timezone.utc)
     cutoff = (current - timedelta(seconds=_BOOTSTRAP_BRAIN_TASK_COOLDOWN_SECONDS)).isoformat()
 
     with get_db() as conn:
+        if not agent_enabled(conn, "brain"):
+            return False
         recent = conn.execute(
             """
             SELECT 1
@@ -546,6 +546,16 @@ class ForvenBot(commands.Bot):
         if self._ready_event.is_set():
             return
         if not _bot_owns_runtime_loops():
+            # A gateway holds the singleton lock without running queue loops.
+            # Bind that declaration to this process so an old worker's
+            # heartbeat cannot be mistaken for current ownership.
+            try:
+                kv_set_best_effort(
+                    _TASK_WORKER_HEARTBEAT_KEY,
+                    {"pid": os.getpid(), "role": "gateway", "updated_at": datetime.now(timezone.utc).isoformat()},
+                )
+            except Exception:
+                log.debug("Gateway role announcement failed", exc_info=True)
             self._ready_event.set()
             try:
                 seed_default_agents()
@@ -558,6 +568,7 @@ class ForvenBot(commands.Bot):
             STALE_RECOVERY_FAIL_AGENTS,
             recover_dangling_runtime_tasks,
             recover_stale_running_tasks,
+            resume_interrupted_tasks_on_startup,
         )
         from forven.runtime_worker import acquire_runtime_worker_lock, release_runtime_worker_lock
         from forven.scheduler import reset_scheduler_job_locks
@@ -567,7 +578,10 @@ class ForvenBot(commands.Bot):
         # must never clear that process's claims or interrupt its scheduler.
         if acquire_runtime_worker_lock():
             try:
+                resumed = resume_interrupted_tasks_on_startup()
                 recovered_dangling = recover_dangling_runtime_tasks()
+                if resumed:
+                    log.info("Resumed %d interrupted task(s) at startup", resumed)
                 if any(recovered_dangling.values()):
                     log.info("Recovered dangling runtime tasks at startup: %s", recovered_dangling)
                 manual_counts = reconcile_manual_mode_backlog()
@@ -634,13 +648,14 @@ class ForvenBot(commands.Bot):
         try:
             now_iso = datetime.now(timezone.utc).isoformat()
             existing = kv_get(_TASK_WORKER_HEARTBEAT_KEY, {}) or {}
-            existing_loops = existing.get("loops") if isinstance(existing, dict) else {}
+            existing_loops = existing.get("loops") if isinstance(existing, dict) and existing.get("pid") == os.getpid() else {}
             loops = dict(existing_loops) if isinstance(existing_loops, dict) else {}
             loops[str(loop_name or "unknown")] = now_iso
             kv_set_best_effort(
                 _TASK_WORKER_HEARTBEAT_KEY,
                 {
                     "pid": os.getpid(),
+                    "role": "worker",
                     "loop": loop_name,
                     "loops": loops,
                     "updated_at": now_iso,
@@ -797,7 +812,7 @@ class ForvenBot(commands.Bot):
 
         try:
             channel = self.get_channel(int(_channel_id("general") or "0"))
-            if channel:
+            if channel and discord_delivery_allowed():
                 await channel.send(f"```\n{boot_msg}\n```")
         except Exception as e:
             log.warning("Bootstrap Discord announce failed: %s", e)
@@ -1153,10 +1168,14 @@ class ForvenBot(commands.Bot):
 
     async def _generate_agent_response(self, content: str, channel_id: str, channel_name: str) -> str:
         """Generate an AI response for an agent-specific Discord bot."""
-        from forven.ai import call_ai
+        from forven.agent_billing import agent_text
         from forven.context import build_agent_context
         from forven.workspace import append_workspace, read_workspace
 
+        from forven.agent_context import experiment_review_active
+
+        if experiment_review_active(self.agent_id):
+            raise RuntimeError("Experiment reviewers cannot use chat.")
         agent = self._agent_data
         if not agent:
             agent = self._load_agent_data()
@@ -1169,9 +1188,11 @@ class ForvenBot(commands.Bot):
         agent_role = str(agent.get("role") or "").strip()
         if not agent_id:
             raise RuntimeError("Agent ID missing in agent bot context")
+        if experiment_review_active(agent_id):
+            raise RuntimeError("Experiment reviewers cannot use chat.")
 
         role_md = read_workspace(f"agents/{agent_id}/ROLE.md", optional=True)
-        if not role_md:
+        if not role_md or not role_md.strip():
             role_md = str(agent.get("instructions") or agent_role or "").strip()
 
         context = build_agent_context(
@@ -1211,7 +1232,8 @@ class ForvenBot(commands.Bot):
             f"End every response with the signature line: -- {agent_name}"
         )
 
-        response = await call_ai(
+        response = await agent_text(
+            agent_id=agent_id,
             provider=provider,
             model=model,
             prompt=content,
@@ -1241,7 +1263,7 @@ class ForvenBot(commands.Bot):
 
     async def _generate_response(self, content: str, channel_id: str, channel_name: str, is_dm: bool) -> str:
         """Generate an AI response to a user message."""
-        from forven.ai import call_ai
+        from forven.agent_billing import agent_text
         from forven.context import build_chat_context
 
         # Build lightweight chat context (no operational noise)
@@ -1272,7 +1294,7 @@ class ForvenBot(commands.Bot):
         )
 
         # Call AI
-        response = await call_ai(
+        response = await agent_text(
             provider=provider,
             model=model,
             prompt=content,
@@ -1306,6 +1328,8 @@ class ForvenBot(commands.Bot):
 
     async def _send_response(self, channel, response: str):
         """Send a response, splitting if needed for Discord's 2000 char limit."""
+        if not discord_delivery_allowed():
+            return
         if len(response) <= 2000:
             await channel.send(response)
         else:
@@ -1326,6 +1350,8 @@ class ForvenBot(commands.Bot):
                 remaining = remaining[split_at:].lstrip("\n")
 
             for chunk in chunks:
+                if not discord_delivery_allowed():
+                    break
                 if chunk.strip():
                     await channel.send(chunk)
 
@@ -1513,28 +1539,28 @@ class ForvenBot(commands.Bot):
             },
         )
 
-    async def _process_agent_tasks(self):
+    async def _process_agent_tasks(self) -> None:
         """Run one round of task processing for all enabled agents concurrently."""
-        from forven.db import claim_pending_agent_tasks, get_db
+        from forven.agents.progress import note_progress, worker_heartbeat
+        from forven.agents.runner import agent_provider_paused
+        from forven.db import agent_task_claim_limit, claim_pending_agent_tasks, get_db
+        from forven.runtime_worker import ready_research_step, run_claimed_agent_task, run_research_step
 
         await self._maybe_recover_stale_tasks("agent")
-
+        research = await ready_research_step()
         with get_db() as conn:
-            agents = conn.execute("SELECT * FROM agents WHERE enabled = 1").fetchall()
-        from forven.agents.runner import run_agent_task
+            agents = {r["id"]: dict(r) for r in conn.execute("SELECT * FROM agents WHERE enabled=1")}
+        limit = agent_task_claim_limit()
+        # A control-plane recovery request can overlap the regular poll. Both
+        # use the same three slots and only one queue per specialist at a time.
+        if not hasattr(self, "_agent_slots"):
+            self._agent_slots = asyncio.Semaphore(3)
+            self._busy_agent_queues: set[str] = set()
 
-        coroutines = []
-
-        async def _run_single_task(agent_dict, task_dict):
-            channel = None
+        async def _run_single_task(agent_dict: dict, task_dict: dict) -> None:
             target_channel = None
-            task_id_raw = task_dict.get("id")
-            try:
-                task_id = int(task_id_raw)
-            except Exception:
-                task_id = 0
-            if task_id:
-                self._active_agent_task_ids.add(task_id)
+            task_id = int(task_dict["id"])
+            self._active_agent_task_ids.add(task_id)
             try:
                 input_data = task_dict.get("input_data")
                 if isinstance(input_data, str):
@@ -1547,401 +1573,89 @@ class ForvenBot(commands.Bot):
 
                 target_channel = input_data.get("_channel")
 
-                result = await run_agent_task(agent_dict, dict(task_dict))
+                result = await run_claimed_agent_task(agent_dict, task_dict)
 
-                if isinstance(result, dict) and result.get("error") and target_channel:
-                    try:
-                        channel_id = (_channel_id(target_channel) or str(target_channel))
-                        channel = self.get_channel(int(channel_id))
-                        if not channel:
-                            channel = await self.fetch_channel(int(channel_id))
-                        if channel:
-                            error_text = summarize_discord_text(result.get("error"), limit=280, max_lines=2) or str(result.get("error"))[:280]
-                            await self._send_response(
-                                channel,
-                                f"Task failed: {task_dict.get('title', 'Untitled')}\nError: {error_text}",
-                            )
-                    except Exception as e:
-                        log.warning("Could not post agent failure notification: %s", e)
+                if (isinstance(result, dict) and result.get("error") and not result.get("stale_claim")
+                        and not result.get("requeued") and target_channel):
+                    # A provider pause can return an error while retaining the
+                    # task for retry. Only report a terminal result we own.
+                    with get_db() as conn:
+                        failed = conn.execute(
+                            "SELECT 1 FROM agent_tasks WHERE id=? AND agent_id=? AND started_at IS ? "
+                            "AND status IN ('failed','blocked') AND dismissed_at IS NULL",
+                            (task_id, agent_dict["id"], task_dict.get("_run_started_at", task_dict.get("started_at"))),
+                        ).fetchone()
+                    if failed:
+                        await self._send_worker_failure(target_channel, task_dict, str(result["error"]))
             except Exception as e:
                 log.error("Agent %s task %d error: %s", agent_dict["id"], task_dict["id"], e)
-                if target_channel:
-                    try:
-                        channel_id = (_channel_id(target_channel) or str(target_channel))
-                        channel = self.get_channel(int(channel_id))
-                        if not channel:
-                            channel = await self.fetch_channel(int(channel_id))
-                        if channel:
-                            await self._send_response(
-                                channel,
-                                (
-                                    f"Task failed: {task_dict.get('title', 'Untitled')}\n"
-                                    f"Error: {summarize_discord_text(str(e), limit=280, max_lines=2) or str(e)[:280]}"
-                                ),
-                            )
-                    except Exception as notify_err:
-                        log.warning("Could not post agent failure notification: %s", notify_err)
             finally:
-                if task_id:
-                    self._active_agent_task_ids.discard(task_id)
+                self._active_agent_task_ids.discard(task_id)
 
-        from forven.agents.runner import agent_provider_paused
-
-        claimed_task_ids: set[int] = set()
-        for agent in agents:
-            agent = dict(agent)
-            if agent_provider_paused(agent):
-                continue
-            tasks = claim_pending_agent_tasks(agent["id"])
-            for task in tasks:
-                task_id_raw = task.get("id") if isinstance(task, dict) else None
-                try:
-                    task_id = int(task_id_raw)
-                except Exception:
-                    task_id = 0
-                if task_id:
-                    claimed_task_ids.add(task_id)
-                    self._active_agent_task_ids.add(task_id)
-                coroutines.append(_run_single_task(agent, task))
-
-        if coroutines:
-            # Run tasks concurrently, but limit total concurrent tasks to avoid slamming APIs/DBs
-            from asyncio import Semaphore
-            sem = Semaphore(3)  # limit concurrent API calls to avoid rate-limiting
-
-            async def _sem_task(coro):
-                async with sem:
-                    await coro
-
+        async def _run_queue(agent_id: str) -> None:
+            if agent_id in self._busy_agent_queues:
+                return
+            self._busy_agent_queues.add(agent_id)
             try:
-                await asyncio.gather(*[_sem_task(c) for c in coroutines], return_exceptions=True)
+                agent = agents.get(agent_id)
+                handled: list[int] = []
+                comparison = research if agent_id == "simulation-agent" else None
+                for _ in range(limit):
+                    # Claim only when dispatch can begin. Waiting behind a slow
+                    # turn must not start the next task's abandonment timer.
+                    async with self._agent_slots:
+                        reserve = comparison is not None and getattr(self, "_mission_turn", True)
+                        rows = []
+                        if agent and not reserve and not agent_provider_paused(agent):
+                            rows = await asyncio.to_thread(
+                                claim_pending_agent_tasks, agent_id, limit=1, exclude_ids=tuple(handled),
+                            )
+                        if not rows:
+                            if comparison is not None:
+                                self._mission_turn = False
+                                await run_research_step(comparison)
+                            return
+                        if agent_id == "simulation-agent":
+                            comparison = None
+                            self._mission_turn = True
+                        handled.append(int(rows[0]["id"]))
+                        note_progress()
+                        await _run_single_task(agent, rows[0])
             finally:
-                for task_id in claimed_task_ids:
-                    self._active_agent_task_ids.discard(task_id)
+                self._busy_agent_queues.discard(agent_id)
 
-    async def _process_pending_tasks(self):
-        """Pick up and execute pending brain tasks (from scheduler/queue).
+        queues = list(agents)
+        if research is not None:
+            queues = ["simulation-agent", *(key for key in queues if key != "simulation-agent")]
+        with worker_heartbeat(lambda: self._record_task_worker_heartbeat("agent")):
+            results = await asyncio.gather(*(_run_queue(key) for key in queues), return_exceptions=True)
+        for result in results:
+            if isinstance(result, Exception):
+                raise result
 
-        The Brain has full tool access — same as agents — so it can
-        read/write files, run backtests, and update strategies.
-        """
-        await self._maybe_recover_stale_tasks("brain")
-
-        from forven.db import get_db, claim_pending_tasks
-        from forven.context import build_brain_context
-        from forven.agents.runner import (
-            _call_with_tools,
-            AGENT_TOOLS,
-            BRAIN_TOOLS,
-            BACKTESTING_TOOLS,
-            set_tool_context,
-            reset_tool_context,
+    async def _send_worker_failure(self, target: str, task: dict, error: str) -> None:
+        detail = summarize_discord_text(error, limit=280, max_lines=2) or error[:280]
+        await self._send_worker_response(
+            target, f"Task failed: {task.get('title', 'Untitled')}\nError: {detail}", "agent_task_failed",
         )
 
-        rows = claim_pending_tasks("brain_invoke", limit=None, priority=True)
+    async def _send_worker_response(self, target: str, text: str, event: str) -> None:
+        try:
+            if not discord_delivery_allowed(event, target):
+                return
+            channel_id = int(_channel_id(target) or target)
+            channel = self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+            if channel and discord_delivery_allowed(event, target):
+                await self._send_response(channel, text)
+        except Exception as exc:
+            log.warning("Could not post task result to channel %s: %s", target, exc)
 
-        if not rows:
-            # Idle: re-seed a brain cycle if the loop has stalled (a timed-out
-            # callback can suppress its retry and leave nothing pending).
-            try:
-                from forven.runtime_worker import ensure_brain_keepalive
+    async def _process_pending_tasks(self) -> None:
+        """The gateway owns Discord delivery. Both workers share queue execution and recovery."""
+        from forven.runtime_worker import process_brain_tasks_once
 
-                ensure_brain_keepalive()
-            except Exception:
-                log.debug("brain keepalive (bot path) failed", exc_info=True)
-
-        for task in rows:
-            task = dict(task)
-            task_id_raw = task.get("id")
-            try:
-                task_id = int(task_id_raw)
-            except Exception:
-                task_id = 0
-            if task_id:
-                self._active_brain_task_ids.add(task_id)
-            raw_payload = task.get("payload", "{}")
-            try:
-                payload = json.loads(raw_payload) if isinstance(raw_payload, str) else raw_payload
-            except Exception:
-                payload = {}
-            if not isinstance(payload, dict):
-                payload = {}
-
-            delivery_channel = payload.get("channel")
-
-            try:
-                message = payload.get("message", "Run your cycle.")
-                source = str(payload.get("source") or "").strip()
-                is_chat = source == "ui_chat"
-
-                if source == "bootstrap":
-                    from forven.brain import assign_research_cycle
-
-                    assign_research_cycle()
-                    response = (
-                        "Bootstrap ran the strategy-creation cycle: the strategy-developer "
-                        "writes an idea and builds strategies from it, within the daily budget."
-                    )
-                    with get_db() as conn:
-                        conn.execute(
-                            "UPDATE tasks SET status='done', completed_at=?, result=? WHERE id=?",
-                            (datetime.now(timezone.utc).isoformat(), json.dumps({"response": response}), task["id"]),
-                        )
-                    if delivery_channel:
-                        try:
-                            channel_id = (_channel_id(delivery_channel) or delivery_channel)
-                            channel = self.get_channel(int(channel_id))
-                            if not channel:
-                                channel = await self.fetch_channel(int(channel_id))
-                            if channel:
-                                outbound = _render_operational_discord_reply(
-                                    response,
-                                    source=source,
-                                    task_message=message,
-                                )
-                                await self._send_response(channel, outbound)
-                        except Exception as e:
-                            log.warning("Could not post task result to channel %s: %s", delivery_channel, e)
-                    log.info("Processed brain bootstrap task %d", task["id"])
-                    continue
-
-                from forven.brain import resolve_brain_provider_model
-
-                provider, model = resolve_brain_provider_model(
-                    payload.get("provider"),
-                    payload.get("model"),
-                )
-
-                if is_chat:
-                    # ── CHAT MODE: lightweight context, read-only tools, conversation history ──
-                    from forven.context import build_chat_context
-                    context = build_chat_context()
-
-                    # Build multi-turn messages from conversation history
-                    history = payload.get("history") or []
-                    messages = []
-                    for entry in history[-20:]:
-                        role = entry.get("role", "")
-                        content = str(entry.get("content", "")).strip()
-                        if role in ("user", "assistant") and content:
-                            messages.append({"role": role, "content": content})
-                    messages.append({"role": "user", "content": message})
-
-                    # Full-featured tools for chat — can look things up AND take actions
-                    _chat_tool_names = {
-                        # Read / search
-                        "read_file",
-                        # Action tools
-                        "run_backtest", "write_file",
-                        # Brain tools
-                        "assign_agent_task", "promote_strategy", "create_strategy",
-                        # Backtesting tools
-                        "forven_run_backtest", "list_local_datasets", "forven_get_results",
-                    }
-                    chat_tools = [t for t in AGENT_TOOLS + BRAIN_TOOLS + BACKTESTING_TOOLS if t["name"] in _chat_tool_names]
-                    if chat_tools:
-                        context += (
-                            "\n\n---\n\n# TOOLS\n"
-                            "You have tools to look things up AND take actions when asked:\n"
-                            "- **read_file**: Read workspace files\n"
-                            "- **run_backtest**: Run a backtest for a specific Strategy Container\n"
-                            "- **write_file**: Create or update files\n"
-                            "- **assign_agent_task**: Assign a task to an agent\n"
-                            "- **promote_strategy**: Promote a specific Strategy Container to the next lifecycle stage\n"
-                            "- **create_strategy**: Create a new Strategy Container (S0000X)\n"
-                            "- **forven_run_backtest**: Run a backtest via the Forven pipeline\n"
-                            "- **list_local_datasets**: List available datasets and their ids\n"
-                            "- **forven_get_results**: Retrieve backtest results\n\n"
-                            "Use these tools proactively when the user asks you to do something. "
-                            "Don't just describe what could be done — actually do it."
-                        )
-
-                    brain_context_tokens = set_tool_context("brain", f"B{int(task['id']):04d}")
-                    try:
-                        from forven.runtime_worker import _run_with_progress_watchdog
-
-                        # Same stall-based limit as the headless worker: slow or
-                        # local models get the time they need while they progress.
-                        response = await _run_with_progress_watchdog(
-                            _call_with_tools(provider, model, messages, context, tools=chat_tools or None),
-                        )
-                    finally:
-                        reset_tool_context(brain_context_tokens)
-
-                    with get_db() as conn:
-                        conn.execute(
-                            "UPDATE tasks SET status='done', completed_at=?, result=? WHERE id=?",
-                            (datetime.now(timezone.utc).isoformat(), json.dumps({"response": response[:2000]}), task["id"]),
-                        )
-
-                else:
-                    # ── OPERATIONAL MODE: full context, all tools, agent tasks, post-mortems ──
-                    ui_context = str(payload.get("context") or "").strip()
-                    if ui_context:
-                        message = f"[UI Context: {ui_context}]\n\n{message}"
-
-                    context = build_brain_context("main")
-
-                    # Add tool instructions — Brain gets all base tools + brain-only tools
-                    context += (
-                        "\n\n---\n\n# TOOLS\n"
-                        "You have tools available. USE THEM — don't just describe what you'd do:\n\n"
-                        "## Agent Management (Brain-only)\n"
-                        "- **assign_agent_task**: Assign a task to one of your 7 agents. BE SPECIFIC in the description.\n"
-                        "- **promote_strategy**: Change Strategy Container lifecycle status (Ideation -> Test -> Paper -> Live -> Archived)\n"
-                        "- **create_strategy**: Create a new Strategy Container record (S0000X) in the database\n\n"
-                        "## Research & Analysis\n"
-                        "- **read_file**: Read workspace files (LESSONS.md, evolution_journal.md, memory/)\n"
-                        "- **write_file**: Write/append to workspace files (update lessons, log findings, evolve strategies)\n"
-                        "- **run_backtest**: Run a strategy backtest and get fitness score\n\n"
-                        "## Backtesting (Forven)\n"
-                        "- **list_local_datasets**: List available backtesting datasets and their ids\n"
-                        "- **forven_create_strategy**: Create a strategy on Forven Backtesting\n"
-                        "- **forven_run_backtest**: Run a backtest with realistic fees\n"
-                        "- **forven_run_optimization**: Run parameter optimization\n"
-                        "- **forven_run_verdict**: Validate a strategy\n"
-                        "- **forven_get_results**: Get detailed backtest results\n\n"
-                        "IMPORTANT: When you review agent output, ALWAYS assign follow-up tasks.\n"
-                        "When you discover a lesson, UPDATE LESSONS.md. When you evolve a strategy, UPDATE evolution_journal.md.\n"
-                        "When you find something worth remembering long-term, write it to a workspace memory file.\n"
-                        "You are the Brain — you don't just observe, you ACT. Assign work NOW."
-                    )
-
-                    # Fetch completed agent tasks to review
-                    from forven.brain import (
-                        _get_completed_agent_tasks, mark_agent_tasks_reviewed,
-                        _get_pending_post_mortems, _clear_post_mortems,
-                    )
-
-                    completed_tasks = _get_completed_agent_tasks()
-                    task_ids_to_mark = []
-                    if completed_tasks:
-                        context += "\n\n---\n\n# COMPLETED AGENT TASKS (awaiting your review)\n"
-                        context += "Review these, update strategies/lessons, and assign new tasks if necessary.\n"
-                        for t in completed_tasks:
-                            task_ids_to_mark.append(t["id"])
-                            context += f"\n## [{t['agent_id']}] {t.get('title', 'Untitled')}\n"
-                            if t.get("output_data"):
-                                try:
-                                    out = json.loads(t["output_data"]) if isinstance(t["output_data"], str) else t["output_data"]
-                                    context += f"Output:\n```\n{json.dumps(out, indent=2)[:3000]}\n```\n"
-                                except Exception:
-                                    context += f"Output: {t['output_data'][:3000]}\n"
-
-                    # Include pending trade post-mortems
-                    post_mortems = _get_pending_post_mortems()
-                    if post_mortems:
-                        context += "\n\n---\n\n# PENDING TRADE POST-MORTEMS\n"
-                        context += (
-                            "These trades were recently closed. Analyze each one:\n"
-                            "- What worked? What failed? Why?\n"
-                            "- Update LESSONS.md with insights\n"
-                            "- Assign follow-up tasks to agents if needed\n"
-                        )
-                        for pm in post_mortems:
-                            context += (
-                                f"\n## Trade {pm.get('trade_id', '?')} — {pm.get('strategy', '?')}\n"
-                                f"Direction: {pm.get('direction', '?')} | PnL: {pm.get('pnl_pct', 0):+.2%}\n"
-                                f"Entry: ${pm.get('entry_price', 0):,.2f} → Exit: ${pm.get('exit_price', 0):,.2f}\n"
-                                f"Reason: {pm.get('reason', '?')} | Closed: {pm.get('closed_at', '?')}\n"
-                            )
-
-                    # Call AI WITH tool access — Brain gets all tools including brain-only.
-                    # Use per-task tool context so Brain tool calls are permissioned correctly.
-                    brain_tools = AGENT_TOOLS + BRAIN_TOOLS + BACKTESTING_TOOLS
-                    messages = [{"role": "user", "content": message}]
-                    brain_context_tokens = set_tool_context("brain", f"B{int(task['id']):04d}")
-                    try:
-                        from forven.runtime_worker import _run_with_progress_watchdog
-
-                        # Same stall-based limit as the headless worker: slow or
-                        # local models get the time they need while they progress.
-                        response = await _run_with_progress_watchdog(
-                            _call_with_tools(provider, model, messages, context, tools=brain_tools),
-                        )
-                    finally:
-                        reset_tool_context(brain_context_tokens)
-
-                    if task_ids_to_mark:
-                        mark_agent_tasks_reviewed(task_ids_to_mark)
-                    if post_mortems:
-                        _clear_post_mortems()
-                        log.info("Brain processed %d trade post-mortems", len(post_mortems))
-
-                    with get_db() as conn:
-                        conn.execute(
-                            "UPDATE tasks SET status='done', completed_at=?, result=? WHERE id=?",
-                            (datetime.now(timezone.utc).isoformat(), json.dumps({"response": response[:2000]}), task["id"]),
-                        )
-
-                # Post response to Discord if channel specified
-                delivery_channel = payload.get("channel")
-                if delivery_channel:
-                    try:
-                        # Resolve string channel names to IDs
-                        channel_id = (_channel_id(delivery_channel) or delivery_channel)
-                        channel = self.get_channel(int(channel_id))
-                        if not channel:
-                            channel = await self.fetch_channel(int(channel_id))
-                        if channel:
-                            sanitized = _sanitize_response(response)
-                            outbound = sanitized if is_chat else _render_operational_discord_reply(
-                                sanitized,
-                                source=source,
-                                task_message=message,
-                            )
-                            await self._send_response(channel, outbound)
-                    except Exception as e:
-                        log.warning("Could not post task result to channel %s: %s", delivery_channel, e)
-
-                log.info("Processed brain task %d", task["id"])
-
-            except Exception as e:
-                if isinstance(e, asyncio.TimeoutError):
-                    error_detail = str(e) or "Brain task timeout"
-                else:
-                    error_detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-                log.error("Brain task %d failed: %s", task["id"], error_detail, exc_info=True)
-                if isinstance(e, asyncio.TimeoutError):
-                    from forven.db import requeue_brain_task
-
-                    requeue_brain_task(
-                        int(task["id"]),
-                        error_detail,
-                        backoff_seconds=_BRAIN_TRANSIENT_BACKOFF_SECONDS,
-                        max_retries=_MAX_BRAIN_PROVIDER_RETRIES,
-                        exhausted_label="Brain task timeout retries exhausted",
-                    )
-                elif _is_rate_limit_exception(e):
-                    from forven.db import requeue_brain_task
-
-                    requeue_brain_task(
-                        int(task["id"]),
-                        f"Rate-limited by provider: {error_detail[:350]}",
-                        backoff_seconds=_BRAIN_RATE_LIMIT_BACKOFF_SECONDS,
-                        max_retries=_MAX_BRAIN_PROVIDER_RETRIES,
-                        exhausted_label="Rate-limit retries exhausted",
-                    )
-                elif is_transient_provider_exception(e):
-                    from forven.db import requeue_brain_task
-
-                    requeue_brain_task(
-                        int(task["id"]),
-                        f"Provider unavailable; requeued for retry: {error_detail[:350]}",
-                        backoff_seconds=_BRAIN_TRANSIENT_BACKOFF_SECONDS,
-                        max_retries=_MAX_BRAIN_PROVIDER_RETRIES,
-                        exhausted_label="Provider retries exhausted",
-                    )
-                else:
-                    with get_db() as conn:
-                        conn.execute(
-                            "UPDATE tasks SET status='failed', error=?, completed_at=? WHERE id=?",
-                            (error_detail[:500], datetime.now(timezone.utc).isoformat(), task["id"]),
-                        )
-                continue
-            finally:
-                if task_id:
-                    self._active_brain_task_ids.discard(task_id)
+        await self._maybe_recover_stale_tasks("brain")
+        await process_brain_tasks_once(gateway=self)
 
 
 # Singleton bot instance
@@ -2032,6 +1746,8 @@ def _webhook_fallback(channel_name: str, content: str) -> bool | None:
     url = get_discord_webhook_url()
     if not url:
         return None
+    if not discord_delivery_allowed():
+        return False
     return post_webhook_message(content, channel_label=channel_name, url=url)
 
 
@@ -2056,6 +1772,8 @@ def send_thread_sync(channel_name: str, title: str, message: str, channel_id: st
     headers = {"Authorization": f"Bot {token}", "Content-Type": "application/json"}
 
     # 1. Create thread
+    if not discord_delivery_allowed():
+        return False
     thread_resp = httpx.post(
         f"https://discord.com/api/v10/channels/{target_id}/threads",
         headers=headers,
@@ -2082,6 +1800,8 @@ def send_thread_sync(channel_name: str, title: str, message: str, channel_id: st
     if len(message) > 1900:
         message = message[:1900] + "\n..."
 
+    if not discord_delivery_allowed():
+        return False
     msg_resp = httpx.post(
         f"https://discord.com/api/v10/channels/{thread_id}/messages",
         headers=headers,
@@ -2123,6 +1843,8 @@ def send_sync(channel_name: str, message: str, channel_id: str | None = None) ->
     if len(message) > 1900:
         message = message[:1900] + "\n..."
 
+    if not discord_delivery_allowed():
+        return False
     resp = httpx.post(
         f"https://discord.com/api/v10/channels/{target_id}/messages",
         headers={"Authorization": f"Bot {token}", "Content-Type": "application/json"},

@@ -27,7 +27,12 @@ export interface OperatorProfileResponse {
 }
 
 export interface OperatorProfileUpdatePayload {
-	structured?: Partial<OperatorProfileStructured>;
+	structured?: Omit<Partial<OperatorProfileStructured>, 'preferences'> & {
+		preferences?: Partial<Omit<OperatorPreferences, 'risk_appetite' | 'response_style'>> & {
+			risk_appetite?: OperatorPreferences['risk_appetite'] | '';
+			response_style?: OperatorPreferences['response_style'] | '';
+		};
+	};
 	body?: string;
 }
 

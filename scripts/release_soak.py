@@ -62,23 +62,23 @@ def run(home, seconds, interval):
     seed(db)
     from forven import api_core as core
     from forven.routers.strategies import backtest_history
+    from scripts.verify_release_soak import EXPECTED_DIGEST
     from tests import test_per_bar_kernel_adapter as fixture
 
     core._is_remote_configured = lambda: False
     core._fetch_remote_backtest_summaries = lambda **kwargs: []
     process = psutil.Process()
     started = next_backup = time.monotonic()
-    baseline = None
     cycle = 0
     while True:
         cycle += 1
-        frame = fixture._frame()
+        frame = fixture._soak_frame()
         reference = fixture._closed(fixture._run(fixture._VecSMA("VEC", {}), frame), frame)
         check(reference and reference == fixture._closed(fixture._run(fixture._PerBarSMA("PB", {}), frame), frame),
               "execution parity failure")
         digest = hashlib.sha256(json.dumps(reference, sort_keys=True, default=str, allow_nan=False).encode()).hexdigest()
-        baseline = baseline or digest
-        check(digest == baseline, "simulation result changed")
+        # Reject a stale reference on the first cycle instead of after a full day.
+        check(len(reference) == 23 and digest == EXPECTED_DIGEST, "simulation differs from the release reference")
         checkpoint = {"cycle": cycle, "digest": digest}
         db.kv_set("simulation_checkpoint", checkpoint)
         before = time.monotonic()

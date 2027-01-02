@@ -9,6 +9,8 @@ import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any, Callable
 
+from forven.propr_accounts import matches_account, matches_attempt
+
 Identity = tuple[bytes, str, str]
 
 
@@ -292,7 +294,7 @@ def _matches(propr: Any, scope: Identity, result: dict) -> bool:
             propr._attempt_account_id(row) == account
             and propr._attempt_field(row, "id", "attemptId", "attempt_id") == attempt
         )), None)
-        if not matched:
+        if not matched or not matches_attempt(matched, account, attempt):
             return False
         detail = matched.get("account")
         if isinstance(detail, dict) and detail.get("type") and status.get("account_type"):
@@ -300,8 +302,7 @@ def _matches(propr: Any, scope: Identity, result: dict) -> bool:
                 return False
     for name in ("positions", "orders", "trades"):
         for row in result[name] or ():
-            owner = row.get("accountId") or row.get("account_id")
-            if owner and str(owner) != account:
+            if not matches_account(row, account):
                 return False
     return True
 

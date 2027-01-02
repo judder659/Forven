@@ -255,6 +255,9 @@ def test_producer_source_reconciliation_pending(forven_db):
 def _stub_gauntlet_prereqs(monkeypatch, walk_forward_payload: dict):
     """Stub the gauntlet gate's artifact prerequisites so the WFA-window branch is
     reachable in isolation (mirrors tests/test_gauntlet_paper_bypass_fix.py)."""
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     payloads = {
         "walk_forward": walk_forward_payload,
         "monte_carlo": {"status": "pass", "passed": True, "max_dd_p95": 0.2, "n_trades": 60},

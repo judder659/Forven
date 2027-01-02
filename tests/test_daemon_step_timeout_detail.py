@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 import time
 
@@ -38,7 +39,8 @@ def test_a_slow_step_is_named_by_the_code_it_is_running(caplog):
         assert asyncio.run(run()) is None
 
     (line,) = _warnings(caplog)
-    assert line.startswith("get_account_value timed out after 0.2s (still running at ")
+    # A busy worker pool can also report time spent waiting for the thread.
+    assert re.match(r"get_account_value timed out after 0\.2s \((?:waited \d+\.\ds for a thread, )?still running at ", line)
     assert "waiting_on_the_exchange" in line
     assert "test_daemon_step_timeout_detail.py" in line
 

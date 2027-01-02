@@ -9,10 +9,10 @@
 
 const STORAGE_KEY = 'forven.notifications.lastSeenId';
 
-export function loadLastSeenNotificationId(): number {
+export function loadLastSeenNotificationId(scope?: string | null): number {
 	if (typeof window === 'undefined') return 0;
 	try {
-		const raw = window.localStorage.getItem(STORAGE_KEY);
+		const raw = window.localStorage.getItem(scope ? `${STORAGE_KEY}:${scope}` : STORAGE_KEY);
 		const parsed = Number(raw);
 		return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 	} catch {
@@ -20,14 +20,14 @@ export function loadLastSeenNotificationId(): number {
 	}
 }
 
-export function persistLastSeenNotificationId(id: number): void {
+export function persistLastSeenNotificationId(id: number, scope?: string | null): void {
 	if (typeof window === 'undefined') return;
 	if (!Number.isFinite(id) || id <= 0) return;
 	try {
 		// Never move the high-water mark backwards (e.g. a filtered refetch
 		// returning older rows than a previous one).
-		if (id <= loadLastSeenNotificationId()) return;
-		window.localStorage.setItem(STORAGE_KEY, String(id));
+		if (id <= loadLastSeenNotificationId(scope)) return;
+		window.localStorage.setItem(scope ? `${STORAGE_KEY}:${scope}` : STORAGE_KEY, String(id));
 	} catch {
 		// Ignore storage errors — worst case everything shows as NEW.
 	}

@@ -30,6 +30,7 @@ for (const mode of ['paper','live']) {
 		await expect(page.getByTestId('desk-ticket-review')).toHaveCount(0);
 		await expect(page).toHaveURL(/select=S00001/);
 		await page.goto('/'+mode+'-trades?select=S00002');
+		await page.getByText('Preview manual entry', { exact: true }).click();
 		await expect(page.getByTestId('desk-ticket-review')).toBeVisible();
 		await expect(page.getByTestId('desk-target-unavailable')).toHaveCount(0);
 	});
@@ -93,7 +94,34 @@ test('the data repair path restores the manual test and rechecks readiness', asy
 	await expect(page.getByRole('button',{name:'Connect provider'})).toHaveCount(0);
 });
 
+test('trade history separates the measured net from recorded percentages', async ({page})=>{
+	await page.route(/\/api\/trades\?.*$/, route => route.fulfill({json:{
+		trades: [
+			{ id:'verified', net_pnl_usd:-0.28, measurement_status:'complete' },
+			{ id:'missing', net_pnl_usd:0.94, measurement_status:'unavailable' }
+		].map(t=>({
+			...t, execution_type:'live', status:'CLOSED', direction:'long', asset:'ETH',
+			fill_entry_price:100, fill_exit_price:101, size:1, leverage:2,
+			pnl_usd:0.94, fees_pct:0.0012, net_pnl_pct:0.0188
+		})), total:2, offset:0, limit:100
+	}}));
+	await page.goto('/all-trades');
+	const toggle = page.getByRole('button',{name:'Toggle trade verified detail'});
+	const row = page.getByRole('row').filter({has:toggle});
+	await expect(row).toContainText('-$0.28');
+	await expect(row).toContainText('-0.28%');
+	await expect(page.getByRole('row').filter({has:page.getByRole('button',{name:'Toggle trade missing detail'})})).toContainText('Unavailable');
+	await toggle.click();
+	const detail = page.getByRole('row').filter({hasText:'Recorded fees · before verification'});
+	await expect(detail).toContainText('0.120%');
+	await expect(detail).toContainText('Recorded net P&L % · before verification');
+	await expect(detail).toContainText('1.880%');
+});
+
 test('trade sorting is available from the keyboard', async ({page})=>{
+	await page.route(/\/api\/trades\?/, route => route.fulfill({json:{
+		trades:[{id:'sorted', execution_type:'paper', status:'CLOSED', asset:'BTC'}], total:1, offset:0, limit:100,
+	}}));
 	await page.goto('/all-trades');
 	const button = page.locator('th button').first();
 	await button.focus();
@@ -245,7 +273,7 @@ test('a missing bot and a filtered trade view retain a route home',async({page})
 	await page.getByRole('link',{name:'Back to bots'}).click();
 	await expect(page).toHaveURL(/\/bot-factory$/);
 	await page.locator('aside a[href="/all-trades"]').click();
-	const input=page.getByPlaceholder('Search id / strategy…');
+	const input=page.getByLabel('Search by ID or strategy');
 	await input.fill('no matching record');
 	await expect(page.getByText(/No trades match these filters/)).toBeVisible();
 	await page.locator('aside a[href="/data"]').click();
@@ -336,4 +364,57 @@ test('the paper desk opens paper risk and changing scope survives reload', async
 	await expect(page).toHaveURL(/scope=live/);
 	await page.reload();
 	await expect(scopes.getByRole('button', { name: 'Live' })).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('empty history actions fit without horizontal scrolling on narrow phones', async ({page}) => {
+	await page.route(/\/api\/trades\?/, route => route.fulfill({ json: { trades: [], total: 0, offset: 0, limit: 100 } }));
+	await page.route('**/api/backtest-history?*', route => route.fulfill({ json: { items: [], total: 0, offset: 0, symbols: [], types: [] } }));
+	for (const [path, name] of [['/all-trades', 'Open Paper Trades'], ['/lab/backtests', 'Try an example']]) {
+		await page.goto(path);
+		const action = page.locator('main').getByRole('link', {name, exact:true});
+		for (const width of [320, 390]) {
+			await page.setViewportSize({ width, height: 844 });
+			await expect(action).toBeVisible();
+			await expect(page.locator('main table')).toHaveCount(0);
+			expect(await action.evaluate(n => n.getBoundingClientRect().right)).toBeLessThanOrEqual(width);
+		}
+	}
+});
+
+test('paper navigation keeps both monitoring views in scope without changing the direct default', async ({page}) => {
+	await page.goto('/paper-trades');
+	const sidebar = page.getByRole('navigation', {name:'Primary navigation'});
+	await sidebar.getByRole('link', {name:'PnL Calendar'}).click();
+	const controls = page.getByRole('group', {name:'Execution mode'});
+	await expect(controls.getByRole('button', {name:'Paper'})).toHaveAttribute('aria-pressed', 'true');
+	await page.reload();
+	await expect(controls.getByRole('button', {name:'Paper'})).toHaveAttribute('aria-pressed', 'true');
+	await sidebar.getByRole('link', {name:'Risk', exact:true}).click();
+	await expect(page).toHaveURL(/risk\?scope=paper/);
+	await page.goto('/pnl-calendar');
+	await expect(controls.getByRole('button', {name:'Live'})).toHaveAttribute('aria-pressed', 'true');
+	await controls.getByRole('button', {name:'Paper'}).click();
+	await expect(page).toHaveURL(/scope=paper/);
+	await page.reload();
+	await expect(controls.getByRole('button', {name:'Paper'})).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('skip link reaches the page after global controls and a phone popover closes the helper', async ({ page }) => {
+	for (const url of ['/', '/lab']) {
+		await page.goto(url);
+		await expect(page.getByTestId('system-health-trigger')).toBeVisible();
+		await page.keyboard.press('Tab');
+		await expect(page.getByRole('link', { name: 'Skip to page content' })).toBeFocused();
+		await page.keyboard.press('Enter');
+		await expect(page.locator('#page-content')).toBeFocused();
+		await page.keyboard.press('Tab');
+		await expect(page.locator('#page-content :focus')).toHaveCount(1);
+	}
+	await page.setViewportSize({ width: 390, height: 844 });
+	await page.getByRole('button', { name: 'Open Forven Helper' }).click();
+	await expect(page.locator('#page-content')).toHaveAttribute('inert', '');
+	await page.getByTestId('system-health-trigger').click();
+	await page.getByTestId('system-health-popover').locator('a[href="/diagnostics"]').first().click();
+	await expect(page).toHaveURL(/\/diagnostics/);
+	await expect(page.locator('#page-content')).not.toHaveAttribute('inert', '');
 });

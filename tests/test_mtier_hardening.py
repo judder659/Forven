@@ -106,6 +106,10 @@ class TestPendingOpenSlotReleaseM2:
 
 
 # --------------------------------------------------------------------------- M5
+class _HttpRateLimit(Exception):
+    status_code = 429
+
+
 class TestNonceAndRateLimitM5:
     def test_monotonic_nonce_strictly_increases(self):
         import forven.exchange.hyperliquid as hl
@@ -114,8 +118,10 @@ class TestNonceAndRateLimitM5:
 
     def test_rate_limit_classification(self):
         import forven.exchange.hyperliquid as hl
-        assert hl._is_rate_limited(Exception("HTTP 429 Too Many Requests")) is True
-        assert hl._is_rate_limited(Exception("rate limit exceeded")) is True
+        assert hl._is_rate_limited(_HttpRateLimit("HTTP 429 Too Many Requests")) is True
+        assert hl._is_rate_limited(Exception("HTTP 429 Too Many Requests")) is False
+        assert hl._is_rate_limited(Exception("rate limit exceeded")) is False
+        assert hl._is_rate_limited(TimeoutError("missing order 429")) is False
         assert hl._is_rate_limited(Exception("connection reset by peer")) is False
 
     def test_submit_retries_429_then_succeeds_without_tripping_breaker(self, monkeypatch):
@@ -137,7 +143,7 @@ class TestNonceAndRateLimitM5:
         def _fn():
             calls["n"] += 1
             if calls["n"] < 3:
-                raise Exception("HTTP 429 too many requests")
+                raise _HttpRateLimit("HTTP 429 too many requests")
             return {"ok": True}
 
         # pass-through _with_breaker that honors record_failure on non-suppressed errors
@@ -174,7 +180,7 @@ class TestNonceAndRateLimitM5:
         monkeypatch.setattr(hl.time, "sleep", lambda *_a, **_k: None)
 
         def _always_429():
-            raise Exception("HTTP 429 too many requests")
+            raise _HttpRateLimit("HTTP 429 too many requests")
 
         with pytest.raises(Exception, match="429"):
             hl._submit("place_order", br, _always_429)

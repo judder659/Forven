@@ -225,13 +225,13 @@ describe('API-10 Danger Zone dialog', () => {
 	}
 
 	function typeConfirmation(value: string): void {
-		const input = target.querySelector('[role="dialog"] input') as HTMLInputElement;
+		const input = target.querySelector('dialog input') as HTMLInputElement;
 		input.value = value;
 		input.dispatchEvent(new Event('input', { bubbles: true }));
 	}
 
 	function wipeButton(): HTMLButtonElement {
-		return Array.from(target.querySelectorAll('[role="dialog"] button')).find((b) =>
+		return Array.from(target.querySelectorAll('dialog button')).find((b) =>
 			/wipe everything/i.test(b.textContent || ''),
 		) as HTMLButtonElement;
 	}
@@ -288,7 +288,7 @@ describe('API-10 Danger Zone dialog', () => {
 		// The dialog's local constant must not drift from the client's, which must
 		// not drift from the backend Literal. This is the drift guard for the first
 		// link; the posted-body assertion above is the guard for the second.
-		expect(target.querySelector('[role="dialog"]')!.textContent).toContain(
+		expect(target.querySelector('dialog')!.textContent).toContain(
 			FACTORY_RESET_CONFIRM_PHRASE,
 		);
 	});

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import '$lib/components/ui/workspace.css';
 	import { onDestroy, onMount, setContext, tick } from 'svelte';
 	import { beforeNavigate, goto } from '$app/navigation';
 	import { get } from 'svelte/store';
@@ -7,7 +8,7 @@
 	import { replaceOriginals } from '$lib/settings/values';
 	import { focusSettingsSection } from '$lib/settings/navigation';
 	import { SETTINGS_AREAS, SETTINGS_MANIFEST, type SettingsAreaId } from '$lib/settings/manifest';
-	import { clearDirty, dirtyFields, savingSettings } from '$lib/settings/dirty';
+	import { clearDirty, dirtyFields, savingSettings, researchGuard, PROFILE_GUARD, type ProfileGuard } from '$lib/settings/dirty';
 	import { STORAGE_GUARD, type StorageGuard } from '$lib/settings/storage';
 	import { openWizard } from '$lib/stores/setupWizard';
 
@@ -40,9 +41,12 @@
 	let pendingLeaveUrl: URL | null = null;
 	let confirmedLeave = false;
 	let pendingAreaHash: string | null = null;
+	let pendingPanel = '';
 	let acceptedHash = '#data';
 	let archive: StorageGuard = { dirty: false, saving: false };
+	let profile: ProfileGuard = { dirty: false, saving: false };
 	setContext(STORAGE_GUARD, (state: StorageGuard) => { archive = state; });
+	setContext(PROFILE_GUARD, (state: ProfileGuard) => { profile = state; });
 
 	$: wizardIncomplete = settings != null && settings.setup_wizard_completed_at == null;
 
@@ -112,9 +116,16 @@
 	}
 
 	function allowArea(hash: string): boolean {
-		if (parseHash(hash) === 'data' || (!archive.dirty && !archive.saving)) return true;
-		if (!archive.saving) {
+		const next = parseHash(hash);
+		const leaving = [
+			{ area: 'data', label: 'archive settings', ...archive },
+			{ area: 'backtesting', label: 'Research settings', ...$researchGuard },
+			{ area: 'ai', label: 'assistant profile', ...profile },
+		].filter((panel) => next !== panel.area && (panel.dirty || panel.saving));
+		if (!leaving.length) return true;
+		if (!leaving.some((panel) => panel.saving)) {
 			pendingAreaHash = hash;
+			pendingPanel = leaving[0].label;
 			pendingLeaveUrl = null;
 			leavePromptOpen = true;
 		}
@@ -186,7 +197,8 @@
 
 	// A reload or closed tab can't use the in-app prompt; ask the browser to warn.
 	function handleBeforeUnload(event: BeforeUnloadEvent): void {
-		if (!archive.dirty && !archive.saving && get(dirtyFields).size === 0 && !get(savingSettings)) return;
+		if (!$researchGuard.dirty && !$researchGuard.saving && !archive.dirty && !archive.saving
+			&& !profile.dirty && !profile.saving && get(dirtyFields).size === 0 && !get(savingSettings)) return;
 		event.preventDefault();
 		event.returnValue = '';
 	}
@@ -197,11 +209,19 @@
 			confirmedLeave = false;
 			return;
 		}
-		if (archive.saving || get(savingSettings)) {
+		// Full-page exits are handled by beforeunload. Staying on Settings keeps
+		// the global draft and only checks the area-specific forms.
+		if (navigation.willUnload) return;
+		const next = navigation.to?.url;
+		if (next?.pathname.replace(/\/$/, '') === '/settings') {
+			if (!allowArea(next.hash)) navigation.cancel();
+			return;
+		}
+		if (archive.saving || profile.saving || $researchGuard.saving || get(savingSettings)) {
 			navigation.cancel();
 			return;
 		}
-		if (!archive.dirty && get(dirtyFields).size === 0) return;
+		if (!$researchGuard.dirty && !archive.dirty && !profile.dirty && get(dirtyFields).size === 0) return;
 		// Cancel and surface a styled in-app prompt instead of a native dialog.
 		navigation.cancel();
 		pendingAreaHash = null;
@@ -218,10 +238,13 @@
 	function confirmLeave(): void {
 		leavePromptOpen = false;
 		if (pendingAreaHash !== null) {
-			// Only the archive panel unmounts. Keep unrelated global edits.
+			// Only the local panel unmounts. Keep unrelated global edits.
 			const hash = pendingAreaHash;
 			pendingAreaHash = null;
 			archive = { dirty: false, saving: false };
+			profile = { dirty: false, saving: false };
+			researchGuard.set({ dirty: false, saving: false });
+			acceptedHash = hash;
 			activeArea = parseHash(hash);
 			showChanged = hash === '#changed';
 			window.location.hash = hash;
@@ -243,9 +266,14 @@
 
 <svelte:window on:beforeunload={handleBeforeUnload} />
 
-<div class="min-h-full bg-sc-bg text-sc-ink p-3 md:p-6 space-y-6" class:pb-40={$dirtyFields.size > 0}>
-	<header class="flex flex-wrap items-baseline justify-between gap-4 border-b border-sc-line pb-4">
-		<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Settings</h1>
+<svelte:head><title>Settings | Forven</title></svelte:head>
+
+<div class="work-page work-stack settings" data-testid="settings-page" class:pending={$dirtyFields.size > 0}>
+	<header class="work-heading">
+		<div class="work-actions">
+			<h1>Settings</h1>
+			{#if $dirtyFields.size}<span class="text-amber-300 text-xs">{$dirtyFields.size} pending</span>{/if}
+		</div>
 		{#if activeArea !== 'home' || showChanged}<div class="w-full max-w-md"><SettingsSearch /></div>{/if}
 	</header>
 
@@ -279,7 +307,7 @@
 				<button type="button" class="terminal-button" on:click={loadSettings}>Retry settings</button>
 			</div>
 		{/if}
-		<div class="flex flex-col lg:flex-row gap-6">
+		<div class="flex flex-col lg:flex-row gap-4 lg:gap-5">
 			<SettingsSidebar active={showChanged ? 'changed' : activeArea} onChange={setArea} />
 			<div class="flex-1 min-w-0">
 				{#if showChanged}
@@ -288,13 +316,13 @@
 				{#if areaMeta && activeArea !== 'home'}
 					<div class="mb-4 flex flex-wrap items-baseline justify-between gap-2">
 						<div>
-							<h2 class="text-[17px] font-semibold text-sc-ink">{areaMeta.label}</h2>
-							<p class="text-xs text-sc-ink3">{areaMeta.description}</p>
+							<h2 class="text-lg font-semibold text-sc-ink">{areaMeta.label}</h2>
+							<p class="work-sub">{areaMeta.description}</p>
 						</div>
 						{#if areaMeta.deepLinks.length}
 							<div class="flex gap-3">
 								{#each areaMeta.deepLinks as link (link.href)}
-									<a href={link.href} class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3 hover:text-sc-ink">{link.label} →</a>
+									<a href={link.href} class="work-button">{link.label} →</a>
 								{/each}
 							</div>
 						{/if}
@@ -327,7 +355,7 @@
 				</h2>
 				<p class="text-xs text-sc-ink2">
 					{#if pendingAreaHash !== null}
-						Leaving Data will discard your unsaved archive edits. Other settings edits will be kept.
+						Leaving this section will discard unsaved changes to your {pendingPanel}. Other settings edits will be kept.
 					{:else}
 						You have unsaved settings changes. Leaving this page will discard them.
 					{/if}
@@ -352,3 +380,13 @@
 		</div>
 	{/if}
 </div>
+
+<style>
+	.settings.pending { padding-bottom: 11rem; }
+	.settings :global(.terminal-card > header) { padding: 13px 16px; }
+	.settings :global(.terminal-card > header h2) { flex-wrap: wrap; }
+	.settings :global(.terminal-card > header h2 button) { text-align: left; flex-wrap: wrap; }
+	.settings :global(.terminal-card label[title^="Setting ID"]) { color: #d4e3f9; font-size: 14px; }
+	.settings :global(.terminal-card input), .settings :global(.terminal-card select) { max-width: 100%; }
+	.settings :global(.terminal-card p.text-xs) { font-size: 13px; line-height: 1.5; }
+</style>

@@ -8,6 +8,7 @@
 	import ProbationBadge from './ProbationBadge.svelte';
 
 	export let overview: ProbationOverview | null = null;
+	export let historical = false;
 
 	let showReady = false;
 	let showAll = false;
@@ -52,11 +53,16 @@
 			<div class="grid gap-1.5 rounded-lg border-2 border-amber-400/70 bg-[repeating-linear-gradient(135deg,rgba(251,191,36,0.10)_0_14px,rgba(251,191,36,0.03)_14px_28px)] px-3 py-2">
 				<div class="flex flex-wrap items-center gap-2 text-[12px]">
 					<ProbationBadge sizePct={null} />
+					{#if historical}
+						<span class="font-semibold text-amber-100">Previous engine · Recorded sizes and results</span>
+					{:else}
 					<span class="font-semibold text-amber-100">{rows.length} live strateg{rows.length === 1 ? 'y' : 'ies'} on probation (real money, reduced size)</span>
 					<span class="text-sc-ink3">{#if overview.max_strategies}· {rows.length} of {overview.max_strategies} allowed on probation {:else}· no probation cap {/if}· demotion {auto?.auto_demote ? 'automatic' : 'by hand'}</span>
-					{#if readyCount}<span class="rounded border border-emerald-500/70 bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">{readyCount} READY FOR FULL SIZE</span>{/if}
+					{/if}
+					{#if readyCount && !historical}<span class="rounded border border-emerald-500/70 bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">{readyCount} READY FOR FULL SIZE</span>{/if}
 					{#if failedCount}<span class="rounded border border-red-500/70 bg-red-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-red-200">{failedCount} FAILED</span>{/if}
 					{#if unmeasuredCount}<span class="rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200" title="Backtest trade files are missing for these strategies, so drawdown/streak/band limits are off until their backtest is re-run">{unmeasuredCount} LIMITS UNMEASURED</span>{/if}
+					{#if !historical}<a class="inline-flex min-h-8 items-center text-sc-accent hover:underline" href="/risk?scope=live&portfolio=decisions&stage=probation#portfolio">Review sizing →</a>{/if}
 					{#if collapsible}
 						<button type="button" class="ml-auto text-[11px] text-amber-100/80 underline hover:text-amber-100" on:click={() => (showAll = !showAll)} data-testid="desk-probation-toggle">
 							{showAll ? 'Show fewer' : `Show all ${rows.length}`}
@@ -101,7 +107,7 @@
 				{/if}
 			</div>
 		{/if}
-		{#if ready.length}
+		{#if ready.length && !historical}
 			<div class="grid gap-1 rounded-lg border border-sc-line bg-sc-panel px-3 py-2 text-[12px]">
 				<div class="flex flex-wrap items-center gap-2">
 					<span class="rounded border border-emerald-600/60 bg-emerald-600/15 px-1.5 py-0.5 text-[10px] text-emerald-200">READY</span>

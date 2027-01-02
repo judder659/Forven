@@ -9,7 +9,7 @@ import pytest
 
 from forven import policy
 from forven.db import get_db
-from forven.gauntlet import engine, status, tasks
+from forven.gauntlet import engine, paper_evidence, status, tasks
 from tests.test_pipeline_outcome_integrity import _workflow
 
 
@@ -162,7 +162,12 @@ def test_only_a_confirmed_move_or_measured_failure_can_complete_the_workflow(
     assert result["status"] == "blocked_operator" and result["merit"] is False
 
 
-@pytest.mark.parametrize("code", ["holdout_reject", "return_reject", "monte_carlo_reject", "baseline_hurdle_reject"])
+@pytest.mark.parametrize("code", sorted(paper_evidence.MEASURED_REJECTION_CODES | {
+    "baseline_hurdle_reject", "drawdown_reject", "holdout_reject", "monte_carlo_reject",
+    "overfit_reject", "overfitting_guardrails", "profit_factor_reject", "return_reject",
+    "robustness_reject", "s00152_reject", "s00552_reject", "sharpe_reject",
+    "source_divergence_reject", "wfa_both_reject", "wfa_reject", "win_rate_reject",
+}))
 def test_measured_paper_failure_remains_terminal(
     forven_db: object, monkeypatch: pytest.MonkeyPatch, code: str,
 ) -> None:
@@ -170,6 +175,60 @@ def test_measured_paper_failure_remains_terminal(
         "to": "gauntlet", "reason_code": "gate_failure", "gate_reason_code": code, "reason": "A measured failure",
     })
     assert result["status"] == "failed_gate" and result.get("merit", True)
+    assert result["reason_code"] == code and not result.get("retryable")
+
+
+@pytest.mark.parametrize(("code", "message"), [
+    ("redundant_correlated_twin", "Redundant correlated twin: prior review"),
+    ("losing_side_leg", "Losing side leg in a prior report"),
+])
+@pytest.mark.parametrize("approval", [False, True])
+def test_prose_and_approval_holds_are_not_measured_rejections(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, code: str, message: str, approval: bool,
+) -> None:
+    transition = {"reason_code": "gate_failure", "blocked_reason": message}
+    if approval:
+        transition.update(approval_id="review", gate_reason_code=code)
+    result = _paper_gate(monkeypatch, _workflow(), transition)
+    assert result["status"] == "blocked_operator" and result["merit"] is False
+
+
+@pytest.mark.parametrize("verdict", ["FAIL", "REPLACE", None])
+def test_only_legacy_twin_failures_can_retry_the_final_gate(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, verdict: str | None,
+) -> None:
+    workflow = _workflow()
+    sid, wid = workflow["strategy_id"], workflow["id"]
+    with get_db() as conn:
+        conn.execute("UPDATE strategies SET stage='gauntlet',status='gauntlet' WHERE id=?", (sid,))
+        conn.execute("UPDATE gauntlet_steps SET status='passed' WHERE workflow_id=? AND step_key<>'paper_promotion_gate'",
+                     (wid,))
+    code = "redundant_correlated_twin"
+    transition = {"strategy_id": sid, "reason_code": "gate_failure", "gate_reason_code": code,
+                  "blocked_reason": "Correlation above the limit"}
+    fit = {"status": "measured" if verdict else "unavailable", "verdict": verdict,
+           "blocking": True, "replacement_candidate": verdict == "REPLACE"}
+    step = engine.claim_next_step(wid)
+    assert step["step_key"] == "paper_promotion_gate"
+    engine.block_step(step["id"], "blocked_operator", message="Legacy hold", retryable=False, payload={
+        "reason_code": code, "merit": False, "transition": transition, "gauntlet_status": {"portfolio_fit": fit},
+    })
+    if verdict != "FAIL":
+        with pytest.raises(ValueError, match="not retryable"):
+            engine.retry_step(step["id"], actor="api")
+        return
+    with pytest.raises(ValueError, match="has changed"):
+        engine.retry_step(step["id"], actor="api", expected_updated_at="stale")
+    engine.retry_step(step["id"], actor="api")
+    result = engine.resume_workflow(wid, runner=lambda wf, _: _paper_gate(monkeypatch, wf, transition))
+    assert result["last_outcome"]["status"] == "failed_gate"
+    assert engine.demote_failed_gate_strategies() == 1
+    assert engine.demote_failed_gate_strategies() == 0
+    with get_db() as conn:
+        row = conn.execute("SELECT stage,status_reason FROM strategies WHERE id=?", (sid,)).fetchone()
+        assert row["stage"] == "archived" and not str(row["status_reason"]).startswith("untestable:")
+        assert conn.execute("SELECT COUNT(*) FROM gauntlet_steps WHERE workflow_id=? AND attempt_count>0",
+                            (wid,)).fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("payload", [

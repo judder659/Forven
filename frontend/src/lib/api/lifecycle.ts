@@ -245,6 +245,19 @@ export interface StrategyContainerHistoryItem {
 	deleted_at: string | null;
 }
 
+/** Measured fractions use 0.01 for 1%. The container also retains the raw
+ * scanner percentages, which can differ from the settled amounts. */
+export interface StrategyExecutionTrade extends Record<string, unknown> {
+	report_included?: 0 | 1 | boolean;
+	measurement_status?: 'no_closes' | 'complete' | 'unavailable' | null;
+	net_pnl_usd?: number | null;
+	measured_return?: number | null;
+	return_basis?: 'margin' | 'equity' | null;
+	measured_fee_fraction?: number | null;
+	/** Positive for funding paid, negative for a credit. */
+	measured_funding_fraction?: number | null;
+}
+
 export interface StrategyContainerPayload {
 	strategy: LifecycleStrategy;
 	configuration: Record<string, unknown>;
@@ -256,7 +269,8 @@ export interface StrategyContainerPayload {
 		validation: StrategyContainerHistoryItem[];
 	};
 	execution: {
-		trades: Record<string, unknown>[];
+		trades: StrategyExecutionTrade[];
+		trades_truncated?: boolean;
 		positions: Record<string, unknown>[];
 	};
 	events: LifecycleEvent[];
@@ -311,6 +325,7 @@ export async function getStrategyContainer(
 		},
 		execution: {
 			trades: asArray(executionRoot.trades).map((item) => asRecord(item) ?? {}),
+			trades_truncated: typeof executionRoot.trades_truncated === 'boolean' ? executionRoot.trades_truncated : undefined,
 			positions: asArray(executionRoot.positions).map((item) => asRecord(item) ?? {}),
 		},
 		events: asArray(root.events).map(parseLifecycleEvent),
@@ -321,10 +336,14 @@ export async function getStrategyContainer(
 
 // ── Execution growth (full realized-PnL series) ──────────────────────────────
 
-export interface ExecutionGrowthTrade {
+export interface ExecutionGrowthTrade extends StrategyExecutionTrade {
+	status?: 'CLOSED';
+	/** Legacy alias for measured_return on the growth endpoint only. */
+	net_pnl_pct?: number | null;
+	measurement_status?: 'complete' | 'unavailable';
 	closed_at: string | null;
 	opened_at: string | null;
-	pnl: number;
+	pnl: number | null;
 	execution_type: string | null;
 }
 
@@ -826,7 +845,10 @@ export interface PipelineExplainProbationEvidence {
 	checked_at?: string | null;
 	// Probation (live at reduced size)
 	state?: string;
-	size_pct?: number;
+	size_pct?: number | null;
+	shared_pool_active?: boolean;
+	completed_cycles?: number | null;
+	required_cycles?: number | null;
 	size_locked?: boolean;
 	entered_at?: string | null;
 	live_trades?: number | null;
@@ -904,6 +926,7 @@ export interface PipelineExplainStrategy {
 }
 
 export interface PipelineExplainResponse {
+	gates?: { paper_pool?: { shared_pool_active?: boolean } };
 	ok: boolean;
 	generated_at: string;
 	pipeline_preset: string;
@@ -991,6 +1014,76 @@ export interface DeflatedSharpeInfo {
 	reason?: string;
 }
 
+export interface PaperCheckStatus {
+	status?: 'measured' | 'unavailable' | 'error' | 'not_applicable';
+	reason?: string | null;
+	reason_code?: string | null;
+	result_id?: string | null;
+	policy_revision?: string | null;
+	blocking?: boolean;
+	enforced?: boolean | null;
+	detail?: string | null;
+	verdict?: string | null;
+}
+
+export interface CostCoverageStatus extends PaperCheckStatus {
+	avg_trade_pct?: number | null;
+	coverage?: number | null;
+	min_coverage?: number | null;
+	round_trip_cost?: number | null;
+	min_net_trade_pct?: number | null;
+	enforced?: boolean | null;
+	verdict?: 'PASS' | 'FAIL' | 'LOW' | string | null;
+}
+
+export interface SideExpectancyStats {
+	trades?: number | null;
+	return_pct?: number | null;
+	avg_return_pct?: number | null;
+	profit_factor?: number | null;
+}
+
+export interface SideExpectancyStatus extends PaperCheckStatus {
+	bidirectional?: boolean;
+	long?: SideExpectancyStats;
+	short?: SideExpectancyStats;
+	failing_sides?: Array<{
+		side: string;
+		trades: number;
+		return_pct?: number | null;
+		profit_factor?: number | null;
+		reason?: string;
+	}>;
+	enforced?: boolean | null;
+	verdict?: 'PASS' | 'FAIL' | string | null;
+	detail?: string | null;
+}
+
+export interface PortfolioFitStatus extends PaperCheckStatus {
+	matched_peer_count?: number;
+	peer_result_ids?: Record<string, string>;
+	min_replacement_sharpe_lift?: number;
+	peer_count?: number;
+	max_peer_corr?: number | null;
+	max_corr_limit?: number | null;
+	peer_id?: string | null;
+	peer_asset?: string | null;
+	peer_sharpe?: number | null;
+	candidate_sharpe?: number | null;
+	trade_overlap?: number | null;
+	drawdown_corr?: number | null;
+	replacement_candidate?: boolean;
+	portfolio_corr?: number | null;
+	portfolio_dd_corr?: number | null;
+	portfolio_sharpe?: number | null;
+	required_sharpe?: number | null;
+	adds_portfolio_value?: boolean | null;
+	enforced?: boolean | null;
+	verdict?: 'PASS' | 'FAIL' | 'HIGH' | 'REPLACE' | string | null;
+	detail?: string | null;
+	side_expectancy?: SideExpectancyStatus | null;
+}
+
 export interface GauntletStatus {
 	ok: boolean;
 	strategy_id: string;
@@ -1003,6 +1096,18 @@ export interface GauntletStatus {
 	min_robustness_score?: number | null;
 	deflated_sharpe?: DeflatedSharpeInfo | null;
 	deflated_sharpe_policy?: DeflatedSharpePolicy | null;
+	paper_evidence?: {
+		policy_revision: string | null;
+		workflow_id: string | null;
+		result_id: string | null;
+		result_revision: string | null;
+		peer_result_ids: Record<string, string>;
+		peer_result_revisions?: Record<string, string>;
+		projection_revisions?: Record<string, string>;
+		checks: Record<string, PaperCheckStatus>;
+	};
+	cost_coverage?: CostCoverageStatus | null;
+	portfolio_fit?: PortfolioFitStatus | null;
 	tests: Record<GauntletTestKey, GauntletTestEntry | null>;
 	tests_completed: number;
 	tests_passed: number;
@@ -1092,6 +1197,9 @@ export interface TaskContainer {
 	id: number;
 	display_id: string | null;
 	agent_id: string;
+	mission_id?: string;
+	mission_terminal?: boolean;
+	mission_dismissible?: boolean;
 	title: string;
 	status: string;
 	type?: string | null;
@@ -1314,6 +1422,8 @@ export async function getTaskTranscript(taskDisplayId: string): Promise<{
 }
 
 export interface PipelineOccupancy {
+	shared_pool_active?: boolean;
+	admission_count?: number;
 	in_paper: number;
 	in_probation: number;
 	waiting: number;
@@ -1325,5 +1435,9 @@ export async function getPipelineOccupancy(): Promise<PipelineOccupancy> {
 	for (const value of [data?.in_paper, data?.in_probation, data?.waiting]) {
 		if (!Number.isSafeInteger(value) || value < 0) throw new Error('Incomplete pool counts');
 	}
-	return { in_paper: data.in_paper, in_probation: data.in_probation, waiting: data.waiting };
+	if (data.shared_pool_active && (!Number.isSafeInteger(data.admission_count) || (data.admission_count ?? -1) < 0)) {
+		throw new Error('Incomplete admission count');
+	}
+	return { in_paper: data.in_paper, in_probation: data.in_probation, waiting: data.waiting,
+		shared_pool_active: data.shared_pool_active, admission_count: data.admission_count };
 }

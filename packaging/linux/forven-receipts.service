@@ -1,0 +1,12 @@
+[Unit]
+Description=Archive Hyperliquid fills and funding for Forven reports
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Projects/forven
+Environment=FORVEN_HOME=%h/.forven
+ExecStart=%h/Projects/forven/.venv/bin/python -B -m forven.receipt_sync --profile %h/.forven
+UMask=0077
+Nice=10
+NoNewPrivileges=true
+TimeoutStartSec=5min

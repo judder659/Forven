@@ -505,7 +505,8 @@ def scheduler_run(job_id):
     """Force-run a scheduler job now."""
     import asyncio
     from forven.live_attribution import refresh_daily_summary
-    from forven.scheduler import on_live_attribution, run_job
+    from forven.portfolio.engine_replay import run_pass
+    from forven.scheduler import on_live_attribution, on_live_engine_replay, run_job
 
     _prepare_runtime_db()
 
@@ -516,6 +517,7 @@ def scheduler_run(job_id):
             return
 
     on_live_attribution(refresh_daily_summary)
+    on_live_engine_replay(run_pass)
     status, detail = asyncio.run(run_job(dict(row)))
     if status != "ok":
         click.echo(f"Job failed: {detail or status}")
@@ -959,7 +961,10 @@ def team_assign(agent_id: str, task_description: str, task_type: str, title: str
     """Queue an operator request through the Brain's normal approval checks."""
     from forven.brain import assign_task
     from forven.db import agent_is_retired, ensure_db_initialized, get_db
+    from forven.roster import is_experiment_review
 
+    if is_experiment_review(agent_id, task_type):
+        raise click.ClickException("Start experiment reviews through Missions.")
     ensure_db_initialized()
     with get_db() as conn:
         agent = conn.execute("SELECT enabled FROM agents WHERE id=?", (agent_id,)).fetchone()

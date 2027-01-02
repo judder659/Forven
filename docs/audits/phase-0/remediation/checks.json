@@ -1,0 +1,594 @@
+{
+  "date_utc": "2026-12-29",
+  "decision": {
+    "scope": "Local Linux development, paper default, synthetic profiles only",
+    "engineering": "remediated and tested",
+    "maintainer_signoff": "pending",
+    "phase_1": "off",
+    "gate_R": "separate and open",
+    "live_approval": false
+  },
+  "source": {
+    "head": "4781bd38efd6aae1c4716dd9e59b76e7a804bbbc",
+    "start_sha256": "7125298efab74816de3c588ecc36ecbe3920231364045643b0cb7127e3e13c99",
+    "start_files": 2737,
+    "candidate_sha256": "78d17f04304d14375c29d0b380137b4209af57fef4463f9e6d107a391fa0838a",
+    "files": 2767,
+    "source_bytes": 98567084,
+    "vs_head": {
+      "changed": 418,
+      "added": 368,
+      "untracked": 361
+    },
+    "vs_start": {
+      "total": 240,
+      "added": 30,
+      "modified": 210,
+      "removed": 0
+    },
+    "archive_sha256": "fa4681299f6b1808312f0de55af92aa0f3b1aae7dae70b23404950fd541bc39c",
+    "archive_bytes": 71422981,
+    "patch_sha256": "020ac7fddec31eb7e1d2966af69ea61f09fed20811e946bf7bb000b9936df679",
+    "patch_bytes": 1521654,
+    "archive": ".tmp/phase-0-remediation-78d17f04304d1437/forven-phase-0-78d17f04304d1437.tar.gz",
+    "patch": ".tmp/phase-0-remediation-78d17f04304d1437/forven-phase-0-78d17f04304d1437-since-start.patch",
+    "start_utc": "2026-12-29T18:41:46Z",
+    "freeze_utc": "2026-12-29T20:53:33Z",
+    "manifest_sha256": "469529dc5aa28a68e5995fc999e27ee2822d6f09d8797dc0b9dbbd6c8d06432e",
+    "excluded_evidence_trees": [
+      "docs/audits/phase-0/implementation",
+      "docs/audits/phase-0/independent-review",
+      "docs/audits/phase-0/remediation"
+    ],
+    "excluded_mockups": [
+      "docs/live-trades-preview.html",
+      "docs/live-trades-hybrid-preview.html"
+    ],
+    "verified_archive_export": true,
+    "patch_roundtrip": true,
+    "parallel_backend_and_original_review": {
+      "files": 2766,
+      "sha256": "1117096692004a5d3dcf6e7ba11f3e14f219af4bd8a425f8c345b9e16cead375",
+      "utc": "2026-12-29T20:41:29Z",
+      "unchanged_files": 2764,
+      "changes_after_backend_freeze": [
+        {
+          "file": "frontend/e2e/pool.spec.ts",
+          "earlier": "c08846b1d48953910c93272e081eb1a633ef4412bd69b3bb38a3e4a2e4a2fea4",
+          "candidate": "487b7c141c36a2c617ef728bc382853d46e3de3f9ae6e566a01711e44b0b4c6a"
+        },
+        {
+          "file": "frontend/src/lib/components/portfolio/ReplayPanel.svelte",
+          "earlier": "0c1d80aca80c9eca7b75d94ef94de5a99529b1d1026639b4f644cd1c56fe6984",
+          "candidate": "2edca27dad21c24e0a4ff3f5ff8769cd3a7a56c7e96fffa81a1d677a9d098f2a"
+        },
+        {
+          "file": "frontend/src/tests/portfolioReplayPanel.test.ts",
+          "earlier": null,
+          "candidate": "9de7ec46f8062c59c4a41c04396ba1cbd30eb5c9a1dd201d14b2a8c176e2c4fc"
+        }
+      ],
+      "round_trip_to_candidate": {
+        "path": ".tmp/phase-0-remediation-78d17f04304d1437/forven-phase-0-78d17f04304d1437-frontend.patch",
+        "size": 12575,
+        "sha256": "cbfd5fef405e9643deb38a7c8e860f843ad58a973ce49073bc5a18a24a1ed274",
+        "checked_round_trip": true
+      }
+    }
+  },
+  "environment": {
+    "platform": "Ubuntu 24.04.5 LTS x86_64",
+    "python": "3.12.3",
+    "uv": "0.13.5",
+    "pip": "26.3.1",
+    "setuptools": "84.2.1",
+    "wheel": "0.48.0",
+    "pytest": "9.2.0",
+    "pytest_asyncio": "1.5.0",
+    "xdist": "3.9.0",
+    "ruff": "0.17.2",
+    "pwsh": "7.7.1",
+    "node": "24.24.0",
+    "npm": "9.2.0",
+    "vitest": "4.1.12",
+    "playwright": "1.66.0",
+    "chrome": "159.0.8154.112",
+    "test_packages": 130,
+    "orjson": false,
+    "pin_sha256": {
+      "pyproject.toml": "e8c0fe18ba8b9f116cf323e2e9228b6a692c286ac5b12f527a6bd2aa1375dab3",
+      "packaging/requirements-frozen.txt": "997a41e378860981351c4c1b4f0d1df54eb273b44edd1a44b849e568c9bc8353",
+      "frontend/package.json": "162865b0ce5031704d8c9c86f6aa9332cd1a67eaa7d74fbed7fcef44cb28219b",
+      "frontend/package-lock.json": "16be5a49bc7c2fbdab094850b4d2fea55b70362fe1876c3e97c715015185a1ee"
+    }
+  },
+  "decisions": {
+    "drawdown_and_daily_loss_percent": {
+      "mainnet": [
+        20,
+        6
+      ],
+      "testnet": [
+        25,
+        8
+      ]
+    },
+    "enforced_by_default": [
+      "walk_forward",
+      "param_jitter",
+      "monte_carlo",
+      "cost_stress",
+      "edge",
+      "peer_correlation",
+      "losing_side"
+    ],
+    "dsr_confidence_default": false,
+    "automatic_demotion_default": false,
+    "protected_tests_per_family_and_cutoff_default": 5,
+    "changed_saved_profiles": 0,
+    "actual_protected_trials": 0,
+    "actual_venue_submissions": 0,
+    "actual_paid_calls": 0
+  },
+  "controls": {
+    "preflight": "passed",
+    "cli_help": "passed",
+    "ruff": "passed",
+    "settings_manifest": "unchanged",
+    "largest_import_cycle_modules": 180,
+    "existing_import_cycle_limit": 180,
+    "observations": {
+      "observations_sha256": "24c699de97daebe7cf517beba52c57ece289cbb4a26e796b7c56b7380a60b5e7",
+      "normalized_fields": [
+        "submissions[0].submission_id",
+        "submissions[1].submission_id"
+      ],
+      "changes_since_implementation": {
+        "unmatched_peer.candidate_binding": null,
+        "unmatched_peer.peer_bindings": {}
+      },
+      "sizing_batches": 3000,
+      "seed": 20261223,
+      "bounds_unchanged": true,
+      "bounds_sha256": "22a1e7fa273ba86ff1bbf109643556eaaae809563cb6516350c1dbf1039e92f4"
+    }
+  },
+  "recovery": [
+    {
+      "base": "v0.6.0",
+      "base_commit": "c5c8e5fc5b1d7245d9bc6498eba3368a26945ff0",
+      "migrations": 23,
+      "upgrade_ms": 979.4,
+      "restart_ms": 194.7,
+      "snapshot_bytes": 2035712,
+      "records": {
+        "original": 5001,
+        "upgrade": 5002,
+        "restore": 5002,
+        "rollback": 5001,
+        "forward": 5002
+      },
+      "receipts_preserved": 4,
+      "unresolved_hold_preserved": true
+    },
+    {
+      "base": "v0.7.0",
+      "base_commit": "e15479c802b733baa81ccd32b928e61374ae7b87",
+      "migrations": 23,
+      "upgrade_ms": 344.6,
+      "restart_ms": 82.1,
+      "snapshot_bytes": 2129920,
+      "records": {
+        "original": 5001,
+        "upgrade": 5002,
+        "restore": 5002,
+        "rollback": 5001,
+        "forward": 5002
+      },
+      "receipts_preserved": 4,
+      "unresolved_hold_preserved": true
+    }
+  ],
+  "soak": {
+    "cycles": 31,
+    "seconds": 300.17,
+    "interval_seconds": 10,
+    "restores": 2,
+    "digest": "8c5cb9e89893d3e5256e20bcb69f16429e309819f171eae65fa03a1914833c93",
+    "trades_per_cycle": 23,
+    "median_filter_ms": 39.95,
+    "max_filter_ms": 80.02
+  },
+  "intermediate_runs": {
+    "superseded_backend": [
+      {
+        "candidate": "d24758fc1a04c4bad66bf6590a3cc04ac6fa378ea20cd388f18e6339cc7361d1",
+        "parallel_backend": {
+          "failed": 15,
+          "passed": 16013,
+          "skipped": 4,
+          "total": 16032,
+          "seconds": 1241.04
+        },
+        "failures": [
+          "tests/test_brain_retry_recovery.py::test_headless_brain_agent_callback_timeout_suppresses_retry_and_reviews_task",
+          "tests/test_creation_feedback_boundaries.py::test_confirmation_is_not_a_quant_skill_training_example[quick_screen-False]",
+          "tests/test_daemon_startup_recovery.py::test_startup_recovery_preflight_preserves_pending_close_trade_until_exchange_flat",
+          "tests/test_phase0_agent_context.py::test_brain_resolves_each_tier_against_current_grants[False-bot_chat]",
+          "tests/test_phase0_agent_context.py::test_brain_resolves_each_tier_against_current_grants[False-bot_cycle]",
+          "tests/test_phase0_agent_context.py::test_brain_resolves_each_tier_against_current_grants[False-worker_chat]",
+          "tests/test_phase0_agent_context.py::test_brain_resolves_each_tier_against_current_grants[False-worker_cycle]",
+          "tests/test_phase0_agent_context.py::test_brain_resolves_each_tier_against_current_grants[True-bot_chat]",
+          "tests/test_phase0_agent_context.py::test_brain_resolves_each_tier_against_current_grants[True-bot_cycle]",
+          "tests/test_phase0_agent_context.py::test_brain_resolves_each_tier_against_current_grants[True-worker_chat]",
+          "tests/test_phase0_agent_context.py::test_brain_resolves_each_tier_against_current_grants[True-worker_cycle]",
+          "tests/test_pool_evidence.py::test_family_race",
+          "tests/test_timeframe_coverage.py::test_coverage_only_never_changes_declared_winner_or_double_runs",
+          "tests/test_trade_history_scale.py::test_recent_and_deep_pages_seek_in_time_order_without_sorting_the_ledger",
+          "tests/test_verified_trade_routing.py::test_stored_force_close_is_routed_to_its_book_not_the_netted_master"
+        ],
+        "all_failed_cases_passed_on_candidate": true
+      },
+      {
+        "candidate": "061e3be0e8aae924c3cb37a29f80a024bf0b1e599c89d314ffd776e5c6de6b05",
+        "parallel_backend": {
+          "failed": 9,
+          "passed": 16186,
+          "skipped": 4,
+          "total": 16199,
+          "seconds": 1088.59
+        },
+        "failures": [
+          "tests/test_cli_execution_safety.py::test_status_uses_connected_balance_verified_network_and_named_wallets[False]",
+          "tests/test_cli_execution_safety.py::test_status_uses_connected_balance_verified_network_and_named_wallets[True]",
+          "tests/test_probation_journey.py::test_a_qualified_candidate_cannot_duplicate_live_coin_risk",
+          "tests/test_probation_journey.py::test_low_dsr_after_slow_confirmation_never_authorizes_new_entries",
+          "tests/test_probation_journey.py::test_paper_preview_and_both_start_paths_agree_without_touching_protected_evidence[dates-robustness_missing]",
+          "tests/test_probation_journey.py::test_paper_preview_and_both_start_paths_agree_without_touching_protected_evidence[grade-robustness_failed]",
+          "tests/test_probation_journey.py::test_paper_preview_and_both_start_paths_agree_without_touching_protected_evidence[unpriced-robustness_missing]",
+          "tests/test_probation_journey.py::test_verified_paper_to_probation_graduation_and_demotion[False]",
+          "tests/test_probation_journey.py::test_verified_paper_to_probation_graduation_and_demotion[True]"
+        ],
+        "all_failed_cases_passed_on_candidate": true
+      },
+      {
+        "candidate": "5d81716d2652598f636b138a5069c9163da5530125dc0d38fa68231142e6ff7f",
+        "parallel_backend": {
+          "failed": 1,
+          "passed": 16230,
+          "skipped": 4,
+          "total": 16235,
+          "seconds": 1265.28
+        },
+        "failures": [
+          "tests/test_paper_retry.py::test_nonrepairable_and_unknown_holds_never_offer_a_retry"
+        ],
+        "all_failed_cases_passed_on_candidate": true
+      }
+    ],
+    "development_navigation": {
+      "candidate": "f456fc65d589da13487571b3102a243d35616160ae478007126fc854808f9675",
+      "case": "frontend/journeys/first-run.spec.ts:78",
+      "status": "Missed the existing assertion deadline under concurrent load. Reproduced the journey successfully in a separate cold run.",
+      "failed_trace": {
+        "svelte_request_ms": 4583,
+        "assertion_elapsed_ms": 5029,
+        "first_target_snapshot_ms_from_assertion_start": 5178,
+        "requests_since_click_by_status": {
+          "304": 2,
+          "200": 98
+        }
+      },
+      "cold_repeat_trace": {
+        "svelte_request_ms": 2518,
+        "assertion_elapsed_ms": 3027,
+        "first_target_snapshot_ms_from_assertion_start": 3031,
+        "requests_since_click_by_status": {
+          "304": 2,
+          "200": 104
+        }
+      }
+    },
+    "concurrent_replay": {
+      "candidate": "1117096692004a5d3dcf6e7ba11f3e14f219af4bd8a425f8c345b9e16cead375",
+      "lane": "packaged",
+      "passed": 86,
+      "failed": 1,
+      "unrun": 2,
+      "case": "frontend/e2e/pool.spec.ts:151",
+      "request_status": "No POST for shared pool while initial GET discovered an active simulation",
+      "targeted_cases_before": {
+        "passed": 1,
+        "failed": 2
+      },
+      "targeted_cases_after": {
+        "passed": 4,
+        "failed": 0
+      }
+    }
+  },
+  "backend": {
+    "parallel_5_loadfile": {
+      "passed": 16256,
+      "skipped": 4,
+      "total": 16260,
+      "seconds": 1059.67
+    },
+    "serial_portability_and_parity": {
+      "passed": 22,
+      "total": 22,
+      "seconds": 26.47
+    },
+    "passed": 16278,
+    "skipped": 4,
+    "failed": 0,
+    "warnings": 5
+  },
+  "frontend": {
+    "svelte_check": {
+      "errors": 0,
+      "warnings": 0
+    },
+    "vitest": {
+      "passed": 1658,
+      "files": 152,
+      "total": 1658
+    },
+    "packaged_build": {
+      "html_pages": 35,
+      "inline_scripts": 35,
+      "local_assets": 175
+    },
+    "playwright": {
+      "packaged": {
+        "passed": 89,
+        "duration": "4.6m",
+        "workers": 2,
+        "retries": 0
+      },
+      "development": {
+        "passed": 88,
+        "duration": "2.7m",
+        "workers": 2,
+        "retries": 0
+      }
+    }
+  },
+  "file_register": {
+    "changed_files": 94,
+    "permanent_test_files": 1172,
+    "changed_files_results": {
+      "pytest": 2563,
+      "vitest": 273,
+      "packaged": 47,
+      "development": 47,
+      "failed": 0,
+      "skipped": 0
+    }
+  },
+  "excluded": {
+    "tests/test_bollinger_rsi_mean_reversion.py": "References a private, unshipped custom strategy",
+    "tests/test_custom_strategy_vectorization.py": "References a private, unshipped custom strategy",
+    "tests/test_data_next_ops.py::test_delete_and_restore_through_a_junctioned_data_root": "Requires Windows directory junctions",
+    "tests/test_obv_divergence_mr.py": "References a private, unshipped custom strategy"
+  },
+  "overlapping_regression_checks": {
+    "original_selectors": 64,
+    "expanded": {
+      "passed": 66,
+      "total": 66,
+      "seconds": 65.35
+    },
+    "original_26_files": {
+      "passed": 979,
+      "skipped": 1,
+      "total": 980,
+      "seconds": 207.71
+    },
+    "short_review": {
+      "passed": 157,
+      "total": 157,
+      "seconds": 101.87
+    },
+    "data_journey": {
+      "passed": 1,
+      "total": 1,
+      "seconds": 14.68
+    },
+    "cutoff_and_paper_retry": {
+      "passed": 221,
+      "total": 221,
+      "seconds": 75.8
+    },
+    "frontend_referencing_backend_files": {
+      "passed": 456,
+      "total": 456,
+      "seconds": 55.23
+    },
+    "archive_and_budget_concurrency": {
+      "rounds": 8,
+      "passed_per_round": 11
+    }
+  },
+  "independent_review": {
+    "starting": {
+      "python": {
+        "failed": 108,
+        "passed": 86,
+        "total": 194,
+        "seconds": 70.16
+      },
+      "components": {
+        "failed": 10,
+        "passed": 8,
+        "files": 3,
+        "total": 18
+      },
+      "passed": 94,
+      "failed": 118
+    },
+    "original_contract": {
+      "python": {
+        "failed": 4,
+        "passed": 190,
+        "total": 194,
+        "seconds": 108.15
+      },
+      "components": {
+        "passed": 18,
+        "files": 3,
+        "total": 18
+      },
+      "passed": 208,
+      "failed": 4,
+      "previously_failing_now_passed": 117,
+      "superseded_assertions": [
+        "tests/test_independent_offer.py::test_unchanged_offer_control",
+        "tests/test_independent_admission.py::test_all_permitted_trial_tiers_remain_visible[0.1-75.0]",
+        "tests/test_independent_admission.py::test_all_permitted_trial_tiers_remain_visible[0.15-50.0]",
+        "tests/test_independent_recovery.py::test_archive_status_after_damaged_snapshot[3]"
+      ]
+    },
+    "current_contract": {
+      "replayed_controls": {
+        "passed": 34,
+        "total": 34,
+        "seconds": 48.92
+      },
+      "python_passed": 196,
+      "component_passed": 18,
+      "passed": 214,
+      "failed": 0,
+      "added_cases": [
+        "tests/test_independent_recovery.py::test_archive_status_after_damaged_snapshot[5]",
+        "tests/test_independent_recovery.py::test_archive_status_after_damaged_snapshot[6]"
+      ]
+    },
+    "same_result_using_verify_py": true
+  },
+  "wheel": {
+    "packages": 119,
+    "orjson": false,
+    "arm_state": false,
+    "startup_and_restart": {
+      "version": "1.0.0",
+      "files": 242,
+      "pages": 35,
+      "dynamic": 5,
+      "rejected": 3,
+      "health": "degraded",
+      "issues": [
+        "scheduler heartbeat missing",
+        "api task-worker heartbeat stale"
+      ],
+      "portfolio_report": "96f09b4a5be4acbb287077338c4972f5726b6034c73482f648a57121af1dd00f"
+    },
+    "installed_access": {
+      "checkpoint_redacted": true,
+      "denied_http_actions": 6,
+      "network_connections": 0,
+      "protected_read": true,
+      "task_unchanged": true,
+      "version": "1.0.0",
+      "websocket_paths_checked": 2
+    },
+    "engine_total": {
+      "closed_trades": 10926,
+      "engine": 15,
+      "gaps": 72,
+      "rows": 196253,
+      "version": "1.0.0",
+      "windows": 492
+    },
+    "engine_reference_cases": [
+      {
+        "closed_trades": 4387,
+        "digest": "eaf7f31bae244d948aa8615e68d0582a0cd4adcfc4630c147767279746b30d88",
+        "gaps": 28,
+        "input_sha256": "0a070153116b290a68e7f22e5e1d8c03f0331041072fba6ab89ca269eb0c9305",
+        "market": "BTC-USDT",
+        "period": "1h",
+        "rows": 75960,
+        "windows": 190
+      },
+      {
+        "closed_trades": 981,
+        "digest": "c99b46316560c02c275747151c79e31e0de3782953cc82949d55cccf07eda369",
+        "gaps": 8,
+        "input_sha256": "7cc3ed1770d86f51e32128b59b1643db3fbc285a1fda0f70ef1b6b491c44c7fc",
+        "market": "BTC-USDT",
+        "period": "4h",
+        "rows": 19008,
+        "windows": 48
+      },
+      {
+        "closed_trades": 158,
+        "digest": "1310143f1e34c8f3ee9bdee8ac2919798635c5466b3f2582caae5f8caf534bc0",
+        "gaps": 0,
+        "input_sha256": "25305699401dc5811f38139e3e71b0beb8143e37916dd9fa835e969137bfc76c",
+        "market": "BTC-USDT",
+        "period": "1d",
+        "rows": 3170,
+        "windows": 8
+      },
+      {
+        "closed_trades": 4277,
+        "digest": "ec16fd011e4628d0232598fd5b345b04f16393f2605053428ce996a8c1012a52",
+        "gaps": 28,
+        "input_sha256": "80bcfdde86edce2dfa9df0a478664e790df3275c087f9779569ab78e5f172e83",
+        "market": "ETH-USDT",
+        "period": "1h",
+        "rows": 75940,
+        "windows": 190
+      },
+      {
+        "closed_trades": 971,
+        "digest": "4d5c5e2773b3b682f585b895987edeef58a16663685e62b30b01cef178991a72",
+        "gaps": 8,
+        "input_sha256": "e9dfad58260f6c4f60d2e84141afdf66b2ac1d9f633f31f18158c94e63dc29b3",
+        "market": "ETH-USDT",
+        "period": "4h",
+        "rows": 19007,
+        "windows": 48
+      },
+      {
+        "closed_trades": 152,
+        "digest": "8ff143b46d51e78b54f91e74152ac58428cea744e99e00fd77f48569ffff637d",
+        "gaps": 0,
+        "input_sha256": "655c0b5556fdb14678b190be7b70b8341eb1de801f745d5ae180390b500031b1",
+        "market": "ETH-USDT",
+        "period": "1d",
+        "rows": 3168,
+        "windows": 8
+      }
+    ],
+    "comparison": {
+      "contents_match": true,
+      "zip_members": 744,
+      "zip_diff_only_in_access_modes": {
+        "0664 to 0600": 18
+      },
+      "working_export": {
+        "bytes": 7417068,
+        "sha256": "d84ba7d28aa4cb9168d750d5e7c4d3d42aaf8fed9f6f8f2253b282d6fd9d0537"
+      },
+      "archive": {
+        "bytes": 7417068,
+        "sha256": "2c6aaa6ee409848d01ac59e0aaf0196759081e47e1a4a73c3910a4a6ff9527a8"
+      }
+    },
+    "second_archive_build_identical": true
+  },
+  "local_receipt_checksums": {
+    "cases.csv": "ed82de92fc66f3230ab1c34c22039b860aa4e33435b9823cc512b555fb9798c3",
+    "contracts.patch": "e6825d7db9f11e89b5ad6b43bbd81d641f3eeb976a9d1a637a7a56e5517a934f",
+    "delta.csv": "4992495c50e34402de387e9a73e05fc5e74e6c46dec99ae76bbe8bfc5469bb90",
+    "inclusion.csv": "80f00517de98a8e43c1029f66f51ee0904f7b6f659b6a00b4404dda5950c0df0",
+    "inputs.sha256": "e6ddfb5216729b0f7e2f050e20101e3e1974079e27f69e34d28c7f6be79ca105",
+    "manifest.sha256": "469529dc5aa28a68e5995fc999e27ee2822d6f09d8797dc0b9dbbd6c8d06432e",
+    "observations.json": "24c699de97daebe7cf517beba52c57ece289cbb4a26e796b7c56b7380a60b5e7",
+    "original-failures.csv": "521af0901029d36a3c808d049f95a9e144853832403a422538360a13f0144868",
+    "test-files.csv": "1e27dd71433ba6d211598d113a52da2cb7d954ef44455c9b7066c5d181925ad8",
+    "verify.py": "8073247eff1288e12b213c909ee180530c6c47bf077341796356e7056c2a796b"
+  }
+}

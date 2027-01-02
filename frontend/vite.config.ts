@@ -10,6 +10,8 @@ const isVitest = process.env.VITEST === 'true';
 
 export default defineConfig({
 	plugins: [sveltekit(), lanGuard()],
+	// Each concurrent Playwright dev server owns its dependency cache.
+	cacheDir: process.env.FORVEN_E2E_PAPER === '1' ? 'node_modules/.vite-paper' : undefined,
 	// Browser credentials must never reach the build or Vite's dev client.
 	envPrefix: 'VITE_API_BASE',
 	// Prepare lazy UI dependencies together before serving a page. Discovering

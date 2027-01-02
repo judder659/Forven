@@ -7,7 +7,7 @@ import importlib
 import logging
 from typing import Any
 
-from forven.gauntlet.queries import ACTIVE_WORKFLOW_SQL
+from forven.gauntlet.queries import ACTIVE_WORKFLOW_SQL, STEP_STATUS_SCAN_SQL
 
 log = logging.getLogger(__name__)
 
@@ -23,7 +23,7 @@ def resolve_evidence_blocks(*, limit: int = 50) -> dict[str, int]:
         rows = conn.execute(
             f"""SELECT st.id, st.step_key, st.workflow_id, st.status, st.updated_at, st.error_json,
                       w.strategy_id, s.stage_changed_at
-               FROM gauntlet_steps st
+               FROM {STEP_STATUS_SCAN_SQL}
                JOIN gauntlet_workflows w ON w.id=st.workflow_id
                JOIN strategies s ON s.id=w.strategy_id
                WHERE st.status='blocked_data'
@@ -103,7 +103,7 @@ def resolve_dead_market_blocks(*, limit: int = 50) -> dict[str, int]:
                       st.status, st.updated_at, st.error_json,
                       COALESCE(json_extract(st.error_json,'$.quality.details.symbol'), s.symbol) AS symbol,
                       COALESCE(json_extract(st.error_json,'$.quality.details.timeframe'), s.timeframe) AS timeframe
-               FROM gauntlet_steps st
+               FROM {STEP_STATUS_SCAN_SQL}
                JOIN gauntlet_workflows w ON w.id=st.workflow_id
                JOIN strategies s ON s.id=w.strategy_id
                WHERE st.status='blocked_data'
@@ -144,3 +144,23 @@ def resolve_dead_market_blocks(*, limit: int = 50) -> dict[str, int]:
         except Exception:
             log.exception("Unable to archive dead-market strategy %s", row["strategy_id"])
     return summary
+
+
+def empty_confirmation(metrics: dict, result_id: str) -> dict | None:
+    """No fills can establish sizing parity. Only a measured zero is a no-signal outcome."""
+    from forven.transition_evidence import evidence_timestamp
+
+    start, end = (evidence_timestamp(metrics.get(key)) for key in ("start_date", "end_date"))
+    if (metrics.get("scored_window") != "whole" or not start or not end or start >= end
+            or metrics.get("error") or metrics.get("funding_complete") is False):
+        return None
+    for section in (metrics, metrics.get("out_of_sample"), metrics.get("in_sample", {"total_trades": 0})):
+        if (not isinstance(section, dict) or type(section.get("total_trades")) is not int
+                or section["total_trades"] != 0):
+            return None
+    return {
+        "status": "failed_gate", "reason_code": "zero_trade", "merit": False, "retryable": False,
+        "message": f"Zero trades in the confirmation window ({start.date()} to {end.date()}). "
+                   "There are no fills to validate execution sizing.",
+        "result_id": result_id,
+    }

@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import deque
 import hashlib
 import json
+import time
 from unittest.mock import Mock
 
 from eth_account import Account
@@ -23,8 +24,10 @@ def feed(monkeypatch: pytest.MonkeyPatch) -> dict:
     })
     monkeypatch.setattr(liquidity, "_RECENT_DECISIONS", deque(maxlen=25))
     monkeypatch.setattr(liquidity, "fetch_asset_ctx", lambda asset: state["ctx"])
-    monkeypatch.setattr(liquidity, "fetch_l2_book", lambda asset: (
-        [{"px": 99.99, "sz": 10_000.0}], [{"px": 100.01, "sz": 10_000.0}]))
+    monkeypatch.setattr(liquidity, "_post_info", lambda request: {
+        "coin": "BTC", "time": time.time_ns() // 1_000_000,
+        "levels": [[{"px": 99.99, "sz": 10_000.0}], [{"px": 100.01, "sz": 10_000.0}]],
+    })
     return state
 
 
@@ -66,7 +69,7 @@ def _expected_action(*, close: bool) -> dict:
             {"a": 0, "b": False, "p": "85.5", "s": "1", "r": True,
              "t": {"trigger": {"isMarket": True, "triggerPx": "90", "tpsl": "sl"}}, "c": client_id("stop")},
             {"a": 0, "b": False, "p": "110", "s": "1", "r": True,
-             "t": {"trigger": {"isMarket": True, "triggerPx": "110", "tpsl": "tp"}}, "c": client_id("take_profit")},
+             "t": {"trigger": {"isMarket": False, "triggerPx": "110", "tpsl": "tp"}}, "c": client_id("take_profit")},
         ]
     return {"type": "order", "orders": orders, "grouping": "na"}
 
@@ -98,7 +101,7 @@ def test_real_sdk_signs_only_verified_opens_and_keeps_reduce_only_exits_availabl
     monkeypatch.setattr("forven.sim.clock.is_sim_active", lambda: False)
     monkeypatch.setattr(hl, "_get_creds", lambda: {"USE_TESTNET": testnet})
     guard = Mock()
-    route = Mock(return_value=(exchange, exchange.info, wallet.address))
+    route = Mock(return_value=(exchange, exchange.info, vault or wallet.address))
     pricing = Mock(return_value={"BTC": 100})
     precision = Mock(return_value={"BTC": 5})
     monkeypatch.setattr(hl, "_assert_execution_allowed", guard)
@@ -106,9 +109,19 @@ def test_real_sdk_signs_only_verified_opens_and_keeps_reduce_only_exits_availabl
     monkeypatch.setattr(hl, "get_all_mids", pricing)
     monkeypatch.setattr(hl, "_get_sz_decimals", precision)
 
+    # This suite isolates volume and wire parity. The separate order-bound
+    # suite exercises registration, budget, lifecycle and stale evidence.
+    monkeypatch.setattr(hl, "_configured_main_wallet", lambda: wallet.address)
+    monkeypatch.setattr("forven.exchange.risk.recheck_entry", lambda bound, key, **kwargs: None)
+
     def open_order() -> dict:
+        bound = hl.strict_bound(
+            trade_id="volume", strategy_id="S1", asset="BTC", direction="long", units=1.0,
+            reference=100.0, stop=90.0, testnet=testnet, vault=vault, netted=False, take_profit=110,
+        )
         return hl.market_order("BTC", "buy", 1, stop_loss_price=90, take_profit_price=110,
-                               idempotency_key="volume-proof", testnet=not testnet, vault_address=vault)
+                               idempotency_key="volume-proof", testnet=not testnet, vault_address=vault,
+                               entry_bound=bound)
 
     def verify_signed(*, close: bool = False) -> None:
         route.assert_called_with(testnet, vault_address=vault)

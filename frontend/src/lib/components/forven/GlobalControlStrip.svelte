@@ -1,6 +1,8 @@
 <script lang="ts">
+	import { pilot } from '$lib/stores/pilot';
+	import SharedAccountBadge from '$lib/components/portfolio/SharedAccountBadge.svelte';
 	import { accountPolicy, resettableHalt } from '$lib/utils/tradingDesk/gates';
-	import { liveActivity, liveNetwork } from '$lib/utils/liveDashboard';
+	import { exposure } from '$lib/stores/exposure';
 	import { browserCredentials, forgetAccess } from '$lib/api/core';
 	import { onMount } from 'svelte';
 	import { fly } from 'svelte/transition';
@@ -8,7 +10,6 @@
 	import {
 		forvenDashboard,
 		shellHealth,
-		forvenOpenTrades,
 		forvenRisk,
 		forvenSentiment,
 		forvenRegime,
@@ -76,10 +77,10 @@
 
 	function pausedManualSummary(counts: PausedManualCounts): string {
 		if (counts.total <= 0) {
-			return 'Manual mode pauses autonomous work. Trading has separate controls.';
+			return 'Manual mode pauses autonomous work, automatic scans and local stop checks. Open positions stay open.';
 		}
 		const pausedLabel = counts.total === 1 ? '1 queued run paused' : `${counts.total} queued runs paused`;
-		return `Manual mode — background work frozen (${pausedLabel}).`;
+		return `Manual mode. ${pausedLabel}. Automatic scans and local stop checks are paused.`;
 	}
 
 	$: current = $shellHealth === 'ready';
@@ -91,10 +92,8 @@
 		window.location.reload();
 	}
 
-	$: activity = liveActivity($forvenDashboard, $forvenRisk, $forvenOpenTrades);
-	$: liveArmed = activity.strategyCount + activity.botCount;
-	$: liveDetail = liveArmed ? `${liveArmed} armed` : `${activity.positionCount} open`;
-	$: hlNetwork = liveNetwork($forvenDashboard);
+	$: activity = $exposure;
+	$: hlNetwork = activity.network;
 	$: daemonStatus = current && $forvenDashboard ? ($forvenDashboard.daemon_running ? 'ACTIVE' : 'OFFLINE') : 'SYNCING';
 	$: sentimentScore = typeof ($forvenSentiment as Record<string, unknown> | null)?.composite === 'number'
 		? ($forvenSentiment as Record<string, number>).composite
@@ -273,7 +272,8 @@
 						<div class="flex items-center justify-between px-2.5 py-2">
 							<span class="text-sc-ink2">Execution</span>
 							<span class="font-plex-cond text-[11px] uppercase tracking-[0.06em] text-sc-ink">
-								{activity.live ? liveDetail : current && activity.liveIdle ? 'Live mode' : current && activity.paperOnly ? 'Paper' : 'Unknown'}
+								{activity.mode ? `Configured for ${activity.mode}` : 'Mode unknown'}
+								{#if activity.live} · {activity.detail}{/if}
 								{#if hlNetwork}
 									<span class={`ml-1 ${hlNetwork === 'mainnet' ? 'text-red-400' : 'text-emerald-400'}`}>
 										· {hlNetwork.toUpperCase()}
@@ -338,49 +338,31 @@
 		</div>
 
 		<!-- Environment / Exposure Pill -->
-		{#if activity.live}
-			<a
-				href="/live-trades"
-				class="inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-semibold capitalize whitespace-nowrap hover:underline {hlNetwork === 'testnet' ? 'border-emerald-900/80 bg-emerald-500/10 text-emerald-400' : 'border-red-900/90 bg-red-500/10 text-red-400'}"
-				title={`${liveArmed} armed · ${activity.positionCount} open positions · ${hlNetwork ?? 'network unknown'}`}
-			>
-				<span class="h-1.5 w-1.5 rounded-full bg-current"></span>
-				{hlNetwork ?? 'Network unknown'} · {liveDetail}{current ? '' : ' · last known'}
+		{#if $pilot.mode==='pool' || $pilot.mode==='unknown'}
+			<SharedAccountBadge />
+		{:else if $pilot.mode==='checking'}
+			<span class="text-xs text-sc-ink2">Checking execution…</span>
+		{:else if activity.live}
+			<a href="/live-trades"
+				class="inline-flex min-h-7 flex-wrap items-center gap-x-2 rounded-md border px-2 py-1 text-xs font-semibold hover:underline {activity.mismatch || !activity.current ? 'border-amber-800 text-amber-300' : hlNetwork === 'testnet' ? 'border-emerald-900/80 bg-emerald-500/10 text-emerald-400' : 'border-red-900/90 bg-red-500/10 text-red-400'}">
+				<span>{hlNetwork ?? 'Network unknown'} · {activity.detail}
+					{#if !activity.current} · {activity.checking ? 'Checking exposure' : 'last known'}{/if}</span>
+				{#if activity.mismatch && !activity.checking}<span>Counts disagree · Review exposure</span>{/if}
 			</a>
-		{:else if current && activity.liveIdle}
-			<a href="/live-trades" class="inline-flex h-7 items-center rounded-md border px-2 text-xs font-semibold capitalize hover:underline {hlNetwork === 'testnet' ? 'border-emerald-800 text-emerald-400' : 'border-red-800 text-red-300'}"
+		{:else if activity.liveIdle}
+			<a href="/live-trades" class="inline-flex min-h-7 items-center rounded-md border px-2 text-xs font-semibold capitalize hover:underline {hlNetwork === 'testnet' ? 'border-emerald-800 text-emerald-400' : 'border-red-800 text-red-300'}"
 				title="Live execution is configured. No open positions or armed strategies or bots reported.">
 				Live mode · {hlNetwork ?? 'network unknown'}
 			</a>
-		{:else if current && activity.paperOnly}
-			<span class="inline-flex h-7 items-center rounded-md border border-sc-line2 bg-sc-panel2 px-2 font-plex-cond text-[11px] font-semibold uppercase tracking-[0.06em] whitespace-nowrap text-sc-ink2"
+		{:else if activity.paperOnly}
+			<span class="inline-flex min-h-7 items-center rounded-md border border-sc-line2 bg-sc-panel2 px-2 font-plex-cond text-[11px] font-semibold uppercase tracking-[0.06em] text-sc-ink2"
 				title="No armed strategies, armed bots or open live positions reported">
 				Paper{hlNetwork ? ` · ${hlNetwork} configured` : ' · simulated'}
 			</span>
-		{:else if hlNetwork}
-			<span
-				class={`inline-flex h-7 items-center rounded-md border px-2 font-plex-cond text-[11px] font-semibold uppercase tracking-[0.06em] whitespace-nowrap ${
-					hlNetwork === 'mainnet'
-						? 'border-red-900/80 bg-red-500/10 text-red-400'
-						: 'border-emerald-900/70 bg-emerald-500/5 text-emerald-400/90'
-				}`}
-				title={hlNetwork === 'mainnet'
-					? `HyperLiquid MAINNET — orders use real funds`
-					: `HyperLiquid testnet — no real funds at risk`}
-			>
-				{hlNetwork === 'mainnet' ? 'MAINNET' : 'TESTNET'} · checking
-			</span>
 		{:else}
-			<span
-				class={`inline-flex h-7 items-center rounded-md border px-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] whitespace-nowrap ${
-					$forvenDashboard?.execution_mode === 'live'
-						? 'border-red-900/80 bg-red-500/10 text-red-400'
-						: 'border-sc-line2 bg-sc-panel2/40 text-sc-ink3'
-				}`}
-				title="Waiting for verified exchange status"
-			>
-				Network unknown
-			</span>
+			<a href="/live-trades" class="inline-flex min-h-7 items-center rounded-md border border-sc-line2 px-2 text-xs hover:underline {hlNetwork === 'mainnet' ? 'text-red-300' : 'text-amber-300'}">
+				{activity.checking ? 'Checking exposure' : 'Exposure unknown'} · {hlNetwork ?? 'Network unknown'}
+			</a>
 		{/if}
 
 		<!-- Surfaced only when trading is halted or kill switch is active -->
@@ -595,7 +577,7 @@
 			type="button"
 			data-testid="emergency-halt-btn"
 			class="inline-flex h-7 items-center gap-1.5 rounded-md border border-red-900/80 bg-red-500/5 px-2.5 font-plex-cond text-[11px] font-semibold uppercase tracking-[0.06em] text-red-400 hover:bg-red-500 hover:border-red-500 hover:text-sc-ink whitespace-nowrap transition-colors"
-			title="Pause new entries and request exits for all live positions"
+			title={$pilot.mode==='slots'||$pilot.mode==='compare' ? 'Pause new entries and request exits for all live positions' : 'Pause new entries and request emergency exits. Verify positions directly at the exchange.'}
 			on:click={() => reviewHalt($forvenDashboard)}
 		>
 			<svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">

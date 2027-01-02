@@ -26,7 +26,7 @@ echo [start_all.bat] BACKEND_WORKERS=%BACKEND_WORKERS%
 echo [start_all.bat] SHOW_CHILD_WINDOWS=%SHOW_CHILD_WINDOWS%
 echo [start_all.bat] FORCE_RESTART=%FORCE_RESTART%
 
-powershell -NoProfile -ExecutionPolicy Bypass -File ".\start_all.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start_all.ps1"
 set "EXIT_CODE=%ERRORLEVEL%"
 echo.
 if not "%EXIT_CODE%"=="0" (

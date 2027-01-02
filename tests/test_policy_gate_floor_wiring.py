@@ -193,6 +193,9 @@ def _gauntlet_metrics(oos_pf: float) -> dict:
 
 
 def _stub_gauntlet_prerequisites(monkeypatch):
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     monkeypatch.setattr(
         policy, "_load_gauntlet_artifact_counts", lambda sid: {"optimization": 1, "walk_forward": 1}
     )

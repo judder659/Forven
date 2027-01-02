@@ -138,8 +138,11 @@ def get_system_mode_status():
 
 
 @router.post("/api/system/mode")
-def post_system_mode(body: SystemModeBody):
-    return control_plane_ops.update_system_mode(body.mode)
+def post_system_mode(body: SystemModeBody) -> dict[str, object]:
+    review = body.reviewed
+    return control_plane_ops.update_system_mode(
+        body.mode, reviewed=(review.system_mode, review.system_mode_at) if review else None,
+    )
 
 
 # API-09: bound `limit` at the route boundary. control_plane.ops.get_logs
@@ -147,8 +150,11 @@ def post_system_mode(body: SystemModeBody):
 # "no limit" — so `?limit=-1` used to stream the entire activity_log. FastAPI now
 # 422s anything outside [1, 1000] before the handler runs.
 @router.get("/api/logs")
-def get_logs(limit: int = Query(default=50, ge=1, le=1000)):
-    return control_plane_ops.get_logs(limit=limit)
+def get_logs(
+    limit: int = Query(default=50, ge=1, le=1000),
+    level: str | None = Query(default=None),
+):
+    return control_plane_ops.get_logs(limit=limit, level=level)
 
 
 @router.get("/api/system/factory-reset/categories")

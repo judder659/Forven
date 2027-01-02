@@ -5,11 +5,18 @@ from __future__ import annotations
 import json
 import logging
 import math
+import sqlite3
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from forven.db import get_db
+from forven.agent_context import experiment_review_active
+from forven.db import agent_task_is_mission, get_db, get_db_immediate
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+    from forven.creation_declaration import PairedDesign, RegistrationSample
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +81,8 @@ def get_agent_task(task_display_id: str | None) -> dict[str, Any]:
                 """,
                 (normalized_display_id,),
             ).fetchone()
+        if agent_task_is_mission(conn, row["id"] if row else normalized_display_id):
+            return {**(dict(row) if row else {}), "mission_comparison": True}
     return dict(row) if row else {}
 
 
@@ -100,6 +109,8 @@ def creation_preview_time(task_display_id: str | None = None) -> str | None:
     from forven.agents.context import _current_task_display_id_var, _current_tools_context_var
 
     task = get_agent_task(task_display_id or _current_task_display_id_var.get())
+    if task.get("mission_comparison"):
+        raise ValueError("Run the frozen comparison through Missions. Ad hoc previews are unavailable.")
     developing = not task_display_id and _current_tools_context_var.get() == "develop"
     if not developing and str(task.get("type") or "").strip().lower() not in CREATION_TASK_TYPES:
         return None
@@ -121,18 +132,126 @@ def candidate_window(
     )
 
 
-def compare_entry_filter(
+def check_selection_cutoff(*, created: str, end_exclusive: object) -> None:
+    """Apply both the original and current research boundary to queued and preloaded observations."""
+    import pandas as pd
+
+    from forven.research_contract import research_holdout_settings
+    from forven.research_holdout import protected_cutoff
+
+    settings = research_holdout_settings()
+    pin = pd.to_datetime(created, utc=True)
+    cutoffs = (pin, protected_cutoff(settings), protected_cutoff(settings, now=pin))
+    latest = pd.to_datetime(end_exclusive, utc=True)
+    if pd.isna(pin) or pd.isna(latest) or latest > min(stamp for stamp in cutoffs if stamp is not None):
+        raise ValueError("The declared discovery dates exceed the permitted research period.")
+
+
+@dataclass(frozen=True)
+class FilterInputs:
+    market: str
+    peer: str
+    timeframe: str
+    created: str
+    start: pd.Timestamp
+    end: pd.Timestamp
+    step: pd.Timedelta
+    registration_window: dict
+    rules: dict
+    mode: str
+    fee: float
+    slippage: float
+    leverage: float
+    required: set[str]
+
+    def manifest(self) -> dict:
+        import pandas as pd
+
+        from forven.strategies.builtin.rule_engine import RuleEngineStrategy
+        from forven.strategies.identity import source_identity
+
+        identity = source_identity("rule_engine", RuleEngineStrategy)
+        if not identity.get("source_sha256") or identity.get("loaded_source_sha256") != identity["source_sha256"]:
+            raise ValueError("Reload the built-in rule engine before planning a comparison.")
+
+        def split(start: pd.Timestamp, end: pd.Timestamp) -> str:
+            return (start + int(((end - start) // self.step + 1) * .70) * self.step).isoformat()
+
+        return {
+            "as_of": self.created, "start": self.start.isoformat(), "last_open": self.end.isoformat(),
+            "later_start": split(self.start, self.end), "execution_identity": identity,
+            "registration_later_start": split(pd.Timestamp(self.registration_window["start_date"]),
+                                              pd.Timestamp(self.registration_window["end_date"])),
+            "registration_window": self.registration_window, "params": self.rules["proposed"],
+            "control_params": self.rules["control"], "fee_bps": self.fee, "slippage_bps": self.slippage,
+        }
+
+    def load(self, market: str, *, registration: bool = False) -> pd.DataFrame:
+        from forven.strategies.backtest import load_backtest_candles
+
+        return load_backtest_candles(
+            market, timeframe=self.timeframe,
+            start_date=self.registration_window["start_date"] if registration else self.start.isoformat(),
+            end_date=self.registration_window["end_date"] if registration else self.end.isoformat(),
+            as_of=self.created, warmup_bars=210, offline_example=True, enrich_market_data=True,
+        )
+
+    def preflight(self) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
+        """A declared challenge needs complete data on *both* markets before either result."""
+        import pandas as pd
+
+        from forven.creation_declaration import scored_digest
+        from forven.creation_experiment import validate_comparison_frame
+        from forven.data import get_dataset_source
+        from forven.discovery import BTC_REFERENCE, aligned_btc_close
+        from forven.market_data import local_market_replay
+        from forven.strategies.backtest import _normalize_backtest_frame
+        from forven.strategies.experiment_evidence import frame_fingerprint
+
+        registration_start = pd.Timestamp(self.registration_window["start_date"])
+        registration_end = pd.Timestamp(self.registration_window["end_date"])
+        check_selection_cutoff(created=self.created, end_exclusive=max(self.end, registration_end) + self.step)
+        with local_market_replay():
+            reference = self.load(BTC_REFERENCE) if "btc_close" in self.required else None
+            frames = {}
+            for label in (self.market, self.peer, "registration"):
+                registration = label == "registration"
+                if registration and reference is not None:
+                    # The ordinary single-market pipeline has no BTC join. Keep
+                    # this source in scope only for the two-market diagnostic.
+                    frames[BTC_REFERENCE] = reference[["close"]]
+                    continue
+                if registration and (registration_start, registration_end) == (self.start, self.end):
+                    frames[label] = frames[self.market]
+                    continue
+                market = self.market if registration else label
+                candles = self.load(market, registration=registration)
+                if reference is not None:
+                    candles = candles.assign(btc_close=aligned_btc_close(reference, candles.index))
+                validate_comparison_frame(
+                    market, candles, self.required, start=registration_start if registration else self.start,
+                    end=registration_end if registration else self.end, step=self.step,
+                )
+                # Match the kernel's column ordering before signing the evidence.
+                frames[label] = _normalize_backtest_frame(candles, keep_extra_columns=True)
+        digests = {}
+        for label, frame in frames.items():
+            symbol = frame.attrs["forven_candle_source"]["symbol"]
+            digests[label] = scored_digest(frame_fingerprint(frame), symbol, get_dataset_source(symbol, self.timeframe))
+        return frames, digests
+
+
+def entry_filter_inputs(
     spec: dict | None, *, target: str, peer: str, timeframe: str, created: str, assigned: dict | None = None,
-) -> dict[str, Any]:
+) -> FilterInputs:
     """Freeze both rules, both markets and one common calendar before any outcomes."""
     import pandas as pd
 
     from forven.api_core import get_settings
-    from forven.creation_experiment import assigned_prototype, market_test, without_entry_filter
-    from forven.discovery import BTC_REFERENCE, HORIZON, INTERVAL, aligned_btc_close
+    from forven.creation_experiment import assigned_prototype, without_entry_filter
+    from forven.discovery import BTC_REFERENCE, HORIZON, INTERVAL
     from forven.gauntlet.history import _bar
-    from forven.market_data import local_market_replay
-    from forven.strategies.backtest import backtest_strategy, load_backtest_candles, resolve_leverage
+    from forven.strategies.backtest import resolve_leverage
     from forven.strategies.builtin.rule_engine import spec_feed_columns, validate_rule_spec
     from forven.symbols import normalize_symbol
 
@@ -173,41 +292,201 @@ def compare_entry_filter(
     if end <= start or (end - start) % step:
         raise ValueError("The assigned markets do not share a usable selection window.")
     rules = {"proposed": params, "control": {**params, "spec": control}}
-    leverage = resolve_leverage(params)
-    markets = {}
+    return FilterInputs(target, peer, timeframe, created, start, end, step, windows[0], rules, mode,
+                        fee, slippage, resolve_leverage(params), required)
 
-    def load(market: str) -> pd.DataFrame:
-        return load_backtest_candles(
-            market, timeframe=timeframe, start_date=start.isoformat(), end_date=end.isoformat(),
-            as_of=created, warmup_bars=210, offline_example=True, enrich_market_data=True,
+
+def registration_frames(experiment: PairedDesign, study: dict) -> dict[str, pd.DataFrame]:
+    """Rebuild the calendar and every scored frame, outside the SQLite writer."""
+    try:
+        inputs = entry_filter_inputs(
+            None, target=experiment.market, peer=experiment.peer, timeframe=experiment.timeframe,
+            created=experiment.as_of, assigned=study,
         )
+        experiment.check_inputs(inputs.manifest())
+        frames, digests = inputs.preflight()
+    except (OSError, RuntimeError, TypeError, KeyError, OverflowError, sqlite3.Error) as exc:
+        raise ValueError("The declared selection inputs could not be verified.") from exc
+    if experiment.data_digests != digests:
+        raise ValueError("The selection data changed after the paired comparison. Use a new assignment.")
+    return frames
 
-    with local_market_replay():
-        reference = load(BTC_REFERENCE) if "btc_close" in required else None
-        for market in (target, peer):
-            try:
-                candles = load(market)
-                if reference is not None:
-                    candles = candles.assign(btc_close=aligned_btc_close(reference, candles.index))
-                markets[market] = market_test(
-                    market, timeframe, rules, mode, created, start=start, end=end, step=step,
-                    fee=fee, slippage=slippage, leverage=leverage, candles=candles,
-                    required=required, simulate=backtest_strategy,
-                )
-            except ValueError as exc:
-                markets[market] = {"unavailable": str(exc)}
+
+def _hourly_series(
+    conn: sqlite3.Connection, asset: str, start: str, end: str, timeframe: str,
+) -> dict[str, list[tuple]]:
+    """Mirror the two bounded local series in backtest._offline_example_series."""
+    from datetime import datetime
+
+    from forven.gauntlet.history import _bar
+    from forven.market_data_collector import METRIC_FUNDING_RATE, METRIC_OPEN_INTEREST
+    from forven.strategies.backtest import _DIRECT_OI_MAX_AGE_MS
+    from forven.strategies.execution_contract import EXECUTION_WARMUP
+
+    first = datetime.fromisoformat(start) - EXECUTION_WARMUP * _bar(timeframe)
+    start_ms, end_ms = int(first.timestamp() * 1000), int(datetime.fromisoformat(end).timestamp() * 1000)
     return {
-        "scope": "selection_only", "start": start.isoformat(), "last_open": end.isoformat(),
-        "timeframe": timeframe, "trade_mode": mode, "leverage": leverage, "fee_bps": fee,
-        "slippage_bps": slippage, "markets": markets,
-        **({"mechanism_id": assigned["mechanism_id"], "prototype_params": params} if assigned else {}),
-        "interpretation": (
-            "Compare the proposed rule with the same rule minus the last entry filter. "
-            "Both slices are research data. Net returns are percentages for each slice. "
-            "Alpha is the annualized intercept after market and trend exposure. "
-            "A positive difference alone can still lose money. No promotion evidence."
-        ),
+        metric: [tuple(row) for row in conn.execute(
+            """SELECT timestamp_ms,value FROM market_data_history
+               WHERE asset=? AND metric_type=? AND timestamp_ms BETWEEN ? AND ?
+               ORDER BY timestamp_ms LIMIT 10000""", (asset, metric, max(0, start_ms - prefix), end_ms),
+        )]
+        for metric, prefix in ((METRIC_FUNDING_RATE, 3_600_000), (METRIC_OPEN_INTEREST, _DIRECT_OI_MAX_AGE_MS))
     }
+
+
+def registration_stamp(conn: sqlite3.Connection, experiment: PairedDesign, symbols: dict[str, str]) -> str:
+    """Detect changes across the slow read and both writer waits without opening Parquet."""
+    from forven.api_core import stage_backtest_duration_days
+    from forven.creation_declaration import fingerprint
+    from forven.data import _data_engine_read_enabled, parquet_path, symbol_to_fs, tail_path
+    from forven.data_manager import FUNDING_DIR
+    from forven.dataeng.hub import _available_enrichment_specs
+    from forven.dataeng.revisions import _file_version, revision_path
+    from forven.gauntlet.settings import _as_string_list, build_settings_snapshot
+    from forven.market_data import _binance_symbol
+    from forven.research_contract import research_holdout_settings
+    from forven.strategies.backtest import _dataset_symbol_candidates
+
+    try:
+        tf = experiment.timeframe
+        snapshot = build_settings_snapshot()
+        sweep = (snapshot.get("workflow") or {}).get("sweep_timeframes")
+        intervals = {tf, *(v.lower() for v in _as_string_list(sweep or None, ["15m", "1h", "4h", "1d"]))}
+        # The paired calendar uses the first bar across all eligible intervals.
+        paths = {
+            locate(market, interval) for market in (experiment.market, experiment.peer)
+            for interval in intervals for locate in (parquet_path, tail_path)
+        }
+        hourly = {}
+        for label, symbol in symbols.items():
+            registration = label == "registration"
+            market = experiment.market if registration else label
+            for candidate in _dataset_symbol_candidates(market):
+                paths.update((parquet_path(candidate, tf), tail_path(candidate, tf), revision_path(candidate, tf)))
+                if candidate == symbol:
+                    break
+            excluded = {"funding"}
+            asset = market.split("/")[0]
+            if experiment.funding_source == "binance":
+                paths.add(FUNDING_DIR / symbol_to_fs(_binance_symbol(asset)) / "history.parquet")
+            else:
+                start = experiment.registration_window["start_date"] if registration else experiment.start
+                end = experiment.registration_window["end_date"] if registration else experiment.last_open
+                key = (asset, start, end)
+                if key not in hourly:
+                    hourly[key] = _hourly_series(conn, asset, start, end, tf)
+                if hourly[key]["open_interest"]:
+                    excluded.add("oi")
+            paths.update(spec.path for spec in _available_enrichment_specs(
+                symbol, tf, exclude_streams=excluded, paths_only=True,
+            ))
+        return fingerprint({
+            "plan": experiment.digest, "symbols": symbols, "hourly": sorted(hourly.items()),
+            "data_engine": _data_engine_read_enabled(), "holdout": research_holdout_settings(),
+            "durations": {key: stage_backtest_duration_days(key)
+                          for key in ("quick_screen", "evolution", "optimization", "timeframe_sweep")},
+            "calendar": {key: snapshot.get(key) for key in (
+                "quick_screen", "gauntlet", "walk_forward", "robustness_thresholds",
+            )},
+            "files": [(str(path), _file_version(path)) for path in sorted(paths)],
+        })
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, OverflowError, sqlite3.Error) as exc:
+        raise ValueError("The local registration sources could not be verified.") from exc
+
+
+def verify_registration_sources(conn: sqlite3.Connection, experiment: PairedDesign | None, receipt: dict) -> None:
+    """Repeat the metadata and settlement check inside each registration writer."""
+    if (not experiment or receipt.get("inputs_stamp") != registration_stamp(conn, experiment, receipt["symbols"])):
+        raise ValueError("The declared selection inputs changed during registration. Report the result and stop.")
+
+
+def compare_entry_filter(
+    spec: dict | None, *, target: str, peer: str, timeframe: str, created: str, assigned: dict | None = None,
+) -> dict[str, Any]:
+    from uuid import uuid4
+
+    from forven.agents.context import _current_task_display_id_var
+    from forven.creation_experiment import market_test, verify_receipt
+    from forven.discovery import BTC_REFERENCE, aligned_btc_close
+    from forven.market_data import local_market_replay
+    from forven.strategies.backtest import backtest_strategy
+    from forven.strategy_creation import (
+        begin_challenge, current_challenge, finish_challenge, interrupt_challenge, record_challenge_leg,
+    )
+
+    ref = _current_task_display_id_var.get()
+    challenge = current_challenge(ref)
+    if challenge:
+        challenge.check_request(target, peer, timeframe, created, assigned)
+    inputs = entry_filter_inputs(
+        spec, target=target, peer=peer, timeframe=timeframe, created=created, assigned=assigned,
+    )
+    start, end, step = inputs.start, inputs.end, inputs.step
+    rules, mode, required = inputs.rules, inputs.mode, inputs.required
+    fee, slippage, leverage = inputs.fee, inputs.slippage, inputs.leverage
+    markets = {}
+    frames = {}
+    if challenge:
+        challenge.check_inputs(inputs.manifest())
+        frames, digests = inputs.preflight()
+        attempt = uuid4().hex
+        cached = begin_challenge(ref, challenge, digests, attempt=attempt)
+        if cached is not None:
+            return cached
+
+    index = 0
+
+    def simulate(**kwargs: Any) -> dict:
+        nonlocal index
+        if challenge and (index >= 8 or current_challenge(ref) != challenge):
+            raise ValueError("The original discovery comparison is no longer available.")
+        result = backtest_strategy(**kwargs)
+        if challenge:
+            verify_receipt(challenge, result, index, frames[market])
+            index += 1
+        return result
+
+    def record(scenario: str, variant: str, observation: dict) -> None:
+        record_challenge_leg(ref, challenge, market, scenario, variant, observation, attempt=attempt)
+
+    try:
+        with local_market_replay():
+            reference = inputs.load(BTC_REFERENCE) if not frames and "btc_close" in required else None
+            for market in (target, peer):
+                try:
+                    candles = frames[market] if frames else inputs.load(market)
+                    if reference is not None:
+                        candles = candles.assign(btc_close=aligned_btc_close(reference, candles.index))
+                    markets[market] = market_test(
+                        market, timeframe, rules, mode, created, start=start, end=end, step=step,
+                        fee=fee, slippage=slippage, leverage=leverage, candles=candles,
+                        required=required, simulate=simulate,
+                        **({"record_measurement": record, "separate_open": True} if challenge else {}),
+                    )
+                except ValueError as exc:
+                    markets[market] = {"unavailable": str(exc)}
+                    if challenge:
+                        break
+        report = {
+            "scope": "selection_only", "start": start.isoformat(), "last_open": end.isoformat(),
+            "timeframe": timeframe, "trade_mode": mode, "leverage": leverage, "fee_bps": fee,
+            "slippage_bps": slippage, "markets": markets,
+            **({"mechanism_id": assigned["mechanism_id"], "prototype_params": rules["proposed"]} if assigned else {}),
+            "interpretation": (
+                "Compare the proposed rule with the same rule minus the last entry filter. "
+                "Both slices are research data. Net returns are percentages for each slice. "
+                "Alpha is the annualized intercept after market and trend exposure. "
+                "A positive difference alone can still lose money. No promotion evidence."
+            ),
+        }
+        if challenge:
+            finish_challenge(ref, challenge, report)
+        return report
+    except BaseException as exc:
+        if challenge:
+            interrupt_challenge(ref, challenge, attempt, exc)
+        raise
 
 
 _DEFAULT_REGISTRATION_DAILY_CAP = 120
@@ -274,9 +553,13 @@ def validate_agent_registration(
     and only up to the daily registration cap.
     """
     normalized_agent_id = str(agent_id or "").strip()
+    if experiment_review_active(normalized_agent_id):
+        return "The Skeptic cannot register a strategy."
+    task = get_agent_task(task_display_id)
+    if task.get("mission_comparison"):
+        return "A directed comparison cannot register a strategy. Review the evidence in Missions."
     if not normalized_agent_id or normalized_agent_id == "brain":
         return None
-    task = get_agent_task(task_display_id)
     if str(task.get("status") or "").strip() != "running":
         return (
             "Agent-created strategies must be registered from a running task. "
@@ -323,15 +606,27 @@ REJECTED_CANDIDATE_STATUSES = frozenset({"too_few_trades", "short_history"})
 CANDIDATE_TRADE_CHECK_MAX_SECONDS = 40.0
 
 
+def _configured_min_trades(quick_screen: dict) -> int:
+    return max(1, int(float(quick_screen.get("min_trades") or 0)))
+
+
 def fair_test_min_trades() -> int:
     """Own-timeframe trades a candidate needs before the quick screen can judge it."""
     try:
         from forven.policy import load_pipeline_config
 
         quick_screen = load_pipeline_config().get("quick_screen") or {}
-        return max(1, int(float(quick_screen.get("min_trades") or 0)))
+        return _configured_min_trades(quick_screen)
     except Exception:
         return _FALLBACK_MIN_TRADES
+
+
+def _configured_window_days(quick_screen: dict) -> int | None:
+    from forven.quick_screen_rule import window_ceiling_days
+
+    if str(quick_screen.get("rule") or "strict").strip().lower() != "fair_sample":
+        return None
+    return window_ceiling_days(quick_screen)
 
 
 def fair_sample_window_days() -> float | None:
@@ -347,11 +642,8 @@ def fair_sample_window_days() -> float | None:
         from forven.policy import load_pipeline_config
 
         quick_screen = load_pipeline_config().get("quick_screen") or {}
-        if str(quick_screen.get("rule") or "strict").strip().lower() != "fair_sample":
-            return None
-        from forven.quick_screen_rule import window_ceiling_days
-
-        return float(window_ceiling_days(quick_screen))
+        widest = _configured_window_days(quick_screen)
+        return float(widest) if widest is not None else None
     except Exception:
         return None
 
@@ -362,10 +654,33 @@ def required_candidate_trades(min_trades: int, window_days: float | None) -> int
     The fair-sample rule judges the trade rate: a strategy that would reach
     ``min_trades`` over the quick screen's widest window passes, pro rata.
     """
-    widest = fair_sample_window_days()
+    return _sample_floor(min_trades, window_days, fair_sample_window_days())
+
+
+def _sample_floor(min_trades: int, window_days: float | None, widest: float | None) -> int:
     if widest is None or not window_days or window_days >= widest:
         return min_trades
     return max(1, math.ceil(min_trades * float(window_days) / widest))
+
+
+def declared_trade_sample(window: dict) -> tuple[int, RegistrationSample]:
+    """Read both thresholds from one configuration. Only the registration floor is prorated."""
+    from forven.creation_declaration import RegistrationSample
+    from forven.policy import load_pipeline_config
+
+    try:
+        cfg = load_pipeline_config()["quick_screen"]
+        minimum = _configured_min_trades(cfg)
+        widest = _configured_window_days(cfg)
+        days = _window_days(window)
+        if days is None:
+            raise ValueError
+        return minimum, RegistrationSample(
+            rule="strict" if widest is None else "fair_sample", max_window_days=widest,
+            required_trades=_sample_floor(minimum, days, widest),
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
+        raise ValueError("The registration sample policy could not be verified.") from exc
 
 
 def min_feed_coverage_pct() -> float:
@@ -379,11 +694,12 @@ def min_feed_coverage_pct() -> float:
         return _DEFAULT_MIN_FEED_COVERAGE_PCT
 
 
-def _effective_trades(metrics: dict) -> int | None:
+def _effective_trades(metrics: dict, sample: RegistrationSample | None = None) -> int | None:
     """Count trades as the quick screen does. A missing measurement cannot establish zero trades."""
     from forven import quick_screen_rule
 
-    count = (quick_screen_rule.whole_window_trades(metrics) if fair_sample_window_days() is not None
+    whole = sample.rule == "fair_sample" if sample else fair_sample_window_days() is not None
+    count = (quick_screen_rule.whole_window_trades(metrics) if whole
              else quick_screen_rule.largest_sample_trades(metrics))
     return int(count) if count is not None and math.isfinite(count) else None
 
@@ -435,6 +751,35 @@ def quick_screen_preview(metrics: object) -> tuple[str, list[str]]:
     return ", ".join(parts), failures
 
 
+def check_declared_trades(
+    experiment: PairedDesign, frame: pd.DataFrame,
+) -> tuple[dict, CandidateTradeCheck]:
+    """Run the ordinary trade check before any scanner can discover the candidate."""
+    from copy import deepcopy
+
+    from forven.creation_experiment import verify_receipt
+    from forven.market_data import local_market_replay
+    from forven.strategies.backtest import backtest_strategy
+    from forven.work_budget import work_budget
+
+    with work_budget(time.monotonic() + CANDIDATE_TRADE_CHECK_MAX_SECONDS), local_market_replay():
+        result = backtest_strategy(
+            strategy_id="entry-filter-registration", asset=experiment.market, strategy_type="rule_engine",
+            params=deepcopy(experiment.params), candles_df=frame.copy(), as_of=experiment.as_of,
+            timeframe=experiment.timeframe, leverage=1., trade_mode="both", fee_bps=experiment.fee_bps,
+            slippage_bps=experiment.slippage_bps, initial_capital=experiment.initial_capital, offline_example=True,
+            persist_legacy_run=False, regime_gate=False, sync_strategy_state=False, **experiment.registration_window,
+        )
+        verify_receipt(experiment, result, 8, frame)
+        # The certified built-in has no custom module or source_ref. All required
+        # feeds were checked over the entire registration window during preflight.
+        check = _assess_candidate(
+            {"source_ref": None}, experiment.market, experiment.timeframe, experiment.minimum_trades, result,
+            sample=experiment.registration_sample,
+        )
+        return result, check
+
+
 def check_candidate_trades(strategy_id: str, *, budget_seconds: float = CANDIDATE_TRADE_CHECK_MAX_SECONDS) -> CandidateTradeCheck:
     """Backtest a just-registered candidate on its own market and timeframe.
 
@@ -442,12 +787,16 @@ def check_candidate_trades(strategy_id: str, *, budget_seconds: float = CANDIDAT
     the earliest eligible confirmation period. The actual quick screen
     runs its own sweep and may use a later interval on the chosen market.
     """
+    from forven.agents.context import _current_task_display_id_var
     from forven.evolution import _normalize_timeframe
     from forven.strategies.backtest import backtest_strategy, resolve_leverage
     from forven.strategies.registry import resolve_runtime_type
+    from forven.strategy_creation import challenge_tool_scope
     from forven.work_budget import WorkDeadlineExceeded, work_budget
 
     with get_db() as conn:
+        if (ref := _current_task_display_id_var.get()) and challenge_tool_scope(conn, ref):
+            return CandidateTradeCheck("unavailable", detail="The predeclared trade check cannot be repeated.")
         row = conn.execute(
             "SELECT id, type, runtime_type, symbol, timeframe, params, stage, source_ref, created_at "
             "FROM strategies WHERE id = ?",
@@ -502,16 +851,34 @@ def check_candidate_trades(strategy_id: str, *, budget_seconds: float = CANDIDAT
         log.warning("candidate trade check failed for %s: %s", strategy_id, exc)
         return CandidateTradeCheck("unavailable", min_trades=min_trades, symbol=symbol, timeframe=timeframe,
                                    detail=str(exc)[:300])
+    return _assess_candidate(row, symbol, timeframe, min_trades, result)
+
+
+def _assess_candidate(
+    row: dict | sqlite3.Row, symbol: str, timeframe: str, min_trades: int, result: dict,
+    *, sample: RegistrationSample | None = None,
+) -> CandidateTradeCheck:
     if not isinstance(result, dict) or result.get("error"):
         detail = str(result.get("error") if isinstance(result, dict) else "no result")[:300]
         return CandidateTradeCheck("unavailable", min_trades=min_trades, symbol=symbol, timeframe=timeframe,
                                    detail=detail)
     metrics = result.get("metrics") if isinstance(result.get("metrics"), dict) else {}
-    trades = _effective_trades(metrics)
+    if sample:
+        from forven.creation_declaration import is_marked_open
+
+        # Only the two verified ledgers supply this floor. The ordinary
+        # strict/fair-sample aggregation still selects the largest slice or sum.
+        counts = {
+            name: {"total_trades": sum(not is_marked_open(t) for t in result[ledger])}
+            for name, ledger in (("in_sample", "is_trades"), ("out_of_sample", "trades"))
+        }
+        trades = _effective_trades(counts, sample)
+    else:
+        trades = _effective_trades(metrics)
     if trades is None:
         return CandidateTradeCheck("unavailable", min_trades=min_trades, symbol=symbol, timeframe=timeframe,
                                    detail="registration preview did not measure a valid trade count")
-    min_trades = required_candidate_trades(min_trades, _window_days(result))
+    min_trades = sample.required_trades if sample else required_candidate_trades(min_trades, _window_days(result))
     short_feeds = _short_history_feeds(row, symbol, timeframe, result)
     if short_feeds:
         status = "short_history"
@@ -642,21 +1009,20 @@ def no_signal_attempts_error(task_display_id: str | None) -> str | None:
     )
 
 
-def _record_no_signal_attempt(task_display_id: str) -> int:
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT input_data FROM agent_tasks WHERE display_id = ?", (task_display_id,)
-        ).fetchone()
-        payload = _parse_json_object(row["input_data"]) if row else {}
-        try:
-            used = max(0, int(payload.get(_NO_SIGNAL_ATTEMPTS_KEY) or 0)) + 1
-        except (TypeError, ValueError):
-            used = 1
-        payload[_NO_SIGNAL_ATTEMPTS_KEY] = used
-        conn.execute(
-            "UPDATE agent_tasks SET input_data = ? WHERE display_id = ?",
-            (json.dumps(payload), task_display_id),
-        )
+def _record_no_signal_attempt(conn: sqlite3.Connection, task_display_id: str) -> int:
+    row = conn.execute(
+        "SELECT input_data FROM agent_tasks WHERE display_id = ?", (task_display_id,)
+    ).fetchone()
+    payload = _parse_json_object(row["input_data"]) if row else {}
+    try:
+        used = max(0, int(payload.get(_NO_SIGNAL_ATTEMPTS_KEY) or 0)) + 1
+    except (TypeError, ValueError):
+        used = 1
+    payload[_NO_SIGNAL_ATTEMPTS_KEY] = used
+    conn.execute(
+        "UPDATE agent_tasks SET input_data = ? WHERE display_id = ?",
+        (json.dumps(payload), task_display_id),
+    )
     return used
 
 
@@ -691,10 +1057,12 @@ def withdraw_no_signal_candidate(strategy_id: str, check: CandidateTradeCheck, t
     instead (``reject_unfit_candidate``).
     """
     display_id = str(task_display_id or "").strip()
-    with get_db() as conn:
+    # Use the same writer reservation as claim_next_step. A queued check
+    # cannot start between the busy check and the cascading delete.
+    with get_db_immediate() as conn:
         busy = conn.execute(
             "SELECT 1 FROM gauntlet_steps st JOIN gauntlet_workflows w ON w.id = st.workflow_id "
-            "WHERE w.strategy_id = ? AND st.status = 'running' LIMIT 1",
+            "WHERE w.strategy_id = ? AND (st.status = 'running' OR st.attempt_count > 0) LIMIT 1",
             (strategy_id,),
         ).fetchone()
         row = conn.execute(
@@ -704,6 +1072,18 @@ def withdraw_no_signal_candidate(strategy_id: str, check: CandidateTradeCheck, t
             withdraw = False
         else:
             withdraw = True
+            used = _record_no_signal_attempt(conn, display_id) if display_id else 0
+            if display_id:
+                # The scheduler may have selected a pending workflow. Record
+                # its exact ID in the same commit that removes the candidate.
+                conn.execute(
+                    """INSERT INTO task_audit_log(task_id,tool_name,input_json,output_summary)
+                       SELECT ?, 'withdraw_no_signal_candidate',
+                              json_object('workflow_id',id,'strategy_id',strategy_id,'trades',?,'minimum',?),
+                              'Withdrew candidate before validation started'
+                       FROM gauntlet_workflows WHERE strategy_id=?""",
+                    (display_id, check.trades, check.min_trades, strategy_id),
+                )
             conn.execute(
                 "UPDATE agent_tasks SET strategy_id = NULL WHERE strategy_id = ?", (strategy_id,)
             )
@@ -711,7 +1091,6 @@ def withdraw_no_signal_candidate(strategy_id: str, check: CandidateTradeCheck, t
     if not withdraw:
         return reject_unfit_candidate(strategy_id, check, task_display_id)
     _remove_imported_module(row["runtime_type"])
-    used = _record_no_signal_attempt(display_id) if display_id else 0
     left = max(0, MAX_NO_SIGNAL_ATTEMPTS - used)
     log.info("withdrew no-signal candidate %s (%d trades, needs %d)", strategy_id, check.trades, check.min_trades)
     next_step = (

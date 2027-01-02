@@ -136,7 +136,10 @@ def test_strict_reject_fails_closed_without_gauntlet_artifacts(forven_db):
 
 # --- lean paper gate: strict failures do NOT block ->paper -----------------
 
-def test_paper_gate_allows_strategy_that_fails_strict_live(forven_db):
+def test_paper_gate_allows_strategy_that_fails_strict_live(forven_db, monkeypatch):
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     # Disable structural readiness gates so we isolate the robustness logic.
     kv_set("forven:pipeline:settings", {
         "gate_multi_tf_sweep_enabled": False,
@@ -155,11 +158,15 @@ def test_paper_gate_allows_strategy_that_fails_strict_live(forven_db):
     })
     # Optimization artifact must precede the robustness results (ordering gate).
     _insert_result(sid, "optimization", {"status": "succeeded"})
-    # All robustness verdicts PASS (so robustness score = 3/3), but the strict
+    # All robustness verdicts PASS (so robustness score = 4/4), but the strict
     # dimensions are bad: high WFA degradation, low cost-stressed Sharpe, regimes <50%.
     _insert_result(sid, "walk_forward", _wf(passing=True, degradation=0.55))
     _insert_result(sid, "param_jitter", {"verdict": "PASS", "n_iterations": 30, "pct_positive_sharpe": 82.0, "pass_rate": 0.7})
-    _insert_result(sid, "cost_stress", {"verdict": "PASS", "degradation_pct": 20.0, "stressed": {"sharpe": 0.05}})
+    _insert_result(sid, "cost_stress", {
+        "verdict": "PASS", "degradation_pct": 20.0,
+        "original": {"sharpe": 0.0625, "total_trades": 40},
+        "stressed": {"sharpe": 0.05, "total_trades": 40},
+    })
     _insert_result(sid, "regime_split", {"verdict": "PASS", "n_regimes": 3, "profitable_regime_share": 0.33})
     _insert_result(sid, "monte_carlo", {"verdict": "PASS", "n_simulations": 1000, "n_trades": 40, "percentile_score": 0.4, "drawdown_distribution": {"p95": 15.0}, "max_dd_p95_ratio": 0.15})
 

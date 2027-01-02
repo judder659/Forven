@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { mount, unmount } from 'svelte';
+import { ApiError } from '$lib/api/core';
 
 const apiMock = vi.hoisted(() => ({
 	getCriticalHealthAlerts: vi.fn(),
@@ -20,6 +21,7 @@ afterEach(() => {
 	target?.remove();
 	apiMock.getCriticalHealthAlerts.mockReset();
 	localStorage.clear();
+	vi.useRealTimers();
 });
 
 async function flush(): Promise<void> {
@@ -107,16 +109,23 @@ describe('CriticalAlertsBanner', () => {
 		expect(target.querySelector('[data-testid="critical-alerts-list"]')).toBeNull();
 	});
 
-	it('omits the expand toggle for a single alert', async () => {
+	it('expands one alert for its timestamp, response and diagnostics link', async () => {
 		apiMock.getCriticalHealthAlerts.mockResolvedValue({
-			alerts: [alert('scheduler', 'Scheduler heartbeat lost')],
+			alerts: [{ ...alert('scheduler', 'Scheduler heartbeat lost'), action_taken: 'Scheduler restart requested' }],
 			count: 1,
 		});
 		mountBanner();
 		await flush();
 
 		expect(target.querySelector('[data-testid="critical-alerts-banner"]')).toBeTruthy();
-		expect(target.querySelector('[data-testid="critical-alerts-toggle"]')).toBeNull();
+		const toggle = target.querySelector<HTMLButtonElement>('[data-testid="critical-alerts-toggle"]')!;
+		expect(toggle.textContent).toContain('Details');
+		toggle.click();
+		await flush();
+		expect(toggle.getAttribute('aria-expanded')).toBe('true');
+		expect(target.querySelector('time')?.dateTime).toBe('2026-06-10T00:00:00+00:00');
+		expect(target.textContent).toContain('Scheduler restart requested');
+		expect(target.querySelector('a')?.getAttribute('href')).toBe('/diagnostics');
 	});
 
 	it('dismiss removes the banner until a new alert arrives', async () => {
@@ -150,5 +159,22 @@ describe('CriticalAlertsBanner', () => {
 		expect(
 			target.querySelector('[data-testid="critical-alerts-count"]')?.textContent,
 		).toContain('1 alert');
+	});
+
+	it('labels unverified alerts during a failed read and clears them on auth loss', async () => {
+		vi.useFakeTimers();
+		const message = 'Protective reconciliation pending for BTC';
+		apiMock.getCriticalHealthAlerts.mockResolvedValueOnce({ alerts: [alert('exchange', message)], count: 1 })
+			.mockRejectedValueOnce(new Error('Offline'))
+			.mockRejectedValueOnce(new ApiError(401, 'Invalid or missing API key'));
+		mountBanner();
+		await vi.advanceTimersByTimeAsync(0);
+		expect(target.textContent).toContain(message);
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(target.textContent).toContain(message);
+		expect(target.textContent).toContain('Current status unavailable');
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(apiMock.getCriticalHealthAlerts).toHaveBeenCalledTimes(3);
+		expect(target.querySelector('[data-testid="critical-alerts-banner"]')).toBeNull();
 	});
 });

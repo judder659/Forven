@@ -68,6 +68,36 @@ _budget_cache_lock = threading.Lock()
 _budget_cache: tuple[float, int] = (0.0, 0)
 
 
+def watch_pool_parent() -> None:
+    """Exit this worker if its owner stops without joining the process pool.
+
+    The runtime has a bounded shutdown. An idle executor worker can otherwise
+    keep waiting on its own copy of the work queue after the runtime exits.
+    Use the inherited parent sentinel, which also handles crashes and PID reuse.
+    """
+    from multiprocessing import parent_process
+
+    parent = parent_process()
+    if parent is None:
+        return
+
+    def exit_on_parent_death() -> None:
+        parent.join()
+        # The pool owner is gone. There is nobody to receive a result, and
+        # normal multiprocessing cleanup can itself wait on the dead owner.
+        os._exit(1)
+
+    threading.Thread(target=exit_on_parent_death, name="research-parent-watch", daemon=True).start()
+
+
+def init_research_worker() -> None:
+    """Initialize a spawned calculation worker, before it receives any work."""
+    from forven.cpu_priority import lower_process_priority
+
+    watch_pool_parent()
+    lower_process_priority("gauntlet")
+
+
 def _runtime_int_setting(key: str, default: int, lo: int, hi: int) -> int:
     """Read a bounded int from the runtime settings KV; `default` on any miss."""
     try:

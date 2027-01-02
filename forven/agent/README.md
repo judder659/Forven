@@ -4,6 +4,10 @@ Drive the running Forven backend from **any AI harness** — Claude Code, Codex,
 Tauri-embedded agent, a sidecar, CI, or a plain script — over Forven's HTTP API.
 No MCP required.
 
+## Research decisions
+
+The [isolated research pilot](../../docs/agent-research/phase-4-pilot.md) uses separate operator controls. The HTTP harness does not grant unattended work or approve proposals. A pending comparison or validation workflow is still awaiting evidence. Follow the original mission and task IDs after interruption. Do not submit another candidate to recover a missing response.
+
 ## Connecting to Forven 1.0.0
 
 The Forven MCP server (`forven.mcp_server`) is a thin **stdio wrapper** over the

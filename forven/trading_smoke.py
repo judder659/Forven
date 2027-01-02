@@ -403,16 +403,13 @@ def _run_active_order_smoke(
     # and the endpoint can never disagree.
     requested_testnet = bool(testnet)
     testnet = resolve_effective_testnet(requested_testnet)
-    if not testnet and not allow_mainnet:
+    if not testnet:
+        # An active smoke has no strategy, stop or approved account reservation.
+        # Keep read-only diagnostics and the testnet harness available.
         return _make_check(
-            "execution",
-            "fail",
-            "Active trading smoke is blocked on mainnet",
-            {
-                "testnet": bool(testnet),
-                "requested_testnet": requested_testnet,
-                "allow_mainnet": bool(allow_mainnet),
-            },
+            "execution", "fail", "Active trading smoke is blocked on mainnet",
+            {"testnet": False, "requested_testnet": requested_testnet,
+             "allow_mainnet": bool(allow_mainnet), "reason": "unreserved_diagnostic"},
         )
 
     normalized_direction = str(direction or "long").strip().lower()

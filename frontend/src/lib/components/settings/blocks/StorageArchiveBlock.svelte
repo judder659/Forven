@@ -7,7 +7,7 @@
 	import ConfirmDialog, { type ConfirmDialogSpec } from '$lib/components/ConfirmDialog.svelte';
 	import { formatBytes, formatCount } from '$lib/components/data-manager/format';
 	import {
-		archiveChanged, folderIssue, NEW_ARCHIVE, operatorAccessDenied, previewReady, requiresFolderTest, settingsIssue,
+		archiveChanged, directBackups, folderIssue, NEW_ARCHIVE, operatorAccessDenied, previewReady, requiresFolderTest, settingsIssue,
 		STORAGE_GUARD, storageConfirmation, storageFailure, validStatus,
 		type ArchiveConfirmation, type StorageAction, type StorageGuard,
 	} from '$lib/settings/storage';
@@ -34,7 +34,9 @@
 	$: saved = status?.archive ?? null;
 	$: usage = status?.usage;
 	$: job = status?.job ?? null;
-	$: running = job?.state === 'running';
+	$: direct = status?.backup_route === 'direct';
+	$: backup = status?.database_backup;
+	$: running = job?.state === 'running' || backup?.state === 'running';
 	$: lowDisk = usage?.free_bytes != null && usage.required_bytes != null && usage.free_bytes < usage.required_bytes;
 	$: connecting = !saved || draft.directory !== saved.directory;
 	$: dirty = archiveChanged(draft, saved) || !!phrase || !!repeated;
@@ -48,7 +50,7 @@
 	$: notifyGuard?.({ dirty, saving: writing || !!confirmation });
 	$: locked = !!confirmation || running || stale || (!!busy && busy !== 'poll');
 	$: removalHeld = saved?.remove_local && (configuredTestFailed || saved.directory === sameDrive);
-	$: canRun = !!saved && !dirty && !busy && !stale && !removalHeld && previewReady(job);
+	$: canRun = !!saved && !running && !dirty && !busy && !stale && !removalHeld && previewReady(job);
 
 	function forgetTest(): void {
 		folder = null;
@@ -70,7 +72,8 @@
 
 	function scheduleRead(): void {
 		clearTimeout(poll);
-		if (!lifetime.signal.aborted && !stale && !confirmation && (status?.usage.scanning || status?.job?.state === 'running')) {
+		if (!lifetime.signal.aborted && !stale && !confirmation
+			&& (status?.usage.scanning || status?.job?.state === 'running' || status?.database_backup?.state === 'running')) {
 			poll = setTimeout(() => void request('poll'), 2500);
 		}
 	}
@@ -251,7 +254,11 @@
 			{/if}
 			{#if usage.required_bytes != null}
 				<p class="text-xs" class:text-sc-ink3={!lowDisk} role={lowDisk ? 'alert' : undefined}>
-					{lowDisk ? 'Low disk space. Free space before the next backup.' : 'Space needed for the next backup'}
+					{#if direct}
+						{lowDisk ? 'Low disk space. Free space for the database write log.' : 'Local reserve for the database write log ·'}
+					{:else}
+						{lowDisk ? 'Low disk space. Free space before the next backup.' : 'Space needed for the next backup'}
+					{/if}
 					{formatBytes(usage.required_bytes)}{lowDisk ? ' required.' : '.'}
 				</p>
 			{/if}
@@ -261,9 +268,38 @@
 			<div class="flex flex-wrap items-center justify-between gap-2">
 				<h3 class="text-sm font-semibold text-sc-ink">Encrypted archive</h3>
 				<span class="rounded-full border border-sc-line2 bg-sc-panel2 px-2 py-1 text-xs">
-					{!saved ? 'Not connected' : saved.automatic ? 'After scheduled backups' : 'Manual only'}
+					{!saved ? 'Not connected' : direct ? 'Direct to archive' : saved.automatic ? 'After scheduled backups' : 'Manual only'}
 				</span>
 			</div>
+			{#if direct}
+				<section class="grid min-w-0 gap-2 rounded-md border border-sc-line bg-sc-panel2 p-3 text-xs"
+					aria-label="Database backup status" aria-live="polite">
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<h4 class="font-medium text-sc-ink">Scheduled and pre-upgrade backups</h4>
+						<span class:text-emerald-400={backup?.state === 'verified'} class:text-amber-400={backup?.state === 'error'}>
+							{backup?.state === 'verified' ? 'Verified' : backup?.state === 'error' ? 'Failed'
+								: backup?.state === 'running' ? 'In progress' : 'Awaiting first backup'}
+						</span>
+					</div>
+					<p>Forven encrypts each snapshot on this machine and verifies it on the archive drive.
+						No local snapshot or cache is created. If the drive is unavailable, the backup fails and upgrades pause.</p>
+					{#if backup?.state === 'error' || backup?.state === 'running'}
+						<p role={backup.state === 'error' ? 'alert' : 'status'}>
+							{backup.reason === 'scheduled' ? 'Scheduled backup' : 'Pre-upgrade backup'} · {backup.message}
+						</p>
+					{/if}
+					{#if backup?.verified_at}
+						<p>Last verified <time datetime={backup.verified_at}>{new Date(backup.verified_at).toLocaleString()}</time>
+							{#if backup.stored_bytes != null} · {formatBytes(backup.stored_bytes)} on the archive drive{/if}
+						</p>
+						{#if backup.file}<code class="break-all text-sc-ink3">{backup.file}</code>{/if}
+					{:else}
+						<p class="text-sc-ink3">No verified direct backup recorded for these settings.</p>
+					{/if}
+				</section>
+			{:else if saved && directBackups(saved)}
+				<p role="alert">This server has not confirmed direct backups. Check its version before relying on remote storage.</p>
+			{/if}
 			<fieldset class="grid min-w-0 gap-3 disabled:opacity-70" disabled={locked}>
 				<legend class="sr-only">Archive settings</legend>
 				<label for="archive-folder" class="font-medium text-sc-ink">Archive folder</label>
@@ -336,7 +372,7 @@
 						</p>
 						<label class="flex items-start gap-2">
 							<input class="mt-0.5" type="checkbox" bind:checked={draft.automatic} />
-							Run automatically after scheduled backups, without a manual preview
+							Run automatically on the backup schedule, without a manual preview
 						</label>
 						<label class="flex items-start gap-2">
 							<input class="mt-0.5" type="checkbox" bind:checked={draft.remove_local} disabled={copyOnly && !draft.remove_local} />
@@ -344,8 +380,14 @@
 						</label>
 						{#if draft.remove_local}
 							<p class="rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-xs">
-								Forven reads back each compressed, encrypted copy and checks its hash before removal.
-								The latest scheduled backup stays local as a verified encrypted copy. All other backup types stay local.
+								{#if directBackups(draft)}
+									Scheduled and pre-upgrade snapshots go straight to the archive. Keep the drive connected and
+									store the recovery passphrase separately. Existing local backups stay in place until you review a manual transfer.
+								{:else if draft.backups}
+									Manual transfers keep the latest scheduled backup locally as a verified encrypted copy.
+									Other backup types stay local.
+								{/if}
+								{#if draft.results}Eligible results are removed locally only after read-back verification.{/if}
 							</p>
 						{/if}
 					</div>

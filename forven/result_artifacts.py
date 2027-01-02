@@ -15,6 +15,7 @@ import re
 import sqlite3
 import stat
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -136,6 +137,8 @@ def open_result_file(path: str, flags: int) -> int:
     if not safe_directory(candidate.parent):
         raise OSError("Invalid result directory")
     expected = candidate.lstat()
+    if stat.S_ISREG(expected.st_mode) and expected.st_nlink == 0:
+        raise FileReplacedDuringOpen("Result changed while it was being opened")
     if not _single_file(expected):
         raise OSError("Refusing to read a linked or non-file result artifact")
     fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
@@ -191,6 +194,35 @@ MAX_MOVES = 128
 _MAX_COMPRESSION_BYTES = 256 * 1024**2
 _TERMINAL = {"", "completed", "succeeded", "success", "done", "failed", "cancelled", "canceled", "error"}
 _ARCHIVED = {"archived", "rejected"}
+_LAST_OWNERSHIP_SCAN = threading.local()
+
+
+@dataclass(frozen=True, slots=True)
+class OwnershipWatermark:
+    """Cheap pre-scan snapshot used to reverify a small batch on a busy DB."""
+
+    data_version: int
+    tables: frozenset[str]
+    max_rowids: dict[str, int]
+
+
+def capture_ownership_watermark(conn: sqlite3.Connection) -> OwnershipWatermark:
+    """Capture data_version and table high-water marks outside the write lock."""
+    data_version = conn.execute("PRAGMA data_version").fetchone()[0]
+    tables = frozenset(row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"))
+    max_rowids: dict[str, int] = {}
+    for table in (
+        "backtest_results",
+        "backtest_runs",
+        "backtest_result_trash",
+        "gauntlet_artifacts",
+        "gauntlet_steps",
+    ):
+        if table in tables:
+            max_rowids[table] = int(
+                conn.execute(f"SELECT COALESCE(MAX(rowid), 0) FROM {table}").fetchone()[0] or 0
+            )
+    return OwnershipWatermark(data_version=data_version, tables=tables, max_rowids=max_rowids)
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,10 +378,11 @@ def _ownership(
     """Protect every alias of a protected result, including colliding sanitized IDs."""
     referenced, busy = pending_references(conn, include_history=True)
     owners = dict.fromkeys(keys & referenced, "protected")
+    key_rowids: dict[str, set[int]] = {}
     incomplete = False
     rows = conn.execute(
         """
-        SELECT r.result_id, r.result_type, s.status, s.stage, r.strategy_id,
+        SELECT r.rowid, r.result_id, r.result_type, s.status, s.stage, r.strategy_id,
                r.deleted_at IS NOT NULL OR t.result_id IS NOT NULL,
                CASE WHEN json_valid(r.config_json) THEN json_extract(r.config_json,'$.job_id') END,
                CASE WHEN json_valid(r.config_json) THEN
@@ -364,7 +397,7 @@ def _ownership(
           LEFT JOIN backtest_result_trash t ON t.result_id=r.result_id
         """, (created_before is not None,),
     )
-    for rid, kind, status, stage, strategy, trashed, job, config_status, metric_status, created in rows:
+    for rowid, rid, kind, status, stage, strategy, trashed, job, config_status, metric_status, created in rows:
         if config_status is None:
             incomplete = True
         aliases = {v.casefold() for v in _candidate_ids(rid, job, kind)}
@@ -387,6 +420,7 @@ def _ownership(
                 and str(metric_status).strip().lower() in completed
             )
         for key in matches:
+            key_rowids.setdefault(key, set()).add(int(rowid))
             if key in owners or not can_move:
                 owners[key] = "protected"
             else:
@@ -395,7 +429,205 @@ def _ownership(
         # Corrupt configuration may have hidden an otherwise unreferenced job.
         for key in keys - owners.keys():
             owners[key] = "protected"
+    _LAST_OWNERSHIP_SCAN.conn_id = id(conn)
+    _LAST_OWNERSHIP_SCAN.key_rowids = key_rowids
     return owners
+
+
+def reverify_eligible_keys(
+    conn: sqlite3.Connection,
+    watermark: OwnershipWatermark,
+    candidate_keys: set[str],
+    *,
+    expected_owners: dict[str, str] | None = None,
+    created_before: float | None = None,
+    expected_markers: dict[str, str | None] | None = None,
+) -> set[str]:
+    """Reverify a bounded batch inside BEGIN IMMEDIATE when unrelated writes bumped data_version.
+
+    Returns the subset of ``candidate_keys`` confirmed still safe to retire.
+    """
+    if not candidate_keys:
+        return set()
+    if conn.execute("PRAGMA data_version").fetchone()[0] == watermark.data_version:
+        return set(candidate_keys)
+    if getattr(_LAST_OWNERSHIP_SCAN, "conn_id", None) != id(conn):
+        return set()
+    key_rowids: dict[str, set[int]] = getattr(_LAST_OWNERSHIP_SCAN, "key_rowids", {})
+
+    referenced: set[str] = set()
+    busy: set[str] = set()
+
+    def protect(value: object) -> None:
+        if value:
+            referenced.add(safe_result_artifact_key(value).casefold())
+
+    def inspect(value: object) -> None:
+        if isinstance(value, list):
+            for item in value:
+                inspect(item)
+        if not isinstance(value, dict):
+            return
+        for key, item in value.items():
+            if key in {"result_id", "backtest_id", "pinned_backtest_id", "job_id"}:
+                protect(item)
+                if key == "job_id" and item:
+                    for prefix in ("bt", "opt", "wf", "gs"):
+                        protect(f"{prefix}_{item}")
+            elif key == "strategy_id" and isinstance(item, str):
+                busy.add(item)
+            elif isinstance(item, (dict, list)):
+                inspect(item)
+
+    for (value,) in conn.execute("SELECT pinned_backtest_id FROM strategies WHERE pinned_backtest_id IS NOT NULL"):
+        protect(value)
+    if "backtest_runs" in watermark.tables:
+        for (value,) in conn.execute(
+            "SELECT run_id FROM backtest_runs WHERE rowid > ?",
+            (watermark.max_rowids.get("backtest_runs", 0),),
+        ):
+            protect(value)
+    if "backtest_result_trash" in watermark.tables:
+        for (value,) in conn.execute(
+            """SELECT t.result_id FROM backtest_result_trash t
+               LEFT JOIN backtest_results r ON r.result_id=t.result_id
+               WHERE t.rowid > ? AND r.result_id IS NULL""",
+            (watermark.max_rowids.get("backtest_result_trash", 0),),
+        ):
+            protect(value)
+    if "gauntlet_artifacts" in watermark.tables:
+        for (value,) in conn.execute(
+            "SELECT result_id FROM gauntlet_artifacts WHERE rowid > ? AND result_id IS NOT NULL",
+            (watermark.max_rowids.get("gauntlet_artifacts", 0),),
+        ):
+            protect(value)
+    if "gauntlet_steps" in watermark.tables:
+        for rid, in_json, out_json, step_status in conn.execute(
+            "SELECT result_id, input_json, output_json, status FROM gauntlet_steps WHERE rowid > ?",
+            (watermark.max_rowids.get("gauntlet_steps", 0),),
+        ):
+            protect(rid)
+            if step_status not in {"passed", "failed_gate", "skipped", "cancelled"}:
+                for raw in (in_json, out_json):
+                    if raw:
+                        try:
+                            inspect(json.loads(raw))
+                        except (TypeError, ValueError):
+                            continue
+    if "gauntlet_workflows" in watermark.tables:
+        busy.update(row[0] for row in conn.execute(
+            """SELECT strategy_id FROM gauntlet_workflows
+               WHERE status NOT IN ('passed','failed_gate','cancelled')"""
+        ))
+    for sql in (
+        "SELECT NULL, payload FROM tasks WHERE status NOT IN ('done','completed','succeeded','cancelled','rejected')",
+        """SELECT strategy_id, input_data FROM agent_tasks
+           WHERE status NOT IN ('done','completed','succeeded','cancelled','rejected')""",
+        "SELECT target_id, payload FROM approvals WHERE status IN ('pending_approval','pending')",
+    ):
+        for strategy, raw in conn.execute(sql):
+            if strategy:
+                busy.add(strategy)
+                protect(strategy)
+            if raw:
+                try:
+                    inspect(json.loads(raw))
+                except (TypeError, ValueError):
+                    continue
+
+    # Re-evaluate only the previously matched backtest_results rows plus any
+    # newly inserted rows since the pre-scan watermark.
+    matched_ids = sorted({rid for k in candidate_keys for rid in key_rowids.get(k, ())})
+    max_bt = watermark.max_rowids.get("backtest_results", 0)
+    params: list[object] = [created_before is not None]
+    if matched_ids:
+        placeholders = ",".join("?" * len(matched_ids))
+        where_clause = f"r.rowid IN ({placeholders}) OR r.rowid > ?"
+        params.extend(matched_ids)
+        params.append(max_bt)
+    else:
+        where_clause = "r.rowid > ?"
+        params.append(max_bt)
+
+    rechecked_owners: dict[str, str] = dict.fromkeys(candidate_keys & referenced, "protected")
+    incomplete_new = False
+    rows = conn.execute(
+        f"""
+        SELECT r.rowid, r.result_id, r.result_type, s.status, s.stage, r.strategy_id,
+               r.deleted_at IS NOT NULL OR t.result_id IS NOT NULL,
+               CASE WHEN json_valid(r.config_json) THEN json_extract(r.config_json,'$.job_id') END,
+               CASE WHEN json_valid(r.config_json) THEN
+                   CASE WHEN json_type(r.config_json)='object'
+                   THEN coalesce(json_extract(r.config_json,'$.status'),'') END END,
+               CASE WHEN s.status IN ('archived','rejected') THEN
+                   CASE WHEN json_valid(r.metrics_json) THEN
+                       CASE WHEN json_type(r.metrics_json)='object'
+                       THEN coalesce(json_extract(r.metrics_json,'$.status'),'') END END END,
+               CASE WHEN ? THEN CAST(strftime('%s',r.created_at) AS INTEGER) END
+          FROM backtest_results r LEFT JOIN strategies s ON r.strategy_id=s.id
+          LEFT JOIN backtest_result_trash t ON t.result_id=r.result_id
+         WHERE {where_clause}
+        """,
+        params,
+    )
+    for rowid, rid, kind, status, stage, strategy, trashed, job, config_status, metric_status, created in rows:
+        if config_status is None:
+            incomplete_new = True
+        aliases = {v.casefold() for v in _candidate_ids(rid, job, kind)}
+        if candidate_keys.isdisjoint(aliases):
+            continue
+        matches = candidate_keys & aliases
+        can_move = (
+            archived_result(kind, status, stage)
+            and strategy not in busy and aliases.isdisjoint(referenced)
+            and config_status is not None and str(config_status).strip().lower() in _TERMINAL
+            and metric_status is not None and str(metric_status).strip().lower() in _TERMINAL
+        )
+        if created_before is not None:
+            completed = {"", "completed", "succeeded", "success", "done"}
+            can_move = (
+                can_move and created is not None and 0 < created <= created_before
+                and str(config_status).strip().lower() in completed
+                and str(metric_status).strip().lower() in completed
+            )
+        for key in matches:
+            if key in rechecked_owners or not can_move:
+                rechecked_owners[key] = "protected"
+            else:
+                rechecked_owners[key] = "trash" if trashed else "archive"
+    if incomplete_new:
+        for key in candidate_keys - rechecked_owners.keys():
+            rechecked_owners[key] = "protected"
+
+    if expected_markers:
+        marker_keys = list(expected_markers.keys())
+        ph = ",".join("?" * len(marker_keys))
+        live_markers = dict(conn.execute(f"SELECT key, value FROM kv WHERE key IN ({ph})", marker_keys))
+        for mkey, expected_val in expected_markers.items():
+            if live_markers.get(mkey) != expected_val:
+                return set()
+
+    still_valid: set[str] = set()
+    for key in candidate_keys:
+        if key in referenced:
+            continue
+        new_owner = rechecked_owners.get(key)
+        if new_owner == "protected":
+            continue
+        if expected_owners is not None:
+            prior = expected_owners.get(key)
+            if prior in {"archive", "trash"}:
+                if new_owner not in {"archive", "trash"}:
+                    continue
+            elif prior is None:
+                # Orphan/expired file must still have no newly attached row.
+                if new_owner is not None:
+                    continue
+        else:
+            if new_owner not in {"archive", "trash"}:
+                continue
+        still_valid.add(key)
+    return still_valid
 
 
 def _plan(
@@ -473,7 +705,7 @@ def quarantine_expired(
     files, ledgers, total = _inventory(directory, minimum_age)
     if not files:
         return []
-    version = conn.execute("PRAGMA data_version").fetchone()[0]
+    watermark = capture_ownership_watermark(conn)
     owners = _ownership(conn, {file.key for file in files})
     # Expired local rows can no longer be looked up by job ID. The same
     # hashed marker that hides file-only fallback lets an interrupted sweep
@@ -496,9 +728,18 @@ def quarantine_expired(
     )
     if not plan:
         return []
+    plan_keys = {file.key for file in plan}
+    plan_markers: dict[str, str | None] = {}
+    for file in plan:
+        suffix = next(s for s in _SUFFIXES if file.name.endswith(s))
+        mkey = removed_result_key(file.name[:-len(suffix)])
+        plan_markers[mkey] = markers.get(mkey)
     conn.execute("BEGIN IMMEDIATE")
-    if conn.execute("PRAGMA data_version").fetchone()[0] != version:
-        # An intervening save might have pinned a run or reassigned an alias.
+    verified_keys = reverify_eligible_keys(
+        conn, watermark, plan_keys, expected_owners=owners, expected_markers=plan_markers,
+    )
+    if verified_keys != plan_keys:
+        # An intervening save pinned a run, changed ownership, or updated a marker.
         # Leave all files in place and reconsider on the next maintenance pass.
         return []
     if scheduled:

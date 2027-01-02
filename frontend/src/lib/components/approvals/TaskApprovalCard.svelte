@@ -7,12 +7,18 @@
 	 * The linked_task enrichment (title/status) rides on the approval row.
 	 */
 	import type { ApprovalRecord } from '$lib/api/forven';
+	import { taskDisplayId as formatTaskDisplayId, taskHref } from '$lib/utils/navigationLinks';
 
 	export let approval: ApprovalRecord;
 
 	$: payload = (approval.payload ?? {}) as Record<string, unknown>;
 	$: task = approval.linked_task ?? null;
-	$: taskDisplayId = str(payload.task_display_id) || task?.display_id || (payload.task_id ? `Task #${payload.task_id}` : '');
+	$: rawTaskId = payload.task_id ?? task?.id ?? null;
+	$: explicitDisplayId = str(payload.task_display_id) || str(task?.display_id);
+	$: taskDisplayId = explicitDisplayId || (rawTaskId != null && str(rawTaskId) ? formatTaskDisplayId(str(rawTaskId)) : '');
+	$: taskLinkHref = taskDisplayId
+		? taskHref({ id: str(rawTaskId) || taskDisplayId, display_id: explicitDisplayId || taskDisplayId }, '/agents')
+		: '';
 	$: agentId = str(payload.agent_id) || str(task?.agent_id);
 	$: taskType = str(payload.task_type) || str(task?.type);
 	$: strategyId = str(payload.strategy_id) || str(task?.strategy_id);
@@ -25,8 +31,8 @@
 
 <div class="card">
 	<div class="row">
-		{#if taskDisplayId}
-			<a class="task-link" href={'/tasks/' + encodeURIComponent(taskDisplayId) + '?returnTo=' + encodeURIComponent('/agents')}>{taskDisplayId}</a>
+		{#if taskDisplayId && taskLinkHref}
+			<a class="task-link" href={taskLinkHref}>{taskDisplayId}</a>
 		{:else}
 			<span class="task-link task-link--dead">No task reference</span>
 		{/if}

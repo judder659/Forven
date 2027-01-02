@@ -59,7 +59,7 @@ DEFAULTS: dict[str, Any] = {
     "established_at": "",  # stamped when first enabled; earlier strategies are exempt
     "paper_mode": "enforce",
     "min_trades": 5,
-    "max_family_shots": 3,  # held-back tests per strategy family per cutoff; 0 = unlimited
+    "max_family_shots": 5,  # held-back tests per strategy family per cutoff; 0 = unlimited
 }
 
 # The one-shot walk-forward: pre-cutoff context for warm-up and IS metrics, capped
@@ -69,6 +69,14 @@ MIN_CONTEXT_BARS = 300
 CONTEXT_DAYS = 365
 
 _UNSEALED: contextvars.ContextVar[bool] = contextvars.ContextVar("forven_holdout_unsealed", default=False)
+
+
+class HoldoutConfigurationError(ValueError):
+    """The protected boundary could not be established. No research reads are safe."""
+
+
+UNREADABLE_POLICY = "Research holdout settings are unreadable. Check Research settings before continuing."
+INVALID_CUTOFF = "Research holdout requires a valid manual cutoff date in YYYY-MM-DD format."
 
 
 def utc(value: Any) -> pd.Timestamp | None:
@@ -85,33 +93,78 @@ def utc(value: Any) -> pd.Timestamp | None:
 
 def normalize_settings(block: Mapping[str, Any] | None) -> dict[str, Any]:
     """The ``research_settings.research_holdout`` block with defaults and bounds."""
+    unreadable = block is not None and not isinstance(block, Mapping)
     block = block if isinstance(block, Mapping) else {}
     out = dict(DEFAULTS)
-    out["enabled"] = bool(block.get("enabled", DEFAULTS["enabled"]))
-    roll = str(block.get("roll") or DEFAULTS["roll"]).strip().lower()
+    enabled = block.get("enabled", DEFAULTS["enabled"])
+    out["enabled"] = enabled not in (False, 0)
+    roll = str(block.get("roll", DEFAULTS["roll"])).strip().lower()
     out["roll"] = roll if roll in HOLDOUT_ROLLS else DEFAULTS["roll"]
-    mode = str(block.get("paper_mode") or DEFAULTS["paper_mode"]).strip().lower()
+    mode = str(block.get("paper_mode", DEFAULTS["paper_mode"])).strip().lower()
     out["paper_mode"] = mode if mode in HOLDOUT_MODES else DEFAULTS["paper_mode"]
+    if (unreadable or block.get("configuration_error") or enabled not in (True, False)
+            or roll not in HOLDOUT_ROLLS or mode not in HOLDOUT_MODES):
+        out["configuration_error"] = UNREADABLE_POLICY
     for key, low, high in (("lag_quarters", 1, 8), ("min_trades", 1, 1000), ("max_family_shots", 0, 1000)):
         try:
-            out[key] = max(low, min(high, int(block.get(key, DEFAULTS[key]))))
-        except (TypeError, ValueError):
+            value = block.get(key, DEFAULTS[key])
+            out[key] = max(low, min(high, int(value)))
+            if isinstance(value, bool) or float(value) != out[key]:
+                out["configuration_error"] = UNREADABLE_POLICY
+        except (TypeError, ValueError, OverflowError):
             out[key] = DEFAULTS[key]
+            out["configuration_error"] = UNREADABLE_POLICY
     out["cutoff"] = str(block.get("cutoff") or "").strip()
-    out["established_at"] = str(block.get("established_at") or "").strip()
+    established = block.get("established_at", "")
+    if not isinstance(established, str) or (established and not established.strip()):
+        out["configuration_error"] = UNREADABLE_POLICY
+    out["established_at"] = str(established or "").strip()
     return out
 
 
+def _absolute_date(text: str) -> pd.Timestamp | None:
+    """Allow stored ISO timestamps, rejecting partial dates and relative strings like 'today'."""
+    try:
+        stamp = datetime.fromisoformat(text)
+        if stamp.date().isoformat() != text[:10] or (len(text) > 10 and text[10] not in {"T", " "}):
+            return None
+        parsed = utc(stamp)
+        if parsed is not None and pd.Timestamp.min.date() < parsed.date() <= pd.Timestamp.max.date():
+            return parsed
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
 def current_cutoff(settings: Mapping[str, Any], now: Any = None) -> pd.Timestamp | None:
-    """Start of the held-back period, or None when the holdout is off."""
+    """Calculate a boundary. Protected readers must use protected_cutoff to distinguish invalid from off."""
     if not settings.get("enabled"):
         return None
     if settings.get("roll") == "manual":
-        cutoff = utc(settings.get("cutoff"))
+        cutoff = _absolute_date(str(settings.get("cutoff") or "").strip())
         return cutoff.normalize() if cutoff is not None else None
     moment = utc(now) or pd.Timestamp.now(tz="UTC")
     quarter_start = pd.Timestamp(year=moment.year, month=3 * ((moment.month - 1) // 3) + 1, day=1, tz="UTC")
     return quarter_start - pd.DateOffset(months=3 * int(settings.get("lag_quarters", DEFAULTS["lag_quarters"])))
+
+
+def protected_cutoff(settings: Mapping[str, Any], now: Any = None) -> pd.Timestamp | None:
+    """Return None only for explicit disablement. Never replace a broken seal with an open window."""
+    settings = normalize_settings(settings)
+    if not settings["enabled"]:
+        return None
+    if settings.get("configuration_error"):
+        raise HoldoutConfigurationError(UNREADABLE_POLICY)
+    # A new installation has no stamp until startup. A damaged saved stamp
+    # cannot prove that *every* candidate predates the holdout.
+    if settings["established_at"] and _absolute_date(settings["established_at"]) is None:
+        raise HoldoutConfigurationError(
+            "Research holdout requires a valid establishment date. Restore the original settings from backup."
+        )
+    cutoff = current_cutoff(settings, now=now)
+    if cutoff is None:
+        raise HoldoutConfigurationError(INVALID_CUTOFF)
+    return cutoff
 
 
 @contextlib.contextmanager
@@ -126,9 +179,10 @@ def unsealed() -> Iterator[None]:
 
 def read_cutoff(settings: Mapping[str, Any]) -> pd.Timestamp | None:
     """The cutoff research reads must stop at, or None (off, or inside ``unsealed``)."""
+    cutoff = protected_cutoff(settings)
     if _UNSEALED.get():
         return None
-    return current_cutoff(settings)
+    return cutoff
 
 
 def seal_window(
@@ -211,6 +265,8 @@ def verdict(split: Mapping[str, Any], hurdle: Mapping[str, Any], min_trades: int
 def gate_message(state: Mapping[str, Any], *, stage: str = "paper") -> tuple[str, str] | None:
     """(message, reason_code) the enforcing gate for ``stage`` returns for ``state``, else None."""
     kind = state.get("state")
+    if kind == "configuration_hold":
+        return str(state.get("reason") or UNREADABLE_POLICY), "holdout_configuration"
     if kind in {"off", "exempt", "pass", None}:
         return None
     if kind == "fail":
@@ -227,7 +283,7 @@ def gate_message(state: Mapping[str, Any], *, stage: str = "paper") -> tuple[str
     if kind == "budget_exhausted":
         return (
             f"Held-back test budget for the '{state.get('family')}' family is spent "
-            f"({state.get('limit')} per quarter) — waits for the next quarterly roll",
+            f"({state.get('limit')} tests per cutoff).",
             "holdout_budget_exhausted",
         )
     if kind == "errored":
@@ -248,6 +304,6 @@ def gate_message(state: Mapping[str, Any], *, stage: str = "paper") -> tuple[str
 def stamp_established(research_settings: dict[str, Any]) -> dict[str, Any]:
     """Record when the holdout was first switched on (mutates and returns)."""
     block = research_settings.get("research_holdout")
-    if isinstance(block, dict) and block.get("enabled") and not str(block.get("established_at") or "").strip():
+    if isinstance(block, dict) and block.get("enabled") and block.get("established_at", "") == "":
         block["established_at"] = datetime.now(timezone.utc).isoformat()
     return research_settings

@@ -20,6 +20,10 @@ _LIVE_STAGES = {"live_graduated", "deployed", "live"}
 _OPERATOR_ACTORS = {"api", "ui", "manual", "user"}
 _SUCCESS = {"succeeded", "success", "pass", "passed", "done", "completed", "complete"}
 _ADMISSION_REQUIRED = "Existing live admission evidence is required. Review the strategy history before new entries."
+RETAINED_REVIEW = (
+    "This strategy has a retained shared-pool approval. Review the engine replays in Operations "
+    "so the execution baseline and pool permission are renewed together."
+)
 
 
 class ReviewEvidenceError(ValueError):
@@ -60,6 +64,10 @@ def accepted_live_baseline(conn: sqlite3.Connection, row: dict[str, Any]) -> dic
     ).fetchone()
     if event is None:
         return {}  # Ordinary admission retains its original promotion evidence.
+    return _reviewed_baseline(event, admission)
+
+
+def _reviewed_baseline(event: sqlite3.Row, admission: sqlite3.Row) -> dict[str, Any]:
     details = _object(event["details_json"])
     validation = details.get("execution_validation")
     if (
@@ -75,6 +83,60 @@ def accepted_live_baseline(conn: sqlite3.Connection, row: dict[str, Any]) -> dic
         # Never fall through to an earlier paper approval on a damaged replacement.
         return {"verified": False, "reason": "Live execution baseline is unverified. Review a fresh backtest."}
     return validation
+
+
+def reviewed_peer_upgrade(
+    conn: sqlite3.Connection, trade: dict[str, Any], original: str, current: dict[str, Any],
+) -> bool:
+    """Prove the open lot crossed only operator-reviewed, engine-only renewals.
+
+    The current scored artifact has already been verified by portfolio fit.
+    The prior acceptance snapshot is evidence of what ran at entry, never a
+    replacement for that artifact or authorization for a new order.
+    """
+    from forven.transition_evidence import evidence_timestamp
+
+    sid = trade["strategy_id"]
+    admission = _latest_live_admission(conn, sid)
+    opened = evidence_timestamp(trade["opened_at"])
+    admitted = evidence_timestamp(admission["created_at"]) if admission else None
+    if not admission or not opened or not admitted or opened < admitted or opened > datetime.now(timezone.utc):
+        return False
+    if not conn.execute(
+        "SELECT 1 FROM trades WHERE id=? AND strategy_id=? AND timeframe=?",
+        (trade["id"], sid, current["timeframe"]),
+    ).fetchone():
+        return False
+    reviews = conn.execute(
+        "SELECT actor, reason, details_json, created_at FROM strategy_events WHERE strategy_id=? AND id>? "
+        "AND from_state=to_state AND to_state IN ('live_graduated','deployed','live') "
+        "AND CASE WHEN json_valid(details_json) THEN json_extract(details_json,'$.event') END='live_execution_baseline' "
+        "ORDER BY id DESC", (sid, admission["id"]),
+    )
+    newer = None
+    settings = None
+    version = engine_provenance.BACKTEST_ENGINE_VERSION
+    for event in reviews:
+        accepted = _reviewed_baseline(event, admission)
+        at = evidence_timestamp(event["created_at"])
+        if (not accepted.get("verified") or not at or at < admitted or at == opened or at > datetime.now(timezone.utc)
+                or (newer and at >= newer)):
+            return False
+        contract = dict(accepted["contract"])
+        engine = contract.pop("engine_version", None)
+        if type(engine) is not int or engine <= 0 or engine > version:
+            return False
+        if settings is None:
+            if (at < opened or accepted["result_id"] != current["result_id"] or engine != version
+                    or contract.get("asset") != current["asset"] or contract.get("timeframe") != current["timeframe"]):
+                return False
+            settings = contract
+        elif contract != settings or engine == version:
+            return False
+        if at < opened:
+            return accepted["result_id"] == original
+        newer, version = at, engine
+    return False
 
 
 def review_context(conn: sqlite3.Connection, row: dict[str, Any], accepted: dict[str, Any]) -> str:
@@ -225,18 +287,7 @@ def validated_live_contract(
     """Shared by candidate discovery and the locked operator write. Paper replay has its own checks."""
     fresh = engine_changed(accepted)
     contract = validated_contract(row, result, admission=admission, require_fresh=fresh)
-    config, metrics = _object(result["config_json"]), _object(result["metrics_json"])
-    _check_live_origin(conn, result, config, metrics)
-    _check_scored_window(result, config, metrics, require_dates=fresh)
-    # parameter_identity drops this injected context field to allow ETH and
-    # ETH/USDT. The actual asset in either parameter snapshot must still agree.
-    for params in (contract["params"], config.get("params", {})):
-        if not isinstance(params, dict) or (params.get("_asset") and _asset(params["_asset"]) != contract["asset"]):
-            raise ReviewEvidenceError("The parameter asset disagrees with the live market. Review the saved rule.")
-    for key in ("leverage", "fee_bps", "slippage_bps", "initial_capital", "trade_mode", "include_funding",
-                "regime_gate", "warmup"):
-        if any(p[key] != contract[key] for p in (config, metrics) if key in p):
-            raise ReviewEvidenceError(f"The report disagrees with its execution settings for {key}. Review a new report.")
+    _check_live_report(conn, result, contract, require_dates=fresh)
     # The direct write route can also receive another report after a successful
     # review. Don't let it swap settings on a healthy binding behind the panel.
     if fresh or contract_error(row, _object(accepted.get("contract"))) is None:
@@ -244,106 +295,197 @@ def validated_live_contract(
     return contract
 
 
+def _check_live_report(
+    conn: sqlite3.Connection, result: sqlite3.Row, contract: dict[str, Any], *, require_dates: bool,
+) -> None:
+    config, metrics = _object(result["config_json"]), _object(result["metrics_json"])
+    _check_live_origin(conn, result, config, metrics)
+    _check_scored_window(result, config, metrics, require_dates=require_dates)
+    for key in ("leverage", "fee_bps", "slippage_bps", "initial_capital", "trade_mode", "include_funding",
+                "regime_gate", "warmup", "execution_controls"):
+        if any(p[key] != contract[key] or isinstance(p[key], bool) != isinstance(contract[key], bool)
+               for p in (config, metrics) if key in p):
+            raise ReviewEvidenceError(f"The report disagrees with its execution settings for {key}. Review a new report.")
+
+
+def _same_market(value: object, symbol: str) -> bool:
+    """A saved pair and its storage name can differ in syntax, never in quote currency."""
+    from forven.symbols import normalize_symbol
+
+    if not isinstance(value, str) or not value.strip():
+        return False
+    if value.strip().upper() == symbol.upper():
+        return True
+    expected, observed = normalize_symbol(symbol), normalize_symbol(value)
+    return (expected.ok and observed.ok and not expected.repaired and not observed.repaired
+            and expected.symbol == observed.symbol)
+
+
 def validated_contract(
-    row: dict[str, Any], result: sqlite3.Row, *, admission: sqlite3.Row, require_fresh: bool,
+    row: dict[str, Any], result: sqlite3.Row, *, admission: sqlite3.Row | None, require_fresh: bool,
 ) -> dict[str, Any]:
     """Validate a visible baseline selected for this strategy in the same transaction."""
-    from forven.data_provenance import is_stale_data_artifact
+    contract = _object(_object(result["config_json"]).get("execution_contract"))
+    error = contract_error(row, contract)
+    if error:
+        raise ValueError(error)
+    _check_report_identity(row, result, contract, admission=admission, require_fresh=require_fresh)
+    return contract
+
+
+def _check_report_identity(
+    row: dict[str, Any], result: sqlite3.Row, contract: dict[str, Any], *,
+    admission: sqlite3.Row | None, require_fresh: bool,
+) -> None:
+    """Check a report against an independently verified contract, including its engine.
+
+    The only historical caller supplies the old scanner-verified contract for
+    comparison. Accepting any new evidence still requires validated_contract.
+    """
+    from forven.data_provenance import DATA_IDENTITY_KEY, data_artifact_status
     from forven.transition_evidence import evidence_timestamp, result_object
 
     config, metrics = result_object(result["config_json"]), result_object(result["metrics_json"])
     if config is None or metrics is None:
-        raise ValueError("The backtest is unreadable. Run a new backtest of the saved settings.")
+        raise ReviewEvidenceError("The backtest is unreadable. Run a new backtest of the saved settings.")
     for payload in (config, metrics):
         if payload.get("error") or ("status" in payload and str(payload["status"]).strip().lower() not in _SUCCESS):
             raise ValueError("The backtest must have completed successfully. Run a new backtest.")
     count = metrics.get("total_trades")
     if type(count) is not int or count < 1:
         raise ValueError("The backtest must contain actual completed trades")
-    contract = _object(config.get("execution_contract"))
-    error = contract_error(row, contract)
-    if error:
-        raise ValueError(error)
+    if config.get("execution_contract") != contract:
+        raise ReviewEvidenceError("The saved report disagrees with its approved execution contract.")
     if require_fresh:
+        if admission is None:
+            raise ValueError("The admission is missing. Review the current live admission.")
         created = evidence_timestamp(result["created_at"])
         admitted = evidence_timestamp(admission["created_at"])
         if not created or not admitted or created < admitted:
             raise ValueError("Run a fresh backtest of the saved settings for this live admission.")
-    current = engine_provenance.BACKTEST_ENGINE_VERSION
-    if config.get("engine_version") != current or metrics.get("engine_version", current) != current:
+    version = contract["engine_version"]
+    if any(type(v) is not int or v != version for v in (config.get("engine_version"), metrics.get("engine_version", version))):
         raise ValueError("The backtest engine changed. Run a fresh backtest of the saved settings.")
     symbol, timeframe = result["symbol"], result["timeframe"]
     market = str(row.get("symbol") or row.get("asset") or "").strip().upper()
+    # Earlier writers omitted the OHLCV identity. When present, its market
+    # and bar interval must match the report before checking stream semantics.
+    identity = config.get(DATA_IDENTITY_KEY, {})
     if (
-        _asset(symbol) != contract["asset"] or timeframe != contract["timeframe"]
+        not isinstance(symbol, str) or _asset(symbol) != contract["asset"] or timeframe != contract["timeframe"]
         or ("/" in market and "/" in symbol and market != symbol.upper())
+        or not _same_market(market, symbol)
         or any(config.get(key, row["id"]) != row["id"] for key in ("strategy_id", "lifecycle_strategy_id"))
-        or _asset(config.get("symbol", symbol)) != contract["asset"]
-        or config.get("timeframe", timeframe) != timeframe
+        or not isinstance(identity, dict)
+        or any(not _same_market(part.get("symbol", symbol), symbol) or part.get("timeframe", timeframe) != timeframe
+               for part in (config, metrics, identity))
     ):
-        raise ValueError("The report belongs to a different strategy, market or timeframe. Run a fresh backtest.")
-    if is_stale_data_artifact(config, symbol, timeframe):
-        raise ValueError("The data streams changed. Run a fresh backtest with current data.")
+        raise ReviewEvidenceError("The report belongs to a different strategy, market or timeframe. Run a fresh backtest.")
+    if any(p.get("as_of") is not None for p in (identity, config, metrics)):
+        pin = evidence_timestamp(config.get("as_of"))
+        end = evidence_timestamp(result["end_date"])
+        if (pin is None or (end is not None and pin < end)
+                or any("as_of" in part and evidence_timestamp(part["as_of"]) != pin for part in (identity, metrics))):
+            raise ReviewEvidenceError("The report's as_of date conflicts with its data identity or scored window.")
+    # parameter_identity excludes the injected asset. A bare base is valid
+    # here, but a saved pair must agree with the report's quote as well.
+    for params in (contract["params"], config.get("params", {}), _object(row.get("params"))):
+        if not isinstance(params, dict):
+            raise ReviewEvidenceError("The parameter snapshot is incomplete. Review the saved rule.")
+        asset = params.get("_asset")
+        if asset and str(asset).upper() != contract["asset"] and not _same_market(asset, symbol):
+            raise ReviewEvidenceError("The parameter asset disagrees with the report market. Review the saved rule.")
+    data_status = data_artifact_status(config, symbol, timeframe)
+    if data_status == "unstamped":
+        raise ReviewEvidenceError("This report has no data fingerprint. Review a new backtest of the saved settings.")
+    if data_status == "unavailable":
+        raise ReviewEvidenceError("The data streams could not be verified. Retry the review when data is available.")
+    if data_status == "conflicting":
+        raise ReviewEvidenceError("The saved data fingerprint disagrees with its recorded details. Review the source report.")
+    if data_status == "stale":
+        raise ReviewEvidenceError("The data streams changed. Run a fresh backtest with current data.")
     if any(payload.get("execution_identity", contract["execution_identity"]) != contract["execution_identity"]
            for payload in (config, metrics)) or metrics.get("execution_contract", contract) != contract:
-        raise ValueError("The recorded execution identities disagree. Run a fresh backtest.")
+        raise ReviewEvidenceError("The recorded execution identities disagree. Run a fresh backtest.")
     if "params" in config and (not isinstance(config["params"], dict) or
                                parameter_identity(contract["runtime_type"], config["params"]) != contract["params_hash"]):
-        raise ValueError("The backtest parameters disagree with the execution evidence. Run a fresh backtest.")
+        raise ReviewEvidenceError("The backtest parameters disagree with the execution evidence. Run a fresh backtest.")
     if contract["include_funding"] and not confirmation_funding_complete(metrics):
         raise FundingEvidenceError(
             "Funding costs are incomplete. Backfill funding history in Data and rerun the saved settings."
         )
-    return contract
+
+
+def retained_review_required(conn: sqlite3.Connection, strategy_id: str) -> bool:
+    """An individual replacement would invalidate the pool's account-bound grant."""
+    from forven.portfolio.pool_receipts import APPROVALS, kv
+
+    if str(kv(conn, "forven:settings").get("live_allocator", "")).strip().lower() != "pool":
+        return False
+    grant = kv(conn, APPROVALS).get(strategy_id)
+    return isinstance(grant, dict) and grant.get("kind") == "retained"
 
 
 def accept_live_execution_baseline(
     strategy_id: str, result_id: str, *, actor: str, reason: str, review_id: str | None = None,
 ) -> dict[str, Any]:
     """Bind a completed backtest to the unchanged, existing live configuration."""
-    from forven.db import _now, get_db
+    from forven.db import get_db_immediate
+
+    with get_db_immediate() as conn:
+        if retained_review_required(conn, strategy_id):
+            raise ReviewEvidenceError(RETAINED_REVIEW)
+        return accept_in_transaction(conn, strategy_id, result_id, actor=actor, reason=reason, review_id=review_id)
+
+
+def accept_in_transaction(
+    conn: sqlite3.Connection, strategy_id: str, result_id: str, *, actor: str, reason: str, review_id: str | None,
+) -> dict[str, Any]:
+    """Share all live checks with an atomic, operator-reviewed pool renewal."""
+    from forven.db import _now
+    from forven.scored_artifacts import acceptance
     from forven.strategies.identity import execution_identity_error
     from forven.transition_evidence import VISIBLE_BASELINE_SQL
 
     if actor not in _OPERATOR_ACTORS or not reason.strip():
         raise ValueError("An operator and a reason are required for live execution revalidation")
-    with get_db() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        found = conn.execute("SELECT * FROM strategies WHERE id=?", (strategy_id,)).fetchone()
-        if found is None or found["stage"] not in _LIVE_STAGES:
-            raise ValueError("Execution revalidation requires an already-live strategy")
-        row = dict(found)
-        admission = _latest_live_admission(conn, strategy_id)
-        if admission is None:
-            raise ValueError(_ADMISSION_REQUIRED)
-        result = conn.execute(
-            f"SELECT br.* FROM backtest_results br WHERE br.result_id=? AND br.strategy_id=? AND {VISIBLE_BASELINE_SQL}",
-            (result_id, strategy_id),
-        ).fetchone()
-        if result is None:
-            if review_id is not None:
-                raise StaleReviewError()
-            raise ValueError("A completed backtest for this strategy is required. Use its saved settings.")
-        previous = accepted_live_baseline(conn, row)
-        current = previous or accepted_execution(conn, strategy_id)
-        require_fresh = engine_changed(current)
-        if review_id is not None and review_id != backtest_review_id(review_context(conn, row, current), result):
+    if not conn.in_transaction:
+        raise ValueError("Live review requires a transaction.")
+    found = conn.execute("SELECT * FROM strategies WHERE id=?", (strategy_id,)).fetchone()
+    if found is None or found["stage"] not in _LIVE_STAGES:
+        raise ValueError("Execution revalidation requires an already-live strategy")
+    row = dict(found)
+    admission = _latest_live_admission(conn, strategy_id)
+    if admission is None:
+        raise ValueError(_ADMISSION_REQUIRED)
+    result = conn.execute(
+        f"SELECT br.* FROM backtest_results br WHERE br.result_id=? AND br.strategy_id=? AND {VISIBLE_BASELINE_SQL}",
+        (result_id, strategy_id),
+    ).fetchone()
+    if result is None:
+        if review_id is not None:
             raise StaleReviewError()
-        contract = validated_live_contract(conn, row, result, admission=admission, accepted=current)
-        if require_fresh and review_id is None:
-            raise StaleReviewError()
-        error = execution_identity_error(row, str(row.get("runtime_type") or row.get("type") or ""))
-        if error:
-            raise ValueError(error)
-        accepted = {"verified": True, "result_id": result_id, "contract": contract,
-                    "reason": None, "scope": "existing_live_execution"}
-        if previous == accepted:
-            return accepted
-        details = {"event": "live_execution_baseline", "live_admission_event_id": admission["id"],
-                   "execution_validation": accepted, "research_gates_revalidated": False}
-        conn.execute(
-            "INSERT INTO strategy_events (strategy_id,from_state,to_state,actor,reason,details_json,created_at) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (strategy_id, row["stage"], row["stage"], actor, reason.strip(), json.dumps(details), _now()),
-        )
+        raise ValueError("A completed backtest for this strategy is required. Use its saved settings.")
+    previous = accepted_live_baseline(conn, row)
+    current = previous or accepted_execution(conn, strategy_id)
+    require_fresh = engine_changed(current)
+    if review_id is not None and review_id != backtest_review_id(review_context(conn, row, current), result):
+        raise StaleReviewError()
+    contract = validated_live_contract(conn, row, result, admission=admission, accepted=current)
+    if require_fresh and review_id is None:
+        raise StaleReviewError()
+    error = execution_identity_error(row, str(row.get("runtime_type") or row.get("type") or ""))
+    if error:
+        raise ValueError(error)
+    accepted = {"verified": True, "result_id": result_id, "contract": contract,
+                "reason": None, "scope": "existing_live_execution", **acceptance(_object(result["config_json"]))}
+    if previous == accepted:
         return accepted
+    details = {"event": "live_execution_baseline", "live_admission_event_id": admission["id"],
+               "execution_validation": accepted, "research_gates_revalidated": False}
+    conn.execute(
+        "INSERT INTO strategy_events (strategy_id,from_state,to_state,actor,reason,details_json,created_at) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (strategy_id, row["stage"], row["stage"], actor, reason.strip(), json.dumps(details), _now()),
+    )
+    return accepted

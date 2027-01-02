@@ -380,7 +380,10 @@ def test_legacy_zero_pair_upgrades_and_a_new_explicit_opt_out_sticks(forven_db: 
 
     old = api_core.seed_default_research_settings()
     zero = {"walkforward_purge_gap": 0, "walkforward_embargo_pct": 0.0}
-    legacy = {"research_settings": old["research_settings"], **zero, "backtest_slippage_bps": 7.5}
+    legacy = {
+        "research_settings": old["research_settings"], **zero, "backtest_slippage_bps": 7.5,
+        "max_concurrent_positions": 1,
+    }
     kv_set("forven:settings", legacy)
     snapshot = build_settings_snapshot()["walk_forward"]
     assert snapshot["purge_gap"] == 6 and snapshot["embargo_pct"] == .02

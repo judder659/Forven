@@ -51,6 +51,50 @@ def test_queue_health_distinguishes_retry_backoff_from_stuck_work() -> None:
     assert queues['agent_stale_pending'] == 1
 
 
+@pytest.mark.usefixtures("forven_db")
+def test_health_ages_reentered_work_from_the_new_queue_time() -> None:
+    from forven.control_plane.status import health_check
+
+    old = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat()
+    with db.get_db() as conn:
+        conn.execute("INSERT INTO agent_tasks(id,agent_id,type,title,status,created_at) "
+                     "VALUES (91001,'tester','research','probe','pending',?)", (old,))
+        conn.execute("INSERT INTO tasks(id,type,status,payload,created_at) "
+                     "VALUES (91001,'brain_invoke','pending','{}',?)", (old,))
+        db.record_queue_reentry(conn, 91001)
+        db.record_queue_reentry(conn, -91001)
+    queues = health_check()["details"]["queues"]
+    assert queues["agent_pending"] == queues["brain_pending"] == 1
+    assert queues["agent_stale_pending"] == queues["brain_stale_pending"] == 0
+    with db.get_db() as conn:
+        conn.execute("UPDATE kv SET updated_at=? WHERE key=?", (old, f"{db.QUEUE_REENTRY_PREFIX}-91001"))
+    queues = health_check()["details"]["queues"]
+    assert queues["agent_stale_pending"] == 0
+    assert queues["brain_stale_pending"] == 1
+
+
+@pytest.mark.usefixtures("forven_db")
+def test_health_distinguishes_disabled_workers_from_stalled_work() -> None:
+    from forven.control_plane.status import health_check
+
+    old = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat()
+    with db.get_db() as conn:
+        for name in ("tester", "brain"):
+            conn.execute("INSERT OR REPLACE INTO agents(id,name,role,enabled,created_at,updated_at) "
+                         "VALUES (?,?,?,0,?,?)", (name, name, name, old, old))
+        conn.execute("INSERT INTO agent_tasks(agent_id,type,title,status,created_at) "
+                     "VALUES ('tester','research','probe','pending',?)", (old,))
+        conn.execute("INSERT INTO tasks(type,status,payload,created_at) "
+                     "VALUES ('brain_invoke','pending','{}',?)", (old,))
+    paused = health_check()["details"]["queues"]
+    assert paused["agent_pending"] == paused["brain_pending"] == 1
+    assert paused["agent_stale_pending"] == paused["brain_stale_pending"] == 0
+    with db.get_db() as conn:
+        conn.execute("UPDATE agents SET enabled=1 WHERE id IN ('tester','brain')")
+    active = health_check()["details"]["queues"]
+    assert active["agent_stale_pending"] == active["brain_stale_pending"] == 1
+
+
 @pytest.mark.usefixtures('forven_db')
 def test_health_reports_only_enabled_overdue_jobs_without_a_running_owner() -> None:
     from forven.control_plane.status import health_check
@@ -137,6 +181,7 @@ def test_execution_scanner_lock_matches_only_the_current_claim() -> None:
     for job_id, status, last_run, expected in [
         (execution, "error", previous, False),
         (execution, "timeout", reported, True),
+        (execution, " FAILED ", reported, True),
         (execution, "ok", reported, False),
         (execution, "error", "invalid", False),
         (execution, "error", None, False),

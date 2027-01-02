@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { AgentYieldSummary, Reach } from '$lib/utils/agentsHub/yield';
-	import { fmtCost, plural } from '$lib/utils/agentsHub/format';
+	import { fmtSpend, plural } from '$lib/utils/agentsHub/format';
 
 	export let summaries: AgentYieldSummary[] = [];
 	export let names: Record<string, string> = {};
@@ -46,13 +46,14 @@
 		{:else if summaries.length === 0}
 			<p class="m-0 py-4 text-center text-[12px] text-sc-ink3">No agent created a strategy in the last {windowLabel}.</p>
 		{:else}
+			<p class="mb-3 text-[11px] text-sc-ink3">Spend covers all activity in this period. Individual strategy costs are unavailable.</p>
 			<div class="grid gap-5">
 				{#each summaries as summary (summary.agentId)}
 					<section class="grid gap-2.5" data-testid="agents-yield-agent">
 						<div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
 							<h3 class="m-0 text-[12.5px] font-medium text-sc-ink">{names[summary.agentId] ?? summary.agentId}</h3>
 							<span class="text-[11px] text-sc-ink3">
-								{#if summary.ideas > 0}{plural(summary.ideas, 'idea')} ·{' '}{/if}{#if summary.spend !== null}{fmtCost(summary.spend)} spent{#if summary.costPerStrategy !== null}{' '}· {fmtCost(summary.costPerStrategy)} per strategy{/if}{/if}
+								{#if summary.ideas > 0}{plural(summary.ideas, 'idea')} ·{' '}{/if}All activity · {fmtSpend(summary.spendDetails, summary.spend)}
 							</span>
 						</div>
 

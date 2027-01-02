@@ -4,18 +4,20 @@ Deliberately hidden: every route except GET /api/propr/status returns 404
 while the hidden integration flag (forven.config.propr_enabled) is off, and
 status itself reports only {"enabled": false} in that state — a casual caller
 learns nothing. The flag is env/config-only (FORVEN_PROPR_ENABLED) and is NOT
-in the settings manifest; OPENING a position additionally requires
-FORVEN_ALLOW_PROPR_LIVE, while closes, protective legs and cancels need only
-the integration flag (PROPR-PERM-2 — see forven/exchange/propr.py).
+in the settings manifest; real account entries also require explicit live opt-in.
+Exits, protective legs and cancellations remain separate from entry permission.
 """
 
+from types import ModuleType
+
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 from forven.api_security import require_operator_access
 from forven.config import propr_enabled
 from forven.control_plane.credentials import change_propr_key, propr_connection_info
-from forven.control_plane.propr_review import ReviewedAccount, reviewed_account
+from forven.control_plane import propr_desk, propr_review
+from forven.control_plane.propr_review import ReviewedAccount, exclusive_write
 
 router = APIRouter(tags=["propr"], dependencies=[Depends(require_operator_access)])
 
@@ -26,26 +28,36 @@ def _require_enabled() -> None:
         raise HTTPException(status_code=404, detail="Not Found")
 
 
-def _propr():
+def _propr() -> ModuleType:
     from forven.exchange import propr
     return propr
 
 
 class ApiKeyRequest(BaseModel):
     api_key: str
+    credential_revision: str | None = None
 
 
-class MirrorConfigRequest(BaseModel):
-    enabled: bool | None = None
+class MirrorReview(BaseModel):
+    revision: str | None = None
+    review: ReviewedAccount | None = None
+
+
+class MirrorTickRequest(MirrorReview):
+    exits_only: StrictBool = False
+
+
+class MirrorConfigRequest(MirrorReview):
+    enabled: StrictBool | None = None
     strategies: list[str] | None = None
     mode: str | None = Field(default=None, pattern="^(manual|track_record)$")
 
 
 class ClosePositionRequest(BaseModel):
-    asset: str
+    asset: str = Field(pattern="^[A-Za-z0-9_][A-Za-z0-9_.:/-]{0,79}$")
     position_side: str = Field(pattern="^(long|short)$")
-    quantity: float = Field(gt=0)
-    confirm: bool = False
+    quantity: float = Field(gt=0, allow_inf_nan=False, strict=True)
+    confirm: StrictBool = False
     review: ReviewedAccount | None = None
 
 
@@ -54,7 +66,8 @@ def propr_status(remote: bool = True) -> dict:
     if remote:
         from forven.control_plane.propr_overview import load_status
 
-        return load_status(_propr())
+        adapter = _propr()
+        return propr_desk.permissions(adapter, load_status(adapter))
     status = _propr().get_status(include_remote=False)
     if not status.get("enabled"):
         return status
@@ -67,14 +80,16 @@ def propr_set_api_key(body: ApiKeyRequest) -> dict:
     key = str(body.api_key or "").strip()
     if not key:
         raise HTTPException(status_code=400, detail="api_key is required")
-    change_propr_key(key)
+    with exclusive_write():
+        change_propr_key(key, expected_revision=body.credential_revision)
     return {"ok": True, "status": _propr().get_status(include_remote=False)}
 
 
 @router.delete("/api/propr/api-key")
-def propr_clear_api_key() -> dict:
+def propr_clear_api_key(credential_revision: str | None = None) -> dict:
     _require_enabled()
-    change_propr_key(None)
+    with exclusive_write():
+        change_propr_key(None, expected_revision=credential_revision)
     return {"ok": True}
 
 
@@ -82,62 +97,14 @@ def propr_clear_api_key() -> dict:
 def propr_overview() -> dict:
     """Independent account sections under a single read deadline."""
     _require_enabled()
-    from forven.control_plane.propr_overview import load_overview
-
-    return load_overview(_propr())
+    return propr_desk.desk_overview(_propr())
 
 
 @router.get("/api/propr/mirror")
-def propr_get_mirror():
-    """Mirror config + per-trade mirror state + strategies the picker offers.
-
-    The mirror is an observer: it copies roster strategies' trades onto the
-    Propr account and never touches live/paper execution itself.
-
-    ``unmanaged`` (PROPR-RECONCILE-1) carries the last reconcile's ORPHANED venue
-    positions — real leveraged exposure on the challenge account that no mirror
-    state entry accounts for (a lost KV write, a hand-placed order). The mirror
-    already detects and records them; without surfacing them here the page showed
-    a tidy roster while the account carried positions nothing was watching.
-
-    ``halt`` carries ``anchor_source`` / ``daily_rule_fully_enforced`` (PROPR-ANCHOR-1)
-    so the challenge-rules panel can say "daily rule only PARTIALLY enforced today"
-    on a day whose opening balance we never observed, instead of drawing a gauge
-    that implies the venue's daily-loss rule is fully mirrored.
-    """
+def propr_get_mirror() -> dict:
+    """Mirror config, ledger, challenge limits, unmanaged positions and schedule."""
     _require_enabled()
-    from forven import propr_mirror
-
-    halt = propr_mirror.get_halt_state()
-    # SLICE-1: the challenge account is divided equally across the roster, so the
-    # panel can answer "how big will each member trade?" instead of leaving it to
-    # be inferred. Derived from the halt state's equity (the same figure the daily
-    # rules are measured against) so the two can never disagree on screen.
-    capital_slice = None
-    try:
-        equity = float((halt or {}).get("equity") or 0.0)
-        if equity > 0:
-            _slice, meta = propr_mirror.mirror_equity_slice(equity)
-            # MIRROR-RISK-1: the RESOLVED risk setting, so the page shows the
-            # number the next order will actually use (not a hardcoded caption).
-            risk_frac = propr_mirror.mirror_risk_fraction()
-            meta["risk_pct"] = round(risk_frac * 100.0, 4)
-            if meta.get("slice_usd"):
-                meta["risk_usd_per_trade"] = round(float(meta["slice_usd"]) * risk_frac, 2)
-            capital_slice = meta
-    except Exception:  # noqa: BLE001 — a display figure must never break the panel
-        capital_slice = None
-
-    return {
-        "enabled": propr_mirror.mirror_enabled(),
-        "mode": propr_mirror.roster_mode(),
-        "strategies": propr_mirror.mirror_roster(),
-        "candidates": propr_mirror.roster_candidates(),
-        "state": propr_mirror.get_state(),
-        "halt": halt,
-        "unmanaged": propr_mirror.get_unmanaged_state(),
-        "capital_slice": capital_slice,
-    }
+    return propr_desk.mirror_payload()
 
 
 @router.get("/api/propr/scorecard")
@@ -155,92 +122,46 @@ def propr_scorecard(
 
 
 @router.put("/api/propr/mirror")
-def propr_update_mirror(body: MirrorConfigRequest):
+def propr_update_mirror(body: MirrorConfigRequest) -> dict:
     _require_enabled()
-    if body.enabled is None and body.strategies is None and body.mode is None:
-        raise HTTPException(status_code=400, detail="nothing to update")
-    if body.enabled and not _propr().get_api_key():
-        raise HTTPException(status_code=400, detail="configure the Propr API key first")
-    from forven import propr_mirror
-
-    try:
-        result = propr_mirror.set_mirror_config(
-            enabled=body.enabled, strategy_ids=body.strategies, mode=body.mode
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    from forven.propr_scorecard import invalidate_scorecard
-
-    invalidate_scorecard()
-    return {"ok": True, **result}
+    return propr_desk.update_mirror(
+        _propr(), enabled=body.enabled, strategies=body.strategies, mode=body.mode,
+        revision=body.revision, review=body.review,
+    )
 
 
 @router.post("/api/propr/mirror/tick")
-def propr_mirror_tick_now():
-    """Force one observer pass (the scheduler runs it every 60s anyway)."""
+def propr_mirror_tick_now(body: MirrorTickRequest | None = None) -> dict:
+    """Run one reviewed pass. An exits-only pass cannot submit a new entry."""
     _require_enabled()
-    from forven.propr_mirror import mirror_tick
-
-    return {"ok": True, "result": mirror_tick()}
+    request = body or MirrorTickRequest()
+    return propr_desk.run_mirror(
+        _propr(), revision=request.revision, review=request.review, exits_only=request.exits_only,
+    )
 
 
 @router.post("/api/propr/positions/close")
 def propr_close_position(body: ClosePositionRequest) -> dict:
-    """Manual reduce-only close of a Propr position from the page.
-
-    NOT gated by FORVEN_ALLOW_PROPR_LIVE. A close is risk-REDUCING, so it goes
-    through the adapter's reduce lane (PROPR-PERM-2), which asks only for the
-    integration flag — refusing an exit would strand the position this endpoint
-    exists to unwind. Opens are the ones that need the opt-in.
-    """
+    """Manual reduce-only close. No live entry permission is required."""
     _require_enabled()
     if not body.confirm:
         raise HTTPException(status_code=400, detail="confirm=true is required")
-    side = "sell" if body.position_side == "long" else "buy"
-    try:
-        adapter = _propr()
-        with reviewed_account(adapter, body.review):
-            result = adapter.close_position(body.asset, body.quantity, side)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
-    if isinstance(result, dict) and result.get("error"):
-        raise HTTPException(status_code=502, detail=str(result["error"]))
-    return {"ok": True, "result": result}
+    adapter = _propr()
+    with propr_review.reviewed_close(adapter, body.asset, body.position_side, body.quantity, body.review) as side:
+        result = adapter.close_position(body.asset, body.quantity, side)
+        return propr_review.close_receipt(result, body.quantity, body.review)
 
 
 @router.post("/api/propr/orders/{order_id}/cancel")
 def propr_cancel_order(order_id: str, review: ReviewedAccount | None = None) -> dict:
     _require_enabled()
-    try:
-        adapter = _propr()
-        with reviewed_account(adapter, review):
-            result = adapter.cancel_order("", order_id)
-    except RuntimeError as exc:
-        raise HTTPException(status_code=403, detail=str(exc))
-    if isinstance(result, dict) and result.get("error"):
-        raise HTTPException(status_code=502, detail=str(result["error"]))
-    return {"ok": True, "result": result}
+    adapter = _propr()
+    with propr_review.reviewed_cancel(adapter, order_id, review):
+        return propr_review.cancellation_receipt(adapter.cancel_order("", order_id), order_id, review)
 
 
 @router.post("/api/propr/connection-test")
-def propr_connection_test():
-    """Read-only reachability probe: health, auth, attempts, positions."""
+def propr_connection_test() -> dict:
+    """Read-only reachability probe for the authenticated account."""
     _require_enabled()
-    propr = _propr()
-    report: dict = {"base_url": propr.get_base_url()}
-    checks: list[dict] = []
-
-    def _check(name: str, fn):
-        try:
-            value = fn()
-            checks.append({"name": name, "ok": True, "detail": value})
-        except Exception as exc:
-            checks.append({"name": name, "ok": False, "detail": str(exc)})
-
-    _check("user", lambda: propr.get_user())
-    _check("attempts", lambda: propr.list_challenge_attempts())
-    _check("account", lambda: propr.resolve_account(force_refresh=True))
-    _check("positions", lambda: propr.raw_positions())
-    report["checks"] = checks
-    report["ok"] = all(c["ok"] for c in checks)
-    return report
+    return propr_desk.connection_test(_propr())

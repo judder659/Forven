@@ -50,6 +50,12 @@
 
 	$: values = { ...$originalValues, ...$pendingValues };
 
+	// The Settings response exposes saved addresses and the presence of a
+	// private key separately, so redaction never counts as an external wallet.
+	$: externalWalletNetworkUnconfirmed = settings.trading_mode === 'live'
+		&& settings.hyperliquid_testnet === null && settings.hyperliquid_has_key === false
+		&& settings.hyperliquid_wallet === '' && settings.hyperliquid_api_address === '';
+
 	function current(entry: SettingsEntry, vals: Record<string, unknown>): unknown {
 		return entry.id in vals ? vals[entry.id] : entryValue(settings, entry);
 	}
@@ -150,7 +156,10 @@
 				{#if group.sub.id === 'automation-mode' || group.sub.id === 'automation-probation'}
 					<p class="mb-2 text-xs font-semibold text-amber-300">Immediate · changes apply as you make them</p>
 				{/if}
-				<svelte:component this={group.block.component} {...group.block.props?.(settings) ?? {}} />
+				<!-- A different master wallet needs fresh forms, confirmations and balances. -->
+				{#key group.sub.id === 'hl-wallets' ? settings.hyperliquid_wallet : null}
+					<svelte:component this={group.block.component} {...group.block.props?.(settings) ?? {}} />
+				{/key}
 			{/if}
 			{#each group.main as entry (entry.id)}
 				<SettingsFieldRow
@@ -166,6 +175,7 @@
 					realMoney={Boolean(entry.realMoney)}
 					configured={Boolean(CONFIGURED_FLAGS[entry.id] && settings?.[CONFIGURED_FLAGS[entry.id]])}
 					inForce={effectiveValueFor(settings, entry.backendPath)}
+					externalWalletNetworkUnconfirmed={entry.id === 'hyperliquid.use_testnet' && externalWalletNetworkUnconfirmed}
 				/>
 			{/each}
 			{#if group.advanced.length > 0}

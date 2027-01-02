@@ -10,6 +10,7 @@ import logging
 import re
 import sqlite3
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Callable, Literal
@@ -18,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from forven.ai import normalize_provider_and_model
 from forven.context import build_brain_context
-from forven.model_routing import get_primary_provider_model
+from forven.model_routing import get_primary_provider_model, saved_brain_selection
 from forven.db import (
     get_db, kv_get, kv_set, log_activity,
     live_equity_baseline_kv_key,
@@ -26,6 +27,7 @@ from forven.db import (
     create_approval,
     create_strategy_container,
     create_task_container,
+    MISSION_TASK_SQL,
     format_prefixed_id,
     _extract_numeric_suffix,
     update_display_id,
@@ -58,6 +60,7 @@ log = logging.getLogger("forven.brain")
 
 # Canonical stage→owner map lives in forven.roster (single source of truth);
 # re-exported here because many callers/tests import brain.STAGE_TO_AGENT.
+from forven.agent_context import experiment_review_active
 from forven.roster import STAGE_TO_AGENT, normalize_strategy_owner as _roster_normalize_strategy_owner
 
 VALID_TRANSITIONS = {
@@ -677,12 +680,15 @@ def _strategy_approval_snapshot(conn, strategy_id: str) -> dict | None:
         # legs and its paper history are sized off the paper book and say
         # nothing about how it trades live.
         forward_kind = "live" if _normalize_stage(row["stage"]) in _LIVE_STAGES else "paper"
+        from forven.evidence_quality import PAPER_EXIT_OK_SQL
+
         forward_row = conn.execute(
             "SELECT COUNT(*) AS c, SUM(pnl_pct) AS pnl_sum, "
             "SUM(CASE WHEN pnl_pct > 0 THEN 1 ELSE 0 END) AS wins "
             "FROM trades WHERE COALESCE(strategy_id, strategy) = ? "
             "AND status = 'CLOSED' AND pnl_pct IS NOT NULL "
             "AND LOWER(COALESCE(execution_type, 'live')) LIKE ? "
+            f"AND ({PAPER_EXIT_OK_SQL}) "
             "AND datetime(closed_at) >= datetime(?)",
             (strategy_id, f"{forward_kind}%", cutoff),
         ).fetchone()
@@ -860,13 +866,14 @@ def _paper_dethrone_soak_block(conn, strategy_id: str, current_stage: str) -> st
                 f"paper soak: {age_days:.1f}d of the {min_days:.0f}d minimum before "
                 f"dethrone recommendations"
             )
+        from forven.evidence_quality import PAPER_EXIT_OK_SQL
         from forven.transition_evidence import PAPER_FORWARD_SQL
 
         trade_row = conn.execute(
             "SELECT COUNT(*) AS c FROM trades "
             "WHERE COALESCE(strategy_id, strategy) = ? AND status = 'CLOSED' "
             "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%' "
-            f"AND {PAPER_FORWARD_SQL} AND datetime(closed_at) >= datetime(?)",
+            f"AND {PAPER_FORWARD_SQL} AND ({PAPER_EXIT_OK_SQL}) AND datetime(closed_at) >= datetime(?)",
             (strategy_id, stage_changed_raw),
         ).fetchone()
         closed_trades = int(trade_row["c"]) if trade_row else 0
@@ -2287,6 +2294,22 @@ def _transition_stage_impl(
 
                 # PROBATION-CAP-1: a probation entrant trades at its start size.
                 start_size = float(probation_rules.settings(load_pipeline_config())["start_size_pct"]) if probation_entry else 0.0
+                from forven.portfolio import pool_access
+                from forven import shared_pool
+                pool_quote = None
+                if probation_entry:
+                    from forven.probation import ACTOR as probation_actor
+
+                    proposed = probation_context.get("pool_quote")
+                    if shared_pool.pool_active(pool_access.kv(conn, "forven:settings")) != bool(proposed):
+                        raise ValueError("Allocator changed. Refresh the trial offer.")
+                    if proposed:
+                        pool_quote = pool_access.offer(conn, strategy_id)
+                        expected = (pool_quote["terms"], probation_context["version"])
+                        if (pool_quote["terms"] != proposed["terms"] or (
+                                actor.lower() != probation_actor and probation_context.get("reviewed_offer") != expected)):
+                            raise ValueError("Trial terms changed. Review the new offer before confirming.")
+                        start_size, _ = pool_access.authorize(conn, strategy_id, pool_quote)
                 _admit_weight = start_size / 100.0 if probation_entry else None
                 if probation_entry and probation_context.get("size") != start_size:
                     return _record_blocked_transition("Probation size changed. Refresh eligibility.", "stale_validation")
@@ -2393,9 +2416,10 @@ def _transition_stage_impl(
         # payloads so a replacement or in-place edit cannot inherit this pass.
         confirmation = workflow_confirmation(conn, strategy_id) if paper_admission else None
         if paper_admission:
-            from forven.policy import paper_walk_forward_version
+            from forven.policy import paper_admission_version
 
-            walk_forward_version = paper_walk_forward_version(conn, strategy_id)
+            admission_version = paper_admission_version(conn, strategy_id)
+        paper_receipt = None
         deferral: dict[str, Any] = {}
         # Direct API moves must pass the same Quick Screen policy as the
         # workflow. Re-check it read-only to avoid charging a duplicate strike.
@@ -2409,6 +2433,8 @@ def _transition_stage_impl(
                     }
             else:
                 passed, gate_reason = evaluate_promotion(strategy_id, current_stage, normalized_target)
+                if checks := getattr(gate_reason, "paper_evidence", None):
+                    paper_receipt = {**checks.receipt, "admission_version": admission_version}
             if not passed:
                 log.warning("Gate REJECTED %s -> %s: %s", strategy_id, normalized_target, gate_reason)
                 # Distinguish transient slot-contention (a capital slot occupied by
@@ -2602,11 +2628,20 @@ def _transition_stage_impl(
                 "stale_validation",
             )
 
-        if paper_admission and walk_forward_version != paper_walk_forward_version(conn, strategy_id):
+        if paper_admission and admission_version != paper_admission_version(conn, strategy_id):
             return _record_blocked_transition(
-                "The walk-forward results or requirements changed during promotion. Recheck the current evidence.",
+                "The walk-forward or other validation inputs changed during promotion. Recheck the current evidence.",
                 "stale_validation",
             )
+
+        if paper_admission and paper_receipt:
+            from forven.gauntlet.portfolio_fit import paper_comparison_current
+
+            if not paper_comparison_current(conn, strategy_id, paper_receipt):
+                return _record_blocked_transition(
+                    "Paper comparison evidence changed during review. Check the current cohort and confirmation.",
+                    "stale_validation",
+                )
 
         # Distinct candidates can both pass preflight before either one is
         # visible as trading. Serialize the final local check with the claim.
@@ -2637,6 +2672,18 @@ def _transition_stage_impl(
         # This check reads local wallet snapshots only. Serialize it with the new allocation.
         if normalized_target == "live_graduated" and current_stage not in {"live_graduated", "deployed"}:
             try:
+                active = shared_pool.pool_active(pool_access.kv(conn, "forven:settings"))
+                if active != (pool_quote is not None):
+                    raise ValueError("Allocator changed")
+                if active:
+                    fresh = pool_access.offer(conn, strategy_id)
+                    if (fresh["terms"] != pool_quote["terms"]
+                            or pool_access.authorize(conn, strategy_id, fresh)[0] != start_size
+                            or (actor.lower() != probation_actor
+                                and probation_context.get("reviewed_offer") != (fresh["terms"], current_version))):
+                        return _record_blocked_transition(
+                            "Trial terms changed. Review the new offer before confirming.", "stale_validation",
+                        )
                 refusal = go_live_refusal(conn, strategy_id, candidate_weight=_admit_weight)
             except Exception as exc:
                 log.warning("Cannot recheck live allocation for %s: %s", strategy_id, exc)
@@ -2656,7 +2703,7 @@ def _transition_stage_impl(
                 requested_status=normalized_target,
                 actor=actor,
                 reason=reason,
-                evidence=evidence,
+                evidence={**(evidence or {}), "paper_evidence": paper_receipt} if paper_receipt else evidence,
             )
             if paper_admission:
                 from forven import paper_pool
@@ -2703,6 +2750,14 @@ def _transition_stage_impl(
                 if not _approved_paper_decision(conn, dict(commit_row), claim):
                     return _record_blocked_transition(
                         "The reviewed strategy or approval changed. Refresh Approvals and request a new decision.",
+                        "stale_validation",
+                    )
+                review_evidence = claim["payload"].get("evidence") or {}
+                # Older requests have no attestation to the current checks.
+                # A new pass cannot retroactively supply what the operator saw.
+                if not isinstance(review_evidence, dict) or review_evidence.get("paper_evidence") != paper_receipt:
+                    return _record_blocked_transition(
+                        "Paper policy or confirmation evidence changed after approval. Request a fresh review.",
                         "stale_validation",
                     )
                 if (claim["payload"].get("trigger_actor") == "gauntlet_workflow"
@@ -3067,6 +3122,7 @@ def _transition_stage_impl(
                         ),
                         "force": force_transition,
                         "execution_validation": execution_validation,
+                        **({"paper_evidence": paper_receipt} if paper_receipt else {}),
                         **({"confirmation_result_id": exit_confirmation_id} if exit_confirmation_id else {}),
                         **deferral,
                     }
@@ -3074,6 +3130,8 @@ def _transition_stage_impl(
                 now,
             ),
         )
+        if normalized_target=="live_graduated" and current_stage not in {"live_graduated","deployed"} and pool_quote:
+            pool_access.register(conn,strategy_id,pool_quote,now,actor,probation_context["version"])
         append_audit_summary(
             conn,
             strategy_id,
@@ -3600,16 +3658,9 @@ def resolve_brain_provider_model(
             "SELECT model, model_id FROM agents WHERE id = 'brain' LIMIT 1"
         ).fetchone()
 
-    if row:
-        saved_provider = str(row["model"] or "").strip()
-        saved_model = str(row["model_id"] or "").strip()
-        if saved_provider or saved_model:
-            return normalize_provider_and_model(
-                saved_provider or None,
-                saved_model,
-            )
-
-    return normalize_provider_and_model(*get_primary_provider_model())
+    return saved_brain_selection(
+        row["model"] if row else None, row["model_id"] if row else None, get_primary_provider_model,
+    )
 
 
 def _brain_default_model() -> tuple[str, str]:
@@ -3683,7 +3734,7 @@ async def _invoke_structured_decision(
     max_attempts: int = 3,
 ) -> tuple[BrainDecision, str]:
     """Call the LLM with strict JSON schema and parse deterministically."""
-    from forven.ai import call_ai
+    from forven.agent_billing import agent_text
 
     attempt = 0
     raw_response = ""
@@ -3692,7 +3743,7 @@ async def _invoke_structured_decision(
 
     while attempt < max_attempts:
         attempt += 1
-        raw_response = await call_ai(
+        raw_response = await agent_text(
             provider=provider,
             model=model,
             prompt=working_prompt,
@@ -4047,21 +4098,27 @@ def _get_completed_agent_tasks() -> list[dict]:
     """Get agent tasks that are done but not yet reviewed by Brain."""
     with get_db() as conn:
         rows = conn.execute(
-            """SELECT * FROM agent_tasks
+            f"""SELECT * FROM agent_tasks
             WHERE status = 'done'
+              AND NOT {MISSION_TASK_SQL}
+              AND CASE WHEN json_valid(input_data) THEN json_extract(input_data,'$.origin_mode') END
+                  IS NOT 'skeptic_evidence'
+              AND NOT EXISTS (SELECT 1 FROM research_attempts WHERE task_id=agent_tasks.id)
             ORDER BY completed_at DESC LIMIT 20"""
         ).fetchall()
         return [dict(r) for r in rows]
 
 
-def mark_agent_tasks_reviewed(task_ids: list[int]):
+def mark_agent_tasks_reviewed(task_ids: list[int], connection: sqlite3.Connection | None = None) -> None:
     """Mark agent tasks as reviewed so they don't show up again."""
     if not task_ids:
         return
     placeholders = ",".join("?" for _ in task_ids)
-    with get_db() as conn:
+    with get_db() if connection is None else nullcontext(connection) as conn:
         conn.execute(
-            f"UPDATE agent_tasks SET status = 'reviewed' WHERE id IN ({placeholders})",
+            f"UPDATE agent_tasks SET status = 'reviewed' WHERE status='done' AND id IN ({placeholders}) "
+            f"AND NOT {MISSION_TASK_SQL} "
+            "AND NOT EXISTS (SELECT 1 FROM research_attempts WHERE task_id=agent_tasks.id)",
             task_ids
         )
 
@@ -4218,19 +4275,30 @@ def assign_task_direct(
     strategy_id: str | None = None,
     priority: int = 0,
     source: str = "system",
+    *,
+    connection: sqlite3.Connection | None = None,
 ) -> int:
     """Insert task container and optionally gate with approval."""
     # Check the same canonical type that the worker receives. In particular,
     # whitespace around a required type cannot grant direct queue access.
     task_type = str(task_type or "").strip()
     kind = task_type.lower()
+    if experiment_review_active(agent_id, kind):
+        raise ValueError("Start experiment reviews through Missions.")
+    if kind == "research_comparison" and (
+        connection is None or not connection.in_transaction or source != "user" or agent_id != "simulation-agent"
+        or not isinstance(input_data, dict) or input_data.get("origin_mode") != "directed_mission"
+    ):
+        raise ValueError("Start directed comparisons through Missions.")
     needs_approval = kind in _approval_required_task_types()
     if needs_approval:
+        if connection is not None:
+            raise ValueError("Approval creation requires the separate approval transaction")
         task_type = kind
     approval_payload: dict | None = None
     display_id = ""
     task_id = 0
-    with get_db() as conn:
+    with (get_db() if connection is None else nullcontext(connection)) as conn:
         resolved_strategy_id = _resolve_task_strategy_id(
             conn,
             task_type,
@@ -4250,6 +4318,12 @@ def assign_task_direct(
             strategy_id=resolved_strategy_id,
             priority=priority,
             source=source,
+            # Explicit submissions are deduplicated by receipt in this same transaction.
+            deduplicate_title=not (
+                connection is not None and source == "user" and kind == "generate_strategies"
+                and isinstance(input_data, dict) and input_data.get("origin_mode") == "operator_idea"
+                and input_data.get("submission_id")
+            ),
         )
         if terminal_stage and kind != "post_mortem":
             conn.execute(
@@ -4321,7 +4395,7 @@ def assign_task_direct(
         return task_id
 
     log.info("Assigned task %s (%d) to %s: %s", display_id, task_id, agent_id, title)
-    log_activity("info", "brain", f"Direct task {display_id} -> {agent_id}: {title}")
+    log_activity("info", "brain", f"Direct task {display_id} -> {agent_id}: {title}", conn=connection)
     return task_id
 
 
@@ -4341,6 +4415,10 @@ def assign_task_with_approval(
     daily review log instead of being executed or queued for approval. The
     operator reviews suggestions in the log and implements them from the IDE.
     """
+    if experiment_review_active(agent_id, task_type):
+        raise ValueError("Start experiment reviews through Missions.")
+    if str(task_type or "").strip().lower() == "research_comparison":
+        raise ValueError("Start directed comparisons through Missions.")
     from forven.api_core import get_settings
     settings = get_settings()
 
@@ -4468,18 +4546,23 @@ def assign_task(
     priority: int = 0,
     require_approval: bool = False,
     source: str = "system",
-):
+    *,
+    connection: sqlite3.Connection | None = None,
+) -> int:
     """Route a task to an agent. Uses direct insertion by default.
 
     Set ``require_approval=True`` to go through the approvals table instead.
     All existing callers work unchanged because the new params have defaults.
     """
     if require_approval:
+        if connection is not None:
+            raise ValueError("Approval creation requires the separate approval transaction")
         return assign_task_with_approval(
             agent_id, task_type, title, description, input_data, strategy_id, priority, source,
         )
     return assign_task_direct(
         agent_id, task_type, title, description, input_data, strategy_id, priority, source,
+        connection=connection,
     )
 
 

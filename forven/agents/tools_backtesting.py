@@ -9,8 +9,8 @@ from uuid import uuid4
 
 import httpx
 
-from forven.db import get_db, parent_strategy_lineage_error
-from forven.strategy_creation import declared_registration_error, require_declared_idea
+from forven.db import agent_task_is_mission, get_db, parent_strategy_lineage_error
+from forven.strategy_creation import current_challenge, declared_registration_error, require_declared_idea
 from forven.verdict_engine import build_strategy_verdict_blob, get_overall_verdict
 
 from forven.agents.context import _current_agent_id_var, _current_strategy_id_var, _current_task_display_id_var
@@ -142,7 +142,7 @@ def _persist_task_strategy_link(strategy_id: str, cited_skills: list[str]) -> No
                 "SELECT id, output_data FROM agent_tasks WHERE display_id = ?",
                 (task_display_id,),
             ).fetchone()
-            if not row:
+            if not row or agent_task_is_mission(conn, row["id"]):
                 return
             conn.execute(
                 "UPDATE agent_tasks SET strategy_id = COALESCE(strategy_id, ?) WHERE id = ?",
@@ -528,11 +528,17 @@ def _tool_run_backtest(params: dict) -> str:
         bars = params.get("bars")
         options = {"bars": bars, "start_date": params.get("start_date"), "end_date": params.get("end_date")}
         created = creation_preview_time()
+        challenge = None
         if created:
             try:
-                require_declared_idea(_current_task_display_id_var.get())
+                plan = require_declared_idea(_current_task_display_id_var.get())
+                challenge = plan.experiment if plan else None
             except ValueError as exc:
                 return f"Backtest error: {exc}"
+        if challenge and (params.get("compare_entry_filter") is not True
+                          or backtest_params.get("assigned_probe") is not True
+                          or set(params) != {"asset", "timeframe", "strategy_type", "compare_entry_filter", "params"}):
+            return "Backtest error: the frozen assignment permits only its exact paired assigned_probe request."
         as_of = params.get("as_of")
         if strategy_type == "rule_engine" and "assigned_probe" in backtest_params and not params.get("compare_entry_filter"):
             return "Backtest error: an assigned probe requires compare_entry_filter=true."
@@ -558,7 +564,16 @@ def _tool_run_backtest(params: dict) -> str:
                 spec, target=target, peer=peer, timeframe=timeframe, created=created,
                 assigned=lead if replay else None,
             )
-            if any("normal" in observations for observations in study["markets"].values()):
+            if challenge:
+                from forven.strategy_creation import challenge_report_complete
+
+                # The audit log preserves only the first 500 characters. Prefix
+                # the tool response without changing the signed report or its digest.
+                complete = challenge_report_complete(_current_task_display_id_var.get(), study)
+                study = {"ok": complete, **study}
+                if challenge.registration_block:
+                    study["registration_block"] = challenge.registration_block
+            elif any("normal" in observations for observations in study["markets"].values()):
                 if not record_preview(kind="entry_filter", trials=2, request={
                     **({"assigned_probe": lead} if replay else {}),
                     "spec": spec, "target": target, "peer": peer, "timeframe": timeframe,
@@ -873,6 +888,11 @@ def _tool_register_strategy(params: dict) -> str:
     hypothesis_id, idea_error = _resolve_idea_for_registration(params.get("hypothesis_id"))
     if idea_error:
         return idea_error
+    try:
+        if current_challenge(_current_task_display_id_var.get()):
+            return "Error: register the frozen primary with forven_create_strategy and its exact prototype_params."
+    except ValueError as exc:
+        return f"Error: {exc}"
     provenance = _current_candidate_provenance()
     # Check lineage before the module is written: a rejected parent must not
     # leave a saved file that blocks a corrected retry under the same type_name.
@@ -1035,7 +1055,9 @@ def _tool_optimize_strategy(params: dict) -> str:
     options = {}
     try:
         if created := creation_preview_time():
-            require_declared_idea(_current_task_display_id_var.get())
+            plan = require_declared_idea(_current_task_display_id_var.get())
+            if plan and plan.experiment:
+                return "Optimization error: parameter search is outside this frozen discovery comparison."
             row, _ = _load_strategy_context(params["strategy_id"])
             # The optimizer resolves both fields from the strategy if either is absent.
             market = params.get("asset") if params.get("strategy_type") and params.get("asset") else row.get("symbol")
@@ -1246,7 +1268,22 @@ def _tool_backtesting(tool_name: str, params: dict) -> str:
     """Execute a Forven Backtesting tool. Routes to the backtesting client."""
     from forven.backtesting import get_client
 
-    if not _check_backtesting_available():
+    try:
+        challenge = current_challenge(_current_task_display_id_var.get())
+        if challenge:
+            if tool_name != "forven_create_strategy":
+                return "The frozen comparison permits only the assigned paired run_backtest before registration."
+            if params.get("parent_strategy_id"):
+                return json.dumps({"error": "A parent strategy was not assigned to this comparison."})
+            challenge.check_candidate(
+                params.get("strategy_type"), params.get("params"), params.get("symbol"), params.get("timeframe"),
+            )
+    except ValueError as exc:
+        return json.dumps({"error": str(exc)})
+
+    # The assigned registration is always local. Do not probe a remote API
+    # before the worker client's loopback and operator-access checks.
+    if not challenge and not _check_backtesting_available():
         return _BACKTESTING_FALLBACK_MSG
 
     if tool_name in _DATASET_TOOLS:
@@ -1275,7 +1312,7 @@ def _tool_backtesting(tool_name: str, params: dict) -> str:
             dead_error = _dead_market_error(params.get("symbol"), params.get("timeframe") or "1h")
             if dead_error:
                 return json.dumps({"error": dead_error})
-            provenance = _current_candidate_provenance()
+            provenance = None if challenge else _current_candidate_provenance()
             parent_strategy_id = str(params.get("parent_strategy_id") or "").strip() or None
 
             # Check if this is a certified strategy family that doesn't need rule-blobs
@@ -1312,13 +1349,21 @@ def _tool_backtesting(tool_name: str, params: dict) -> str:
                 result["id"] = result["strategy_id"]
             if isinstance(result, dict):
                 created_id = str(result.get("id") or result.get("strategy_id") or "")
-                _persist_strategy_provenance(created_id, provenance)
+                # The scheduled local writer already bound the authoring receipt.
+                if provenance is not None:
+                    _persist_strategy_provenance(created_id, provenance)
                 # Link the running creation task as register_strategy does: the
                 # runner only counts a creation task as successful once linked.
                 cited_skills = params.get("cited_skills")
                 _persist_task_strategy_link(created_id, cited_skills if isinstance(cited_skills, list) else [])
                 reason = result.get("untestable_reason")
-                if reason and require_declared_idea(_current_task_display_id_var.get()):
+                if challenge:
+                    # The local writer requires a verified pre-registration check. Never
+                    # spend a tenth preview or apply the generic variant-retry protocol.
+                    if not created_id or not result.get("trade_check") or reason:
+                        return json.dumps({"error": "The assigned registration did not supply its trade check. Stop."})
+                    trade_note = result["trade_check"]
+                elif reason and require_declared_idea(_current_task_display_id_var.get()):
                     trade_note = _candidate_trade_gate(created_id, started_at=started_at, untestable_reason=reason)
                 else:
                     trade_note = _candidate_trade_gate(created_id, started_at=started_at)
@@ -1447,6 +1492,8 @@ def _tool_backtesting(tool_name: str, params: dict) -> str:
             return f"Backtesting tool error ({tool_name}): HTTP {status_code} - {detail}{hint}"
         return f"Backtesting tool error ({tool_name}): HTTP {status_code}{hint}"
     except Exception as e:
+        if challenge:
+            return json.dumps({"error": str(getattr(e, "detail", e))[:400]})
         return f"Backtesting tool error ({tool_name}): {e}"
 
 

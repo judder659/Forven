@@ -1,7 +1,8 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { getAgentProviderHealth } from '$lib/api';
+	import { createRealtimeRefresh } from '$lib/utils/realtime';
 
 	interface ProviderWarning {
 		agent_id: string;
@@ -11,8 +12,6 @@
 
 	let warnings: ProviderWarning[] = [];
 	let dismissed = false;
-	let pollTimer: ReturnType<typeof setInterval> | null = null;
-
 	const POLL_MS = 60_000;
 	const SESSION_KEY = 'forven.agent_provider_banner.dismissed';
 
@@ -20,7 +19,9 @@
 		if (dismissed) return;
 		try {
 			const res = await getAgentProviderHealth();
-			warnings = res?.warnings ?? [];
+			if (Array.isArray(res?.warnings) && res.warnings.every(row => row && typeof row.provider === 'string')) {
+				warnings = res.warnings;
+			}
 		} catch {
 			// Best-effort hint; leave the prior state on error.
 		}
@@ -46,15 +47,11 @@
 		} catch {
 			dismissed = false;
 		}
-		void refresh();
-		pollTimer = setInterval(() => void refresh(), POLL_MS);
-	});
-
-	onDestroy(() => {
-		if (pollTimer !== null) {
-			clearInterval(pollTimer);
-			pollTimer = null;
-		}
+		const updates = createRealtimeRefresh(refresh, {
+			fallbackMs: POLL_MS, pollWhenWsOfflineOnly: false, wsEvents: [],
+		});
+		updates.start();
+		return updates.stop;
 	});
 
 	$: visible = !dismissed && warnings.length > 0;

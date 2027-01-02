@@ -4,6 +4,8 @@ import type { LiveFleet, LiveFleetStrategy, SchedulerJobSummary } from '$lib/api
 import {
 	buildAttentionItems,
 	cumulativePnlSeries,
+	realizedChart,
+	realizedSummary,
 	failingJobs,
 	formatAge,
 	groupConflicts,
@@ -107,11 +109,13 @@ describe('failingJobs', () => {
 	it('treats an ok run that reports a message as healthy', () => {
 		const jobs = [
 			job({ id: 'a', lastStatus: 'error', lastError: 'Job execution timed out' }),
-			job({ id: 'b', lastStatus: 'ok', lastError: '0 eligible of 16 scanned' }),
-			job({ id: 'c', lastStatus: 'error', enabled: false }),
+			job({ id: 'b', lastStatus: ' OK ', lastError: '0 eligible of 16 scanned' }),
+			job({ id: 'c', lastStatus: 'failed', enabled: false }),
 			job({ id: 'd', lastStatus: '' }),
+			job({ id: 'e', lastStatus: ' FAILED ' }),
+			job({ id: 'f', lastStatus: 'timeout' }),
 		];
-		expect(failingJobs(jobs).map((entry) => entry.id)).toEqual(['a']);
+		expect(failingJobs(jobs).map((entry) => entry.id)).toEqual(['a', 'e', 'f']);
 	});
 });
 
@@ -128,7 +132,8 @@ describe('buildAttentionItems', () => {
 						window_days: 30,
 						count: 84,
 						last_at: '2026-09-24T09:55:45+00:00',
-						last_reason: 'validated leverage 1.3 cannot be applied exactly at the exchange',
+						last_reason: 'Failed-open cooldown. Wait 0.4m before retrying.',
+						in_force_reason: 'validated leverage 1.3 cannot be applied exactly at the exchange',
 						top_reason: null,
 						top_count: 84,
 					},
@@ -263,6 +268,44 @@ describe('cumulativePnlSeries', () => {
 
 	it('returns nothing without closed trades', () => {
 		expect(cumulativePnlSeries([], 1000, null, NOW)).toEqual([]);
+	});
+});
+
+describe('dashboard realized windows', () => {
+	const history = {
+		base: 1000, measurement_status: 'partial' as const, measured_count: 3, incomplete_count: 2,
+		curve: [
+			{time: '2026-07-01T00:00:00Z', value: 1010, pnl: 10},
+			{time: '2026-09-18 12:00:00', value: 1004, pnl: -6},
+			{time: '2026-09-18T12:00:00.400Z', value: 1005, pnl: 1},
+			{time: '2026-09-25T12:00:00Z', value: 1005, pnl: 0, is_current: true},
+		],
+	};
+	const book = fleet([]);
+	book.generated_at = new Date(NOW).toISOString();
+	book.realized['30d'] = { ...book.realized['30d'], closed: 4, measured_count: 2, incomplete_count: 2,
+		measurement_status: 'partial', net_pnl_usd: null, measured_net_pnl_usd: -5.004 };
+	book.realized['7d'] = { ...book.realized['7d'], closed: 2, measured_count: 2, measurement_status: 'complete', net_pnl_usd: -5 };
+
+	it('uses the selected period and the fleet timestamp, before merging simultaneous closes', () => {
+		expect(realizedSummary(book.realized['30d'])).toMatchObject({
+			amount: -5.004, partial: true, coverage: '2 of 4 closes measured',
+		});
+		expect(realizedChart(history, book, '30d').at(-1)?.value).toBe(-5.004);
+		expect(realizedSummary(book.realized['7d'])).toMatchObject({amount: -5, partial: false});
+		const week = realizedChart(history, book, '7d');
+		expect(week.map(point => point.value)).toEqual([-5, -5]);
+		expect(week[0].timestamp).toBe('2026-09-18T12:00:00.400Z');
+	});
+
+	it('does not show an artificial zero or plot a mismatched snapshot', () => {
+		expect(realizedSummary(book.realized.all).amount).toBeNull();
+		expect(realizedSummary({ ...book.realized['30d'], measured_count: 0, incomplete_count: 4,
+			measured_net_pnl_usd: null })).toMatchObject({amount: null, coverage: '0 of 4 closes measured'});
+		expect(realizedSummary({ ...book.realized['30d'], measured_net_pnl_usd: 0 }).amount).toBe(0);
+		expect(realizedChart(history, null, '7d')).toEqual([]);
+		expect(realizedChart({...history, curve: history.curve.slice(0, 2)}, book, '7d')).toEqual([]);
+		expect(realizedChart({...history, curve: history.curve.map((p, i) => i === 2 ? {...p, value: 1010} : p)}, book, '30d')).toEqual([]);
 	});
 });
 

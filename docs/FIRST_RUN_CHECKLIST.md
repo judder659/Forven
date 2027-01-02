@@ -93,7 +93,9 @@ A fresh, keyless installation can show an [exchange recovery notice](https://for
 
 | Symptom | Where to check |
 |---|---|
-| Startup stops at preflight | Confirm `python -m forven.preflight` runs in the environment selected by the launcher. Do not delete databases to repair Python packages. |
+| Startup stops at preflight | On Windows run `.\.venv\Scripts\python.exe -m forven.preflight` from the checkout. On macOS or Linux run `python -m forven.preflight` in the activated environment. Do not delete databases to repair Python packages. |
+| Dashboard dependency check fails | With the services stopped, run `npm.cmd ci --prefix .\frontend` in PowerShell or `(cd frontend && npm ci)` in Bash from the repository root. Retry after the install succeeds. |
+| Windows exits immediately after **Stop Forven** | The stop persists. Review the [upgrade instructions](UPGRADE.md#4-install-and-start-the-selected-revision) before using **Start Forven** in the desktop launcher. |
 | Dashboard cannot connect | Check the backend URL, port and health first. For a protected server, configure both `FORVEN_API_KEY` and `FORVEN_OPERATOR_KEY` on the server, then restart and sign in. |
 | Data or jobs look missing | Verify `FORVEN_HOME`, `FORVEN_DATA_DIR` and `FORVEN_REPO_RESULTS_DIR`. Review **Diagnostics** and **Operations → Processes**. |
 | A launcher exits | Inspect `.tmp/logs/unified_backend.log` and `.tmp/logs/unified_frontend.log`. On Windows also check the corresponding `.err.log` files. Keep logs private. |

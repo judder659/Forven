@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { AgentFleet, AgentYield, FleetAgent, FleetProblemGroup } from '$lib/api/agentsHub';
+import type { AgentFleet, AgentYield, FleetAgent, FleetProblemGroup, SpendDetails } from '$lib/api/agentsHub';
 import { buildAttention, FAILED_GROUPS_SHOWN } from '$lib/utils/agentsHub/attention';
 import { canPause, fallbackNote, stateLine, typeLabel } from '$lib/utils/agentsHub/agents';
 import { failoverContext } from '$lib/utils/agentsHub/failover';
-import { fmtCost, fmtRate, fmtSeconds, fmtTokens } from '$lib/utils/agentsHub/format';
+import { fmtCost, fmtRate, fmtSeconds, fmtSpend, fmtTokens } from '$lib/utils/agentsHub/format';
 import { fleetHeadline } from '$lib/utils/agentsHub/headline';
 import { furthestReach, summarizeYield } from '$lib/utils/agentsHub/yield';
 import { jobCadence, jobGroup, jobHealth, jobNote } from '$lib/utils/agentsHub/schedules';
@@ -184,7 +184,7 @@ describe('fleetHeadline', () => {
 			},
 		});
 		const top = {
-			agentId: 'strategy-developer', created: 151, ideas: 124, spend: 4.14, costPerStrategy: 0.03,
+			agentId: 'strategy-developer', created: 151, ideas: 124, spend: 4.14,
 			reached: { quick_screen: 151, gauntlet: 11, paper: 0, live: 0 }, active: 1, graveyard: 150,
 			causes: [], judged: 106, untested: 44, examples: [], models: [],
 		};
@@ -197,7 +197,7 @@ describe('fleetHeadline', () => {
 		expect(fleetHeadline({ fleet: fleet(), yieldTop: null, producerName: null, attention: 0 })).toEqual([
 			'All 3 agents are idle.',
 			'No runs finished in the last 24 hours.',
-			'Nothing needs you.',
+			'No fleet alerts.',
 		]);
 	});
 });
@@ -215,7 +215,7 @@ describe('yield', () => {
 		expect(furthestReach(strategy('S5', 'live_graduated'))).toBe('live');
 	});
 
-	it('summarises the funnel, the causes and the cost per strategy for each producing agent', () => {
+	it('keeps total activity separate from the strategies each agent created', () => {
 		const data: AgentYield = {
 			days: 1, since: iso(1440),
 			strategies: [
@@ -233,7 +233,8 @@ describe('yield', () => {
 		expect(summary.graveyard).toBe(2);
 		expect(summary.untested).toBe(1);
 		expect(summary.judged).toBe(1);
-		expect(summary.costPerStrategy).toBeCloseTo(0.1);
+		expect(summary.spend).toBeCloseTo(0.3);
+		expect(summary).not.toHaveProperty('costPerStrategy');
 		expect(summary.causes.map((cause) => cause.key).sort()).toEqual(['below_bar', 'untestable']);
 		expect(summary.models).toEqual([
 			{ model: 'MiniMax-M3', created: 2, reachedGauntlet: 0 },
@@ -254,12 +255,14 @@ describe('schedules', () => {
 	});
 
 	it('never hides a failure and treats an OK run’s message as a note', () => {
-		expect(jobHealth({ enabled: true, last_status: 'error', last_run_at: iso(4) }).key).toBe('failing');
+		for (const status of ['error', ' failed ', 'TIMEOUT']) {
+			expect(jobHealth({ enabled: true, last_status: status, last_run_at: iso(4) }).key).toBe('failing');
+			expect(jobNote({ last_status: status, last_error: 'Job execution failed' })).toBe('');
+		}
 		expect(jobHealth({ enabled: false, last_status: 'error', last_run_at: iso(4) }).key).toBe('off');
 		expect(jobHealth({ enabled: true, last_status: 'ok', last_run_at: iso(4), running_since: iso(1) }).key).toBe('running');
 		expect(jobHealth({ enabled: true, last_status: null, last_run_at: null }).key).toBe('never');
 		expect(jobNote({ last_status: 'ok', last_error: '0 eligible of 18 scanned' })).toBe('0 eligible of 18 scanned');
-		expect(jobNote({ last_status: 'error', last_error: 'Job execution timed out' })).toBe('');
 	});
 });
 
@@ -280,6 +283,23 @@ describe('run actions', () => {
 		expect(result.failed).toEqual([{ id: 2, error: '409: No safe checkpoint' }]);
 		vi.doUnmock('$lib/api/core');
 	});
+
+	it('requires confirmations for agent state changes and bulk run results', async () => {
+		vi.resetModules();
+		const fetchApi = vi.fn()
+			.mockResolvedValueOnce({ id: 'brain', enabled: 0 })
+			.mockResolvedValueOnce({ id: 'brain', enabled: true });
+		vi.doMock('$lib/api/core', () => ({ fetchApi }));
+		const { setAgentEnabled, forEachRun } = await import('$lib/api/agentsHub');
+		await expect(setAgentEnabled('brain', false)).resolves.toBeUndefined();
+		await expect(setAgentEnabled('brain', false)).rejects.toThrow('did not confirm the agent state');
+		const results = new Map<number, unknown>([[1, { ok: true }], [2, { ok: false, error: 'No checkpoint' }]]);
+		const result = await forEachRun([1, 2, 3], id => Promise.resolve(results.get(id)), 1);
+		expect(result).toEqual({ ok: 1, failed: [
+			{ id: 2, error: 'No checkpoint' }, { id: 3, error: 'The server did not confirm this action.' },
+		] });
+		vi.doUnmock('$lib/api/core');
+	});
 });
 
 it('distinguishes a possible provider repair from a guaranteed fallback', () => {
@@ -294,4 +314,18 @@ it('distinguishes a possible provider repair from a guaranteed fallback', () => 
 	expect(items[0].detail).toContain('You can move this agent to MiniMax');
 	expect(items[1].detail).toContain('Connect a provider');
 	expect(items.map((row) => row.detail).join(' ')).not.toContain('runs fall back');
+});
+
+describe('spend labels', () => {
+	it('distinguishes date-only bounds, estimates, holds, free usage and missing receipts', () => {
+		const usage: SpendDetails = {
+			cost_status: 'day_only', cost_usd: 4.5, recorded_cost_usd: 0, day_only_usd: 4.5,
+			estimated_cost_usd: 0, reserved_cost_usd: 0, unavailable_calls: 0, pending_calls: 0, free_calls: 0,
+		};
+		expect(fmtSpend(usage)).toBe('Up to $4.50 (daily records)');
+		expect(fmtSpend({ ...usage, cost_status: 'estimated', day_only_usd: 0, estimated_cost_usd: 4.5 })).toBe('$4.50 · estimated');
+		expect(fmtSpend({ ...usage, cost_status: 'pending', cost_usd: 0, reserved_cost_usd: 0.15, pending_calls: 1 })).toBe('$0.15 reserved');
+		expect(fmtSpend({ ...usage, cost_status: 'free', cost_usd: 0, free_calls: 1 })).toBe('Free');
+		expect(fmtSpend({ ...usage, cost_status: 'unavailable', cost_usd: null, unavailable_calls: 1 })).toBe('Cost unavailable');
+	});
 });

@@ -1,0 +1,531 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Risk · Forven design preview</title>
+<style>
+:root {
+  --ink:var(--foreground,#f1f5fc);
+  --base:var(--background,#0b1018);
+  --muted-ink:color-mix(in srgb,var(--muted-foreground,#8292ab) 68%,var(--ink));
+  --panel:color-mix(in srgb,var(--card,#111824) 97%,var(--info,#518dff));
+  --rule:color-mix(in srgb,var(--border,#253246) 91%,var(--ink));
+  --hair:color-mix(in srgb,var(--border,#253246) 96%,var(--ink));
+  --track:color-mix(in srgb,var(--secondary,#202d41) 89%,var(--ink));
+  --blue:color-mix(in srgb,var(--info,#619fff) 65%,var(--ink));
+  --green:color-mix(in srgb,var(--success,#10b981) 72%,var(--ink));
+  --red:color-mix(in srgb,var(--destructive,#ff485c) 74%,var(--ink));
+  --amber:color-mix(in srgb,var(--warning,#ffaa36) 75%,var(--ink));
+  --azure:color-mix(in srgb,var(--chart-1,#346bff) 74%,white);
+  --teal:var(--chart-2,#2dd4bf);
+  --violet:color-mix(in srgb,var(--chart-4,#c084fc) 72%,var(--azure));
+  --gold:color-mix(in srgb,var(--chart-3,#fbbf24) 72%,var(--red));
+  --round:var(--radius,12px);
+  --space:clamp(16px,2.4vw,25px);
+  --gap:clamp(12px,1.8vw,20px);
+}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font:14px/1.45 "IBM Plex Sans",system-ui,var(--font-sans,sans-serif);font-variant-numeric:tabular-nums;-webkit-font-smoothing:antialiased}
+html.standalone{color-scheme:dark;background:var(--base)}
+.standalone body{padding:clamp(12px,3.5vw,46px)}
+main{max-width:1130px;margin:auto}
+h1,h2,h3,p,dl,dd{margin:0}
+h1{font-size:27px;letter-spacing:-1.1px;font-weight:670}
+h2{font-size:17px;letter-spacing:-.45px;line-height:1.3;font-weight:630}
+h3{font-size:14px;font-weight:600}
+button,select{color:inherit;font:inherit;cursor:pointer;border:none;background:transparent;padding:0}
+button,.flex,header,.between,nav,.tabs,.segment,.picker,.iconbox,.event,summary{display:flex;align-items:center;gap:8px}
+button{justify-content:center;min-height:34px;border-radius:7px;font-size:13px;font-weight:530;transition:background-color .15s,color .15s}
+button:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+button:hover,summary:hover{background:color-mix(in srgb,var(--ink) 6%,transparent)}
+svg{display:block;flex-shrink:0}
+.between,header,nav{justify-content:space-between}
+header{padding:4px 0 8px;gap:12px}
+.brand{gap:10px}
+.mark{color:var(--blue)}
+.segment{border:1px solid var(--rule);background:var(--panel);padding:3px;border-radius:9px;gap:2px}
+.segment button{min-height:29px;padding:0 14px;color:var(--muted-ink);border-radius:6px}
+.segment button[aria-pressed=true]{background:color-mix(in srgb,var(--blue) 16%,var(--panel));color:var(--blue);font-weight:650}
+.segment.small{padding:2px;border-radius:7px}
+.small button{font-size:12px;min-height:24px;width:30px;padding:0}
+#mode{margin-right:auto}
+#mode button:last-child[aria-pressed=true]{color:var(--amber);background:color-mix(in srgb,var(--amber) 12%,var(--panel))}
+.picker{position:relative;gap:6px;font-size:12px;font-weight:500;color:var(--muted-ink);padding:8px 4px;white-space:nowrap;border-radius:5px}
+.picker:hover{color:var(--ink)}
+.picker select{position:absolute;inset:0;opacity:0;width:100%;height:100%}
+.picker:focus-within{outline:2px solid var(--blue)}
+option{background:var(--panel);color:var(--ink)}
+.danger{color:var(--red);border:1px solid color-mix(in srgb,var(--red) 42%,transparent);background:color-mix(in srgb,var(--red) 7%,transparent);padding:0 12px;min-height:36px;font-weight:600}
+.danger:hover{background:color-mix(in srgb,var(--red) 17%,transparent)}
+nav{border-bottom:1px solid var(--rule);margin-bottom:var(--gap);gap:4px}
+.tabs{gap:clamp(14px,3vw,34px)}
+.tabs button{border-radius:0;position:relative;color:var(--muted-ink);font-size:13px;min-height:46px;padding:0 2px;gap:7px}
+.tabs button:hover,.text:hover{color:var(--ink);background:transparent}
+.tabs button[aria-pressed=true]{color:var(--blue);font-weight:620}
+.tabs button[aria-pressed=true]:after{content:"";position:absolute;bottom:-1px;left:0;right:0;height:2px;background:var(--blue)}
+.time,small,.dim,dt,footer{font-size:12px;color:var(--muted-ink);font-weight:400}
+.time{gap:5px}
+#status{margin-bottom:var(--gap)}
+.status{isolation:isolate;overflow:hidden;position:relative;padding:21px var(--space);gap:15px;display:flex;align-items:center;background:linear-gradient(104deg,color-mix(in srgb,var(--tone) 12%,var(--panel)),color-mix(in srgb,var(--tone) 4%,var(--panel)));border:1px solid color-mix(in srgb,var(--tone) 28%,var(--panel));border-radius:var(--round)}
+.status h2{font-size:clamp(20px,2.2vw,25px);letter-spacing:-.7px;margin-bottom:4px}
+.status p{color:color-mix(in srgb,var(--ink) 60%,var(--muted-ink));font-size:13px;max-width:650px}
+.iconbox{width:45px;height:45px;justify-content:center;flex-shrink:0;background:color-mix(in srgb,var(--tone) 12%,transparent);color:var(--tone);border-radius:50%}
+.status .iconbox{width:50px;height:50px;border:1px solid color-mix(in srgb,var(--tone) 16%,transparent)}
+.contours{position:absolute;right:-1px;top:0;width:55%;height:100%;color:var(--tone);z-index:-1;opacity:.48;mask-image:linear-gradient(90deg,transparent 2%,black 68%,#0009)}
+.status button{margin-left:auto;white-space:nowrap;background:color-mix(in srgb,var(--panel) 90%,var(--tone));border:1px solid color-mix(in srgb,var(--tone) 30%,var(--panel));padding:0 10px;font-size:12px}
+.status button:hover{border-color:var(--tone)}
+#content,.stack,.grid{display:grid;gap:var(--gap);min-width:0}
+.grid{grid-template-columns:1fr 1.08fr}
+.card,dialog{background:var(--panel);border:1px solid var(--rule);padding:var(--space);border-radius:var(--round);min-width:0}
+.card{display:flex;flex-direction:column}
+.subtitle{color:var(--muted-ink);font-size:12.5px;margin-top:5px}
+.heading{min-height:34px}
+.info{width:30px;color:var(--muted-ink)}
+.text{color:var(--blue);min-height:30px;font-size:13px;gap:6px}
+.text:hover{text-decoration:underline;text-underline-offset:4px}
+.bottom{border-top:1px solid var(--hair);margin-top:auto;padding-top:10px;margin-bottom:-6px;display:flex;align-items:center;justify-content:space-between}
+.chart{display:flex;align-items:center;justify-content:space-between;gap:clamp(10px,1.8vw,30px);margin:auto 0;padding:20px 0}
+.donut{position:relative;width:49%;max-width:201px;aspect-ratio:1;flex-shrink:0}
+.donut svg{width:100%;height:100%;overflow:visible}
+.donut circle{transition:opacity .15s,stroke-width .15s;cursor:pointer}
+.center{display:flex;flex-direction:column;align-items:center;justify-content:center;position:absolute;inset:0;pointer-events:none}
+.center b{font-size:clamp(27px,3vw,36px);letter-spacing:-1px;line-height:1.15;font-weight:620}
+.center span{font-size:12px;color:var(--muted-ink)}
+.legend{flex:1}
+.legend button{width:100%;padding:0 3px;font-size:13px;gap:8px;min-height:clamp(34px,3.6vw,43px)}
+.legend strong{margin-left:auto;font-weight:600}
+.swatch{width:10px;height:10px;background:var(--c);border-radius:3px;display:inline-block;flex-shrink:0}
+.meters{display:grid;gap:4px;margin:11px 0 14px}
+.meter{width:100%;display:grid;gap:8px;justify-content:stretch;padding:7px 0;font-size:13px;text-align:left}
+.meter .flex{gap:6px}
+.meter svg,.arrow{color:var(--muted-ink)}
+.meter b{font-weight:620}
+.meter .dim{font-size:inherit}
+.track{display:block;width:100%;border-radius:6px;height:7px;background:var(--track);overflow:hidden}
+.fill{display:block;height:100%;width:var(--used);background:var(--tone,var(--blue));border-radius:6px}
+.event{width:100%;text-align:left;gap:12px;justify-content:flex-start;padding:13px 0;border-bottom:1px solid var(--hair);border-radius:0;min-height:56px}
+.event:last-child{border-bottom:none;padding-bottom:0}
+.event .iconbox{width:32px;height:32px;border-radius:9px}
+.event .copy{flex:1}
+.event small,.event b,.block{display:block}
+.event b{font-weight:550}
+.event small{margin-top:2px}
+.event time{font-size:12px;color:var(--muted-ink);font-weight:400}
+.history .heading{margin-bottom:3px}
+footer{justify-content:center;margin:17px 0 4px;gap:6px}
+details{border-bottom:1px solid var(--hair)}
+details:last-child{border:none}
+summary{cursor:pointer;list-style:none;gap:10px;padding:16px 0;font-size:13px;font-weight:550}
+summary::-webkit-details-marker{display:none}
+summary .arrow{transition:transform .16s}
+details[open] summary .arrow{transform:rotate(90deg)}
+summary .right{font-size:12px;color:var(--tone,var(--muted-ink));margin-left:auto;text-align:right}
+summary small{display:block;margin-top:2px}
+details>div{padding:0 0 18px;font-size:13px}
+details p,dialog p,.description{color:var(--muted-ink);font-size:13px;line-height:1.6}
+dl{margin:10px 0 0}
+dl>div{display:flex;align-items:baseline;justify-content:space-between;padding:7px 0;gap:12px}
+dd{font-size:13px;font-weight:550;text-align:right}
+dt{font-size:13px}
+.filters{display:flex;gap:4px;flex-wrap:wrap;margin:14px 0 6px}
+.filters button{border:1px solid var(--rule);padding:0 11px;font-size:12px;min-height:31px}
+.filters button[aria-pressed=true]{background:color-mix(in srgb,var(--blue) 13%,transparent);border-color:var(--blue);color:var(--blue)}
+.band{display:flex;height:10px;border-radius:6px;overflow:hidden;gap:3px;margin:8px 0}
+.direction{margin:21px 0 0}
+.notice{padding:12px 14px;background:color-mix(in srgb,var(--tone) 7%,var(--panel));border-radius:8px;font-size:13px;line-height:1.55;border-left:3px solid var(--tone)}
+.empty{padding:38px 8px;text-align:center;display:grid;gap:9px;justify-items:center;margin:auto}
+.empty p{max-width:380px}
+dialog{width:min(425px,calc(100% - 26px));color:var(--ink);background:var(--panel);box-shadow:0 18px 70px #0005;margin:auto;max-height:90%;overflow:auto}
+dialog::backdrop{background:#050915aa;backdrop-filter:blur(3px)}
+dialog h2{font-size:19px}
+dialog .between{margin-bottom:12px}
+dialog .close{width:32px;color:var(--muted-ink)}
+dialog p+p,dialog .notice,dialog .actions{margin-top:17px}
+.actions{justify-content:flex-end;flex-wrap:wrap}
+.outline{border:1px solid var(--rule);padding:0 15px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+@media(min-width:940px){
+  .status{padding-block:26px}
+  .chart{justify-content:space-around}
+  .legend{max-width:190px}
+  .meter{padding-block:10px}
+  .meter,.legend button,.tabs button,.event{font-size:14px}
+  .event{padding-block:15px}
+  .subtitle,.status p{font-size:14px}
+  .meters{margin-block:15px 18px}
+  h2{font-size:19px}
+}
+@media(max-width:800px){
+  .grid{grid-template-columns:1fr 1.05fr}
+  .chart{gap:10px}
+  .status{gap:12px}
+  .legend button{gap:6px}
+  .tabs{gap:17px}
+  .center span{font-size:11px}
+}
+@media(max-width:695px){
+  .tabs svg{display:none}
+  .grid{grid-template-columns:1fr}
+  .chart{justify-content:space-evenly;gap:22px}
+  .donut{width:46%;max-width:169px}
+  .legend{max-width:200px}
+  .legend button{min-height:38px}
+  .meter{padding-block:8px}
+  .status{flex-wrap:wrap;padding-block:16px;gap:10px}
+  .status .message{flex:1}
+  .status .iconbox{width:40px;height:40px}
+  .status .iconbox svg{width:24px}
+  .status p{font-size:12px}
+  .status button{padding:0 8px}
+  .mark{display:none}
+  .segment:not(.small) button{padding-inline:10px}
+  header{gap:9px}
+  h1{font-size:23px}
+  .danger{padding:0 9px;font-size:12px}
+  .picker{font-size:11px}
+  .contours{width:44%}
+}
+@media(max-width:565px){
+  header{display:grid;grid-template-columns:1fr auto;gap:10px;padding:1px 0}
+  #mode{grid-row:2}
+  .brand{gap:7px}
+  .mark{display:block;width:22px}
+  .picker{grid-row:2;justify-self:end;font-size:12px}
+  .segment:not(.small) button{padding-inline:13px}
+  .time{display:none}
+  .tabs{width:100%;justify-content:space-between;gap:5px}
+  .tabs button{font-size:12.5px;min-height:44px}
+  .status{display:grid;grid-template-columns:auto 1fr;align-items:start;gap:7px 10px}
+  .status button{grid-column:2;margin:0;justify-self:start;min-height:30px}
+  .status .iconbox{width:32px;height:32px}
+  .status .iconbox svg{width:21px}
+  .status h2{font-size:18px}
+  .contours{opacity:.25}
+  .event{gap:9px}
+  .event .arrow{display:none}
+  .chart{gap:14px}
+  .bottom{margin-bottom:-4px}
+  .mobile{display:inline}
+  footer{font-size:11px}
+}
+@media(min-width:566px){.mobile{display:none}}
+@media(max-width:350px){
+  :root{--space:12px}
+  .tabs button{font-size:11.5px}
+  .legend button{font-size:12px}
+  .chart{gap:8px}
+  .status .iconbox,.mark{display:none}
+  .status{display:flex}
+  .status button{margin-right:auto}
+  .meter{font-size:12px}
+  .small button{width:24px}
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="brand flex">
+      <svg class="mark" width="26" height="26" viewBox="0 0 24 24" fill="currentColor" aria-label="Forven"><path d="M2 2h21l-3 5H2zm0 8h15l-3 5H2zm0 8h9l-3 5H2z"/></svg>
+      <h1>Risk</h1>
+    </div>
+    <div class="segment" role="group" id="mode" aria-label="View positions for">
+      <button data-mode="Paper">Paper</button><button data-mode="Live">Live</button>
+    </div>
+    <label class="picker">
+      <span id="sample"></span>
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+      <select id="scenario" aria-label="Preview a sample scenario">
+        <option value="normal">Normal</option>
+        <option value="warning">Near limit</option>
+        <option value="halt">Halted</option>
+        <option value="stale">Stale data</option>
+        <option value="recovery">Recovery</option>
+        <option value="pool">Shared capital</option>
+      </select>
+    </label>
+    <button class="danger" data-action="halt">Emergency halt</button>
+  </header>
+  <nav aria-label="Risk sections">
+    <div class="tabs"></div>
+    <div class="time flex"></div>
+  </nav>
+  <div id="status" role="status"></div>
+  <div id="content"></div>
+  <footer class="flex"></footer>
+  <div id="announce" class="sr" role="status"></div>
+</main>
+<dialog aria-labelledby="dialog-title"><div class="between"><h2 id="dialog-title"></h2><button class="close" aria-label="Close"></button></div><div id="detail"></div></dialog>
+<script>
+
+const $ = selector => document.querySelector(selector);
+const root = document.documentElement;
+if (!getComputedStyle(root).getPropertyValue('--background')) root.classList.add('standalone');
+const paths = {
+  check:'M9 12l2 2 4-4 M12 2l8 3v6c0 5-3 9-8 11-5-2-8-6-8-11V5z',
+  warning:'M12 3 1.8 21h20.4L12 3z M12 10v4m0 3v.2',
+  halt:'M8 2h8l6 6v8l-6 6H8l-6-6V8z M9.5 9v6m5-6v6',
+  grid:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+  pie:'M10 3a9 9 0 1 0 11 11H10z M14 2v8h8a9 9 0 0 0-8-8Z',
+  sliders:'M3 7h4m4 0h10M3 17h10m4 0h4 M7 4h4v6H7z M13 14h4v6h-4z',
+  pulse:'M2 12h5l3-9 4 18 3-9h5',
+  clock:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2',
+  arrow:'M4 12h16m-6-6 6 6-6 6', right:'m9 6 6 6-6 6',
+  info:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 11v5m0-9v.3',
+  lock:'M5 10h14v11H5z M8 10V7a4 4 0 1 1 8 0v3m-4 5v2',
+  close:'M6 6l12 12M6 18 18 6',
+  layers:'m12 3 10 5-10 5L2 8z M2 12l10 5 10-5M2 16l10 5 10-5',
+  trend:'M3 18l7-7 4 4 7-9m-6 0h6v6',
+  eye:'M2 12Q12 -3 22 12 12 27 2 12z M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
+  offline:'M2 2l20 20M8 5q8-3 14 3M2 8l2-1m1 5 2-1m5-1q4 0 7 2M8 16q4-3 8 0m-4 4h.1'
+};
+const icon = (key,size=16) => '<svg aria-hidden="true" width="'+size+'" height="'+size+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[key]+'"/></svg>';
+const tone = name => 'style="--tone:var(--'+name+')"';
+const usd = value => '$'+value.toLocaleString('en-US',{maximumFractionDigits:2});
+const pct = value => Number(value.toFixed(2))+'%';
+const facts = rows => '<dl>'+rows.map(([a,b])=>'<div><dt>'+a+'</dt><dd>'+b+'</dd></div>').join('')+'</dl>';
+const notice = (color,copy) => '<div class="notice" '+tone(color)+'>'+copy+'</div>';
+const swatch = asset => '<i class="swatch" style="--c:var(--'+colors[asset]+')"></i>';
+const chevron = '<span class="arrow">'+icon('right',15)+'</span>';
+const link = (tab,copy) => '<button class="text" data-tab="'+tab+'">'+copy+icon('arrow',15)+'</button>';
+const summary = (name,value,body,color='muted-ink',prefix='') => '<details><summary>'+prefix+'<span>'+name+'</span><span class="right" '+tone(color)+'>'+value+'</span>'+chevron+'</summary><div>'+body+'</div></details>';
+const empty = (title,copy) => '<div class="empty"><span class="iconbox" '+tone('amber')+'>'+icon('offline',22)+'</span><h3>'+title+'</h3><p class="description">'+copy+'</p></div>';
+const tabs = {Overview:'grid',Exposure:'pie',Safeguards:'sliders',Activity:'pulse'};
+$('.tabs').innerHTML = Object.entries(tabs).map(([name,key])=>'<button data-tab="'+name+'">'+icon(key)+name+'</button>').join('');
+$('.danger').insertAdjacentHTML('afterbegin',icon('halt'));
+$('.close').innerHTML = icon('close',18);
+const colors = {BTC:'azure',ETH:'teal',SOL:'violet',LINK:'gold'};
+// Independent fixtures. Only the live positions count toward account limits.
+const positions = {
+  Paper:[
+    ['BTC','Trend follow','Long',55,2200],['ETH','Range breakout','Long',40,1600],
+    ['BTC','Mean reversion','Short',35,1400],['SOL','Momentum','Long',30,1200],
+    ['ETH','Pullback','Long',20,1000],['LINK','Channel fade','Short',20,800]
+  ],
+  Live:[
+    ['ETH','Range breakout','Long',96,3600],['BTC','Trend follow','Long',72,3000],
+    ['SOL','Momentum','Short',48,2000],['LINK','Channel fade','Short',24,1200]
+  ]
+};
+let mode='Paper', tab='Overview', unit='%', filter='All', scenario='normal';
+const isPaper = () => mode==='Paper';
+const stale = () => scenario==='stale';
+const shared = () => scenario==='pool';
+const sum = (rows,index=3) => rows.reduce((v,row)=>v+row[index],0);
+const current = () => positions[mode];
+const aggregate = () => Object.keys(colors).map(asset=>[asset,sum(current().filter(r=>r[0]===asset))]).sort((a,b)=>b[1]-a[1]);
+const statusCopy = () => ({
+  normal:['green','check',mode+' trading allowed','All '+current().length+' positions have stops. No active halts.','System checks'],
+  warning:['amber','warning','Daily loss is near the limit','Live equity is down 3.2% today. Both modes pause at 4%.','Review loss'],
+  halt:['red','halt','Trading halted','New paper and live entries are paused. Live exits need verification.','Review halt'],
+  stale:['amber','offline','Trading status unknown','Last confirmed at 14:05 UTC. Current balances and positions are unavailable.','Check data'],
+  recovery:['amber','warning','One position needs review','The BTC position differs from the exchange record. New live entries are paused.','Review BTC'],
+  pool:['green','check','Shared capital active','4 live strategies share one account. All positions have stops.','System checks']
+})[scenario];
+function statusPanel(){
+  const [color,symbol,title,desc,action]=statusCopy();
+  const waves = Array.from({length:24},(_,n)=>'<path d="M0 '+(100+n*4)+' C165 '+(-95+8*n)+' 222 '+(215-4*n)+' 387 '+(70-4*n)+' C538 '+(-65-3*n)+' 590 '+(20+6*n)+' 700 '+(68+4*n)+'"/>').join('');
+  return '<section class="status" '+tone(color)+'><svg class="contours" viewBox="0 0 680 110" preserveAspectRatio="none" fill="none" stroke="currentColor" stroke-width=".85" aria-hidden="true">'+waves+'</svg><span class="iconbox">'+icon(symbol,28)+'</span><div class="message"><h2>'+title+'</h2><p>'+desc+'</p><small class="mobile">'+(stale()?'':'Checked at 14:32 UTC')+'</small></div><button data-action="status">'+action+icon('right',14)+'</button></section>';
+}
+function accountLimits(){
+  if(shared()) return [
+    ['Loss under stress',320,500,20000,'Estimated loss if stops slip during a fast move. The approved cap also applies.'],
+    ['Margin reserved',2900,8000,20000,'Collateral reserved across all four strategies.'],
+    ['Daily loss room',320,600,20000,'Projected loss compared with the remaining daily allowance.'],
+    ['Drawdown room',320,1200,20000,'Projected loss compared with the remaining allowance from peak equity.']
+  ];
+  const equity=20000, start=equity/(scenario==='warning' ? .968 : .99), peak=equity/.96;
+  return [
+    ['Daily loss',start-equity,start*.04,start,'The drop from today’s opening balance of '+usd(start)+'. A daily loss of 4% pauses both paper and live entries.'],
+    ['Drawdown',peak-equity,peak*.10,peak,'The drop from peak account equity of '+usd(peak)+'. The drawdown halt applies across both trading modes.'],
+    ['Portfolio risk',sum(positions.Live),400,equity,'Estimated loss at stops across the four live positions, as a share of live equity. Paper positions are excluded.'],
+    ['Largest trade',Math.max(...positions.Live.map(r=>r[3])),200,equity,'The largest single loss at a stop is the ETH long. This limit applies to each live trade separately.']
+  ];
+}
+const meter = (used,color) => '<span class="track" aria-hidden="true"><span class="fill" style="--tone:var(--'+color+');--used:'+Math.min(100,used)+'%"></span></span>';
+function limitsCard(){
+  const label = shared()?'Shared account limits':'Live account limits';
+  const heading = '<div class="between heading"><h2>'+label+'</h2>'+ (stale()?'':'<div class="segment small" role="group" aria-label="Units for limits">'+['%','$'].map(u=>'<button aria-label="'+(u==='%'?'Percent':'Dollars')+'" aria-pressed="'+(unit===u)+'" data-unit="'+u+'">'+u+'</button>').join('')+'</div>')+'</div>';
+  const readings=accountLimits().map(([name,value,limit,basis],i)=>{
+    const fmt=v=>unit==='%'?pct(100*v/basis):usd(v);
+    const used=value/limit*100;
+    const color=used>=100?'red':used>=75?'amber':'blue';
+    return '<button class="meter" data-limit="'+i+'"><span class="between"><span class="flex">'+name+icon('info',13)+'</span><span><b '+(used>=75?'style="color:var(--'+color+')"':'')+'>'+fmt(value)+'</b><span class="dim"> / '+fmt(limit)+'</span></span></span>'+meter(used,color)+'</button>';
+  }).join('');
+  const sub=shared()?'Projected losses against remaining allowances.':isPaper()?'A live account halt pauses paper trading too.':'$20,000 equity · −'+usd(accountLimits()[0][1])+' today';
+  return '<section class="card">'+heading+(stale()?empty('Limits unavailable','Both account and risk readings are needed.'):'<p class="subtitle">'+sub+'</p><div class="meters">'+readings+'</div>')+'<div class="bottom">'+link('Safeguards','Review safeguards')+'</div></section>';
+}
+function chartCard(){
+  const title='<div class="between heading"><h2>'+mode+' risk by asset</h2><button class="info" data-action="chart" aria-label="How risk by asset is calculated">'+icon('info',16)+'</button></div>';
+  const breakdown=aggregate(), total=sum(current());
+  let offset=0;
+  const arcs=breakdown.map(([asset,amount])=>{
+    const share=100*amount/total;
+    const arc='<circle data-asset="'+asset+'" cx="100" cy="100" r="82" pathLength="100" fill="none" stroke="var(--'+colors[asset]+')" stroke-width="22" stroke-dasharray="'+(share-1)+' '+(101-share)+'" stroke-dashoffset="'+(-offset-.5)+'" transform="rotate(-90 100 100)"/>';
+    offset+=share;
+    return arc;
+  }).join('');
+  const legend=breakdown.map(([asset,value])=>'<button data-asset="'+asset+'" aria-label="Inspect '+asset+', '+pct(100*value/total)+' of stop risk">'+swatch(asset)+asset+'<strong>'+pct(100*value/total)+'</strong></button>').join('');
+  const graph='<p class="subtitle">Share of potential loss at stop prices</p><div class="chart"><div class="donut"><svg viewBox="0 0 200 200" aria-hidden="true">'+arcs+'</svg><div class="center"><b>'+current().length+'</b><span>positions</span></div></div><div class="legend">'+legend+'</div></div>';
+  return '<section class="card">'+title+(stale()?empty('Exposure unknown','Positions are hidden until the feed recovers.'):graph)+'<div class="bottom">'+link('Exposure','View positions')+'</div></section>';
+}
+function exposure(){
+  if(stale())return '<section class="card">'+empty('Positions unavailable','The last account read is out of date. Open positions may still exist.')+'</section>';
+  const rows=current().filter(r=>filter==='All'||r[0]===filter);
+  const filters=['All',...aggregate().map(r=>r[0])].map(asset=>'<button data-filter="'+asset+'" aria-pressed="'+(asset===filter)+'">'+asset+'</button>').join('');
+  const intro=isPaper()?'Each strategy trades its own $10,000 simulated balance. These positions use no live budget.':shared()?'Four strategies use the same balance. The stress test includes gaps, slippage and fees.':'These positions share a $20,000 live account. Select a row to inspect the position size and stop risk.';
+  const list=rows.map(([asset,name,side,risk,size])=>summary(asset+' · '+side+'<small>'+name+'</small>',usd(risk)+' at stop',facts([
+    ['Position size',usd(size)],['Estimated loss at stop',usd(risk)],['Share of '+(isPaper()?'strategy balance':'live equity'),pct(100*risk/(isPaper()?10000:20000))],
+    ['Stop status',scenario==='recovery'&&!isPaper()&&asset==='BTC'?'Check exchange':'Recorded']
+  ]),scenario==='recovery'&&!isPaper()&&asset==='BTC'?'amber':'ink',swatch(asset))).join('');
+  const groups=[['Majors',['BTC','ETH']],['Altcoins',['LINK','SOL']]].map(([name,assets])=>{
+    const matches=rows.filter(r=>assets.includes(r[0]));
+    if(!matches.length)return '';
+    const long=sum(matches.filter(r=>r[2]==='Long')), short=sum(matches)-long;
+    return '<div class="direction"><div class="between"><h3>'+name+'</h3><small>'+usd(long+short)+' at stops</small></div><div class="band" aria-hidden="true"><span style="flex:'+long+';background:var(--azure)"></span><span style="flex:'+short+';background:var(--violet)"></span></div><div class="between"><small>Long '+usd(long)+'</small><small>Short '+usd(short)+'</small></div></div>';
+  }).join('');
+  const wallet = isPaper()?'':shared()?summary('Shared account','4 strategies',facts([['Available collateral','$17,100'],['Margin reserved','$2,900'],['Pending exits','0'],['Approval','Current']])):summary('Wallet capacity','2 wallets',facts([['Long margin','$1,900 / $4,000'],['Short margin','$1,000 / $4,000']]));
+  return '<div class="grid"><section class="card"><h2>'+mode+' positions</h2><p class="subtitle">'+intro+'</p><div class="filters" role="group" aria-label="Filter positions">'+filters+'</div>'+list+'</section><div class="stack" style="align-content:start"><section class="card"><h2>Risk by group</h2><p class="subtitle">'+(filter==='All'?'All assets':filter)+' · Estimated loss at stops by direction</p>'+groups+'</section><section class="card"><h2>Position details</h2>'+summary('How to read stop risk','', '<p>Position size is the value of a trade. Stop risk estimates the loss if the stop fills at its trigger price. Actual fills can differ. Opposing trades are shown separately.</p>')+wallet+summary('Position sizing',isPaper()?'Independent':shared()?'Shared':'Equal share','<p>'+(isPaper()?'Each position is measured against its own strategy’s balance.':shared()?'Strategies compete for remaining margin and risk capacity. A request can be reduced or held.':'Each strategy has a $5,000 position ceiling. A lower manual ceiling can further reduce that size.')+'</p>')+'</section></div></div>';
+}
+
+
+function safeguards(){
+  const live = !isPaper();
+  const policy=stale()?empty('Current safeguards unverified','The risk feed is unavailable. No settings can be changed.'):
+    summary('Trading halts',scenario==='halt'?'Active':'Standing by','<p>Daily loss and drawdown halts pause new entries in both modes. Resetting a halt requires a separate review of the current account.</p>',scenario==='halt'?'red':'green',icon('halt'))+
+    summary('Market conditions','Observe','<p>The regime gate records signals that would be blocked in current market conditions. Observation alone does not block entries.</p>','blue',icon('eye'))+
+    summary('Account baselines','Live equity',facts([['Current equity','$20,000'],['Start of day',shared()?'$20,200':usd(accountLimits()[0][3])],['Peak equity',shared()?'$21,000':usd(accountLimits()[1][3])]])+'<p>Resetting the baselines changes how daily loss and drawdown are measured. A current wallet balance and operator review are required.</p>','muted-ink',icon('trend'));
+  let rules=live?
+    summary('Liquidity checks','Enforced',facts([['Minimum daily volume','$5,000,000'],['Maximum spread','0.1%'],['Maximum depth share','5%'],['Maximum price impact','0.15%']])+'<p>Orders outside these limits are blocked before submission.</p>','green')+
+    summary('Capital allocation',shared()?'Shared':'Equal share','<p>'+(shared()?'Each request is checked against available margin, stressed loss and emergency reserves.':'Four strategies each receive up to $5,000 in position size. A lower manual cap takes precedence.')+'</p>')+
+    summary('Opposing positions',shared()?'Net by asset':'Separate wallets','<p>'+(shared()?'The exchange sees the net position. Each strategy still needs its own protection.':'Long and short positions use separate wallets, each with a margin limit.')+'</p>'):
+    summary('Simulated balance','$10,000 each','<p>Each strategy runs separately. A paper loss does not use any of the live loss allowance.</p>')+
+    summary('Live qualification','Review required','<p>Paper results must pass the current qualification rules before operator review. A first live trial requires its own approval and verification.</p>');
+  return '<div class="grid"><section class="card"><h2>Account safeguards</h2><p class="subtitle">These checks affect both modes.</p>'+policy+'</section><section class="card"><h2>'+mode+' rules</h2><p class="subtitle">Sample settings · Read only</p>'+(stale()?'<div class="empty">Waiting for a current report.</div>':rules)+'</section></div>'+ (stale()?'':'<section class="card"><h2>'+ (shared()?'Shared capital':'Live account')+' limits</h2><p class="subtitle">Select a limit to see how it works.</p>'+accountLimits().map(([name,v,max,basis,copy])=>summary(name,usd(max)+' · '+pct(100*max/basis),'<p>'+copy+'</p>'+facts([['Used',usd(v)],['Remaining',usd(max-v)]]))).join('')+'</section>');
+}
+function events(){
+  const active=isPaper()?'BTC':'ETH';
+  const list=[
+    ['14:32','check','green','Position checks passed',current().length+' '+mode.toLowerCase()+' positions checked · No missing stops','The latest check found a stop for every position. A recorded stop does not guarantee a fill.'],
+    ['14:18','trend','blue',active+' long opened',isPaper()?'Trend follow · $55 at risk':'Range breakout · $96 at risk','The position passed the applicable entry checks. The amount at risk is the estimated loss at its stop.'],
+    ['13:54','eye','violet','SOL signal flagged','Market filter in observe mode · No order blocked','The market conditions filter recorded a potential restriction. In observe mode it has no effect on execution.'],
+    ['13:10','pulse','teal',isPaper()?'Simulation checked':'Liquidity check passed',isPaper()?'Strategy balances verified':'LINK sell · Spread within limits',isPaper()?'Paper strategies have separate balances and do not share a risk limit.':'Volume, spread, depth and expected price impact were within the sample limits.'],
+    ['12:35','check','green','Account checks passed','Price feed, order service and wallet verified','The services responded at the time of this check.']
+  ];
+  if(scenario!=='normal'&&!shared()){
+    const [color,key,name,description]=statusCopy();
+    if(stale())list.splice(0,2);
+    else list.shift();
+    list.unshift(['14:32',key,color,name,description,'status']);
+  }
+  if(shared())list[2]=['13:54','layers','violet','SOL position size reduced','Shared capital · Margin limit','The request was reduced to fit the available margin. The approved stress allowance was checked separately.'];
+  return list;
+}
+function historyCard(all=false){
+  const rows=events().slice(0,all?5:3).map(([when,key,color,name,description],index)=>'<button class="event" data-event="'+index+'"><span class="iconbox" '+tone(color)+'>'+icon(key,17)+'</span><span class="copy"><b>'+name+'</b><small>'+description+'</small></span><time>'+when+'</time>'+chevron+'</button>').join('');
+  return '<section class="card history"><div class="between heading"><h2>'+(all?mode+' activity':'Recent activity')+'</h2>'+(all?'<small>Today · UTC</small>':link('Activity','View all'))+'</div>'+rows+'</section>';
+}
+function render(){
+  $('#sample').textContent='Sample · '+$('#scenario').selectedOptions[0].textContent;
+  document.querySelectorAll('[data-mode]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.mode===mode));
+  document.querySelectorAll('.tabs button').forEach(b=>b.setAttribute('aria-pressed',b.dataset.tab===tab));
+  $('.time').innerHTML=icon('clock',13)+(stale()?'Last update 14:05 UTC':'Updated 14:32 UTC');
+  $('#status').innerHTML=statusPanel();
+  $('#content').innerHTML=tab==='Overview'?'<div class="grid">'+chartCard()+limitsCard()+'</div>'+historyCard():
+    tab==='Exposure'?exposure():tab==='Safeguards'?safeguards():historyCard(true);
+  $('footer').innerHTML=icon('lock',13)+'Preview only · Sample data · No account connected';
+  $('#announce').textContent=mode+' · '+tab+' · '+(filter==='All'?'':filter);
+}
+const dialog=$('dialog');
+function show(title,body,actions=''){
+  $('#dialog-title').textContent=title;
+  $('#detail').innerHTML=body+'<div class="actions flex"><button class="outline" data-action="close">'+(actions?'Cancel':'Done')+'</button>'+actions+'</div>';
+  if(!dialog.open)dialog.showModal();
+  $('.close').focus({preventScroll:true});
+}
+function limitDetail(i){
+  const [name,used,max,basis,copy]=accountLimits()[i];
+  show(name,'<p>'+copy+'</p>'+facts([['Current',usd(used)+' · '+pct(100*used/basis)],['Limit',usd(max)+' · '+pct(100*max/basis)],['Remaining',usd(max-used)],['Limit used',pct(100*used/max)]])+meter(used/max*100,used/max>=.75?'amber':'blue'));
+}
+function systemChecks(){
+  if(stale())return show('Data unavailable',notice('amber','Last confirmed at 14:05 UTC. Trading may still be active.')+facts([['Account feed','Unavailable'],['Risk feed','Unavailable'],['Open positions','Unknown']])+'<p>Check the exchange for open orders and positions. Current account data is required before reviewing any changes.</p>');
+  if(scenario==='warning')return limitDetail(0);
+  if(scenario==='halt')return show('Emergency halt active',notice('red','New entries are paused across paper and live trading.')+facts([['Live exits','Requested'],['Exchange confirmation','Pending'],['Paper positions','Remain open']])+'<p>Verify outstanding orders and positions at the exchange. A reset would require a fresh account check and separate approval.</p>');
+  if(scenario==='recovery')return show('BTC position mismatch',notice('amber','New live entries are on hold during recovery.')+facts([['Recorded long','$3,000'],['Exchange long','$2,800'],['Difference','$200']])+'<p>Review the latest fills and open orders before reconciling the position. The live risk figures use the recorded position until the difference is resolved.</p>');
+  show('System checks','<p>Account policy allows new entries. Individual orders still need to pass their own checks.</p>'+facts([['Price feed','Connected'],['Order service','Connected'],['Account data','Current'],['Daily loss halt','Inactive'],['Kill switch','Inactive'],...(shared()?[['Signed report','Verified'],['Pending exits','None']]:[]),['Last checked','14:32 UTC']]));
+}
+function changeScenario(next){
+  scenario=next;
+  $('#scenario').value=next;
+  if(shared()||scenario==='recovery')mode='Live';
+  filter='All';
+  render();
+}
+$('#scenario').addEventListener('change',e=>changeScenario(e.target.value));
+dialog.addEventListener('click',e=>{
+  if(e.target!==dialog)return;
+  const {left,right,top,bottom}=dialog.getBoundingClientRect();
+  if(e.clientX<left||e.clientX>right||e.clientY<top||e.clientY>bottom)dialog.close();
+});
+document.addEventListener('click',e=>{
+  const button=e.target.closest('button,[data-asset]');
+  if(!button)return;
+  const d=button.dataset;
+  if(d.mode){
+    mode=d.mode;
+    if(isPaper()&&shared()){scenario='normal';$('#scenario').value='normal'}
+    filter='All';
+    render();
+  }else if(d.tab||d.asset){
+    tab=d.tab||'Exposure';
+    filter=d.asset||'All';
+    render();
+    const selected=$('.tabs [aria-pressed=true]');
+    selected.focus({preventScroll:true});
+    if(selected.getBoundingClientRect().top<0)selected.scrollIntoView({block:'start'});
+  }else if(d.filter){
+    filter=d.filter;
+    render();
+    $('.filters [aria-pressed=true]').focus({preventScroll:true});
+  }else if(d.unit){
+    unit=d.unit;
+    render();
+    $('.small [aria-pressed=true]').focus({preventScroll:true});
+  }else if(d.limit!==undefined)limitDetail(+d.limit);
+  else if(d.event!==undefined){
+    const [when,,,name,description,detail]=events()[+d.event];
+    if(detail==='status')systemChecks();
+    else show(name,'<p>'+mode+' · '+when+' UTC</p><p>'+description+'</p><p>'+detail+'</p>');
+  }else if(d.action==='status')systemChecks();
+  else if(d.action==='chart')show('Risk by asset','<p>Each slice shows an asset’s share of the estimated losses if every stop fills at its trigger price. Long and short losses are counted separately.</p>'+(isPaper()?'<p>Each strategy has a separate $10,000 paper balance. These shares describe the mix of simulated risk and do not use a shared budget.</p>':'')+(stale()?'':facts(aggregate().map(([asset,amount])=>[asset,usd(amount)]))));
+  else if(d.action==='halt'){
+    if(scenario==='halt')return systemChecks();
+    show('Review emergency halt',notice('red','This affects every wallet, even when viewing Paper.')+'<p>A halt pauses new entries in both modes and requests exits for live positions. Paper positions stay open. Verify any unfilled exits directly at the exchange.</p>'+(shared()?'<p>Automatic reductions require an active signer and emergency authority. Opposing strategies can remain open.</p>':'')+'<p>Preview only. This simulation cannot send orders or change your account.</p>','<button class="danger" data-action="simulate">Simulate halt</button>');
+  }else if(d.action==='simulate'){
+    dialog.close();
+    changeScenario('halt');
+  }else if(d.action==='close'||button.classList.contains('close'))dialog.close();
+});
+function highlight(asset){
+  const chart=$('.chart');
+  if(!chart)return;
+  chart.querySelectorAll('circle').forEach(c=>{
+    const match=c.dataset.asset===asset;
+    c.style.opacity=!asset||match?1:.32;
+    c.style.strokeWidth=match?26:22;
+  });
+  $('.center b').textContent=asset?usd(aggregate().find(r=>r[0]===asset)[1]):current().length;
+  $('.center span').textContent=asset?asset+' at stops':'positions';
+}
+for(const event of ['pointerover','focusin','pointerout','focusout']){
+  document.addEventListener(event,e=>{
+    const item=e.target.closest('[data-asset]');
+    if(item)highlight(event.endsWith('out')?null:item.dataset.asset);
+  });
+}
+render();
+</script>
+</body>
+</html>
+

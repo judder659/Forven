@@ -8,7 +8,9 @@ as a complete close merely because the response lacks a top-level error.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isfinite
+from decimal import Decimal
+from math import isclose, isfinite
+from sys import float_info
 from typing import Literal
 
 
@@ -30,6 +32,90 @@ UNRESOLVED_COST_FLAGS = (
     "netting_under_minimum_close", "netting_unbacked_close", "netting_carry_sent_units",
     "paper_test_simulation", "forced_test_signal", "fill_price_unknown", "netting_ambiguous_order",
 )
+
+COST_AMOUNT_FIELDS = (
+    "total_fees_usd", "entry_fee_usd", "exit_fee_usd", "slippage_usd", "funding_usd", "close_funding_usd",
+)
+
+
+def _finite_amount(value: object) -> bool:
+    return type(value) in (int, float) and abs(value) <= float_info.max
+
+
+def kernel_terms_match(trade: dict, signal: dict, contract: dict) -> bool:
+    """A result ID cannot override conflicting execution terms on a paper or live fill."""
+    side = str(trade.get("direction") or "").lower()
+    if (side not in ("long", "short") or signal.get("direction", side) != side
+            or contract.get("trade_mode", "both") not in ("both", side + "_only")):
+        return False
+    if "leverage" in contract and trade.get("leverage") != contract["leverage"]:
+        return False
+    assumptions = signal.get("execution_assumptions", {})
+    if not isinstance(assumptions, dict):
+        return False
+    for key in ("fee_bps", "slippage_bps", "include_funding"):
+        values = [source[key] for source in (contract, assumptions, signal) if key in source]
+        if key == "include_funding":
+            if any(type(value) is not bool for value in values):
+                return False
+        elif any(not _finite_amount(value) or value < 0 for value in values):
+            return False
+        if any(value != values[0] for value in values):
+            return False
+    return True
+
+
+def paper_costs_complete(signal: dict, *, trade: dict | None = None) -> bool:
+    """Match the reporting exclusions before a paper close can earn admission credit.
+
+    Historical return studies may have only fractions. A new live review
+    also needs the recorded dollars and filled position behind that return.
+    """
+    from forven.evidence_quality import stop_issue
+
+    if trade is not None and stop_issue(trade, signal):
+        return False
+    source = str(signal.get("source") or "").strip().lower()
+    if (any(signal.get(flag) for flag in UNRESOLVED_COST_FLAGS)
+            or any(signal.get(flag) for flag in ("partial_of", "partial_closes", "partial_fill",
+                                                  "partial_close_residual", "open_execution_failed", "bot_id"))
+            or source == "manual" or source.startswith("bot:")
+            or ("entry_finalization_state" in signal and signal["entry_finalization_state"] != "finalized_direct")
+            or signal.get("emergency_ledger_adjustment") or signal.get("funding_complete", True) is not True
+            or signal.get("netting")
+            or any(k in signal for k in ("netting_account", "netting_close_account", "netting_close_mode"))):
+        return False
+    for field in COST_AMOUNT_FIELDS + ("gross_pnl_usd",):
+        value = signal.get(field)
+        if value is not None and not _finite_amount(value):
+            return False
+    if trade is not None:
+        dollars = trade.get("pnl_usd") if trade.get("pnl_usd") is not None else trade.get("pnl")
+        basis = next((trade[k] for k in ("fill_entry_price", "entry_price", "signal_entry_price")
+                      if trade.get(k) is not None), None)
+        size = trade.get("size")
+        trade_source = str(trade.get("source") or "").strip().lower()
+        if (not _finite_amount(dollars) or not _finite_amount(size) or size <= 0
+                or not _finite_amount(basis) or basis <= 0
+                or trade_source == "manual" or trade_source.startswith("bot:")):
+            return False
+        net = trade.get("net_pnl_pct")
+        if net is not None:
+            if not _finite_amount(net) or (net < 0 < dollars or dollars < 0 < net):
+                return False
+            if "kernel_equity_at_entry" in signal:
+                equity = signal["kernel_equity_at_entry"]
+                # Kernel closes round equity fractions to eight places and dollars to four.
+                if (not _finite_amount(equity) or equity <= 0
+                        or not isclose(dollars, float(net) * equity, rel_tol=1e-12, abs_tol=5.001e-5 + 5e-9 * equity)):
+                    return False
+        # Kernel cost components and gross dollars are independently rounded to six places.
+        costs = ("total_fees_usd", "funding_usd", "slippage_usd")
+        if all(signal.get(key) is not None for key in (*costs, "gross_pnl_usd")) and not isclose(
+            signal["gross_pnl_usd"], dollars + sum(float(signal[key]) for key in costs), rel_tol=1e-12, abs_tol=2.01e-6,
+        ):
+            return False
+    return True
 
 
 def extract_filled_order_ids(result: object) -> list[str]:
@@ -167,14 +253,15 @@ def parse_close_receipt(result: object, requested_size: float) -> CloseReceipt:
         return CloseReceipt("unknown", requested, None, requested, fill_price)
 
     # An oversized receipt cannot safely be attributed to this lot.
-    if filled > requested + requested * 1e-12:
+    if filled > requested:
         return CloseReceipt("unknown", requested, None, requested, fill_price)
-    filled = min(filled, requested)
-    residual = max(requested - filled, 0.0)
-    dust = max(1e-9, requested * 1e-6)
-    if filled <= dust:
+    # Venue units are decimal quantities. A relative "dust" allowance
+    # silently drops whole units on large orders and can turn a tiny
+    # partial into a zero-fill retry of the original amount.
+    residual = float(Decimal(str(requested)) - Decimal(str(filled)))
+    if filled == 0:
         outcome: CloseOutcome = "unfilled"
-    elif residual > dust:
+    elif residual > 0:
         outcome = "partial"
     else:
         outcome = "filled"

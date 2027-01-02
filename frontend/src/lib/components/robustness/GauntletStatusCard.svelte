@@ -8,7 +8,10 @@
 		type GauntletTestKey,
 	} from '$lib/api/lifecycle';
 	import { getApprovals } from '$lib/api/forven';
+	import { ApiOutcomeUnknownError } from '$lib/api/core';
 	import { retryGauntletStep } from '$lib/api/gauntlet';
+	import { fmtFraction } from '$lib/utils/strategyContainer/format';
+	import { paperCheckDetail, paperVerdict, peerCoverage } from '$lib/utils/strategyContainer/paperChecks';
 	import { backtestConfidence } from '$lib/utils/strategyContainer/confidence';
 
 	export let strategyId: string;
@@ -168,8 +171,19 @@
 				await load();
 			}
 		} catch (err) {
-			if (current()) {
-				requestingReview = false;
+			if (!current()) return;
+			requestingReview = false;
+			if (err instanceof ApiOutcomeUnknownError) {
+				// The operator already requested a retry. Check the durable state once
+				// before offering another action, including any approval now pending.
+				const refreshGeneration = generation + 1;
+				await load();
+				const held = status?.paper_review_retry ?? status?.operator_recovery;
+				if (!destroyed && generation === refreshGeneration && strategyId === id && !error &&
+					pendingApprovalId === null && held?.step_id === retry.step_id && held.updated_at === retry.updated_at) {
+					error = 'Could not verify the retry. Refresh to check the current review.';
+				}
+			} else {
 				error = err instanceof Error ? err.message : 'Refresh to check the current review.';
 			}
 		}
@@ -392,6 +406,102 @@
 					<div class="text-lg font-bold leading-tight">{confidence.display}</div>
 					<div class="text-xs">{confidence.rule}</div>
 					<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] opacity-70">{dsrTrialsLine(dsrInfo)}</div>
+				</div>
+			{/if}
+			{#if status.cost_coverage?.coverage != null}
+				{@const cc = status.cost_coverage}
+				{@const ccVerdict = paperVerdict(cc)}
+				<div
+					data-testid="gauntlet-cost-coverage"
+					class={`border px-3 py-2 ${
+						ccVerdict === 'PASS'
+							? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+							: ccVerdict === 'FAIL'
+								? 'border-red-500/40 bg-red-500/10 text-red-300'
+								: 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+					}`}
+					title={`Gross average trade covers ${Number(cc.coverage).toFixed(2)}x the ${((cc.round_trip_cost ?? 0.0013) * 100).toFixed(2)}% reference cost (${cc.enforced !== false ? 'required at paper door' : 'advisory'}).`}
+				>
+					<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] opacity-80">Gross cost coverage</div>
+					<div class="text-lg font-bold leading-tight">{Number(cc.coverage).toFixed(2)}×</div>
+					<div class="text-xs">
+						{#if cc.avg_trade_pct != null}
+							{fmtFraction(cc.avg_trade_pct, 2)} net/trade
+						{/if}
+					</div>
+					<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] opacity-70">
+						≥ {(cc.min_coverage ?? 2.0).toFixed(1)}× · {cc.enforced !== false ? 'paper gate' : 'advisory'}
+					</div>
+				</div>
+			{:else if status.cost_coverage}
+				<div data-testid="gauntlet-cost-coverage" class="border border-amber-500/40 px-3 py-2 text-xs text-amber-300">
+					<div class="font-medium">Gross cost coverage unavailable</div>
+					{paperCheckDetail(status.cost_coverage)}
+				</div>
+			{/if}
+			{#if status.portfolio_fit?.max_peer_corr != null}
+				{@const pf = status.portfolio_fit}
+				{@const pfVerdict = paperVerdict(pf)}
+				<div
+					data-testid="gauntlet-portfolio-fit"
+					class={`border px-3 py-2 ${
+						pfVerdict === 'PASS' || pfVerdict === 'REPLACE'
+							? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+							: pfVerdict === 'FAIL'
+								? 'border-red-500/40 bg-red-500/10 text-red-300'
+								: 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+					}`}
+					title={pf.detail ?? `Max daily return correlation ${Number(pf.max_peer_corr).toFixed(2)} vs ${pf.peer_id ?? 'active cohort'} (limit ${(pf.max_corr_limit ?? 0.6).toFixed(2)}).`}
+				>
+					<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] opacity-80">Portfolio fit</div>
+					<div class="text-lg font-bold leading-tight">ρ {Number(pf.max_peer_corr).toFixed(2)}</div>
+					<div class="text-xs">
+						{#if pfVerdict === 'UNAVAILABLE'}
+							{paperCheckDetail(pf)}
+						{:else if pf.replacement_candidate}
+							Replacement review for {pf.peer_id ?? 'peer'}
+						{:else if pf.peer_id}
+							vs {pf.peer_id} ({pf.peer_asset ?? ''})
+						{:else}
+							Distinct cohort
+						{/if}
+					</div>
+					<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] opacity-70">
+						{peerCoverage(pf)} ·
+						&lt; {(pf.max_corr_limit ?? 0.6).toFixed(2)} · {pf.enforced !== false ? 'paper gate' : 'advisory'}
+					</div>
+				</div>
+			{:else if status.portfolio_fit}
+				<div data-testid="gauntlet-portfolio-fit" class="border border-sc-line px-3 py-2 text-xs text-sc-ink2">
+					<div class="font-medium">Portfolio fit</div>
+					{paperCheckDetail(status.portfolio_fit)}
+				</div>
+			{/if}
+			{#if status.portfolio_fit?.side_expectancy?.bidirectional && status.portfolio_fit.side_expectancy.verdict}
+				{@const se = status.portfolio_fit.side_expectancy}
+				{@const seVerdict = paperVerdict(se)}
+				<div
+					data-testid="gauntlet-side-balance"
+					class={`border px-3 py-2 ${
+						seVerdict === 'PASS'
+							? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+							: 'border-red-500/40 bg-red-500/10 text-red-300'
+					}`}
+					title={se.detail ?? 'Measured long and short trade performance.'}
+				>
+					<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] opacity-80">Side balance</div>
+					<div class="text-lg font-bold leading-tight">{seVerdict === 'PASS' ? 'Pass' : seVerdict === 'FAIL' ? 'Losing side' : 'Unavailable'}</div>
+					<div class="text-xs">
+						L {se.long?.trades ?? '—'}t {fmtFraction(se.long?.return_pct)} · S {se.short?.trades ?? '—'}t {fmtFraction(se.short?.return_pct)}
+					</div>
+					<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] opacity-70">
+						{se.enforced !== false ? 'paper gate' : 'advisory'}
+					</div>
+				</div>
+			{:else if status.portfolio_fit?.side_expectancy}
+				<div data-testid="gauntlet-side-balance" class="border border-sc-line px-3 py-2 text-xs text-sc-ink2">
+					<div class="font-medium">Side balance</div>
+					{paperCheckDetail(status.portfolio_fit.side_expectancy)}
 				</div>
 			{/if}
 			<div class="flex flex-col gap-0.5 text-[11px]">

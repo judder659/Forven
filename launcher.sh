@@ -37,6 +37,7 @@ if [[ -f "$DIR/.env" ]]; then
 fi
 
 BACKEND_PORT="${FORVEN_PORT:-8003}"
+BACKEND_STARTUP_GRACE_SECONDS=2100
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
 TMP_DIR="$DIR/.tmp"
 LOG_DIR="$TMP_DIR/logs"
@@ -55,6 +56,7 @@ if [[ -n "${FORVEN_BIND_HOST:-${FORVEN_HOST:-}}" && "${FORVEN_BIND_HOST:-${FORVE
 fi
 BACKEND_HEALTH_URL="http://${PROBE_HOST}:${BACKEND_PORT}/api/health"
 FRONTEND_ROOT_URL="http://${PROBE_HOST}:${FRONTEND_PORT}/"
+FRONTEND_HEALTH_URL="http://${PROBE_HOST}:${FRONTEND_PORT}/api/health"
 DASHBOARD_URL="http://${PROBE_HOST}:${FRONTEND_PORT}"
 DESKTOP_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/applications/forven.desktop"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
@@ -90,7 +92,7 @@ proc_cwd() { readlink "/proc/$1/cwd" 2>/dev/null || true; }
 is_supervisor() {
 	local pid="$1" script
 	local -a argv=()
-	mapfile -d '' -t argv <"/proc/$pid/cmdline" 2>/dev/null || return 1
+	mapfile -d '' -t argv 2>/dev/null <"/proc/$pid/cmdline" || return 1
 	((${#argv[@]} >= 2)) || return 1
 	case "${argv[0]##*/}" in
 		bash | sh) ;;
@@ -136,15 +138,88 @@ wait_for() {
 backend_up() { http_ok "$BACKEND_HEALTH_URL"; }
 backend_down() { ! http_ok "$BACKEND_HEALTH_URL"; }
 frontend_up() { http_ok "$FRONTEND_ROOT_URL"; }
+frontend_proxy_up() { http_ok "$FRONTEND_HEALTH_URL"; }
 no_supervisor() { [[ -z "$(supervisor_pids)" ]]; }
 request_taken() { [[ ! -f "$1" ]]; }
+
+# /api/health also returns HTTP 200 while workers are starting or degraded.
+# Keep HTTP availability as the supervisor's liveness check. Show the actual
+# status to the operator without printing the raw health response.
+backend_health() {
+	[[ -n "$PROBE_HOST" ]] || return 1
+	curl -fsS --noproxy "*" -m 3 "$BACKEND_HEALTH_URL" 2>/dev/null | python3 -I -S -c '
+import json, sys
+body = sys.stdin.read().strip()
+try:
+    health = json.loads(body)
+except ValueError:
+    health = {"status": "ok"} if body == "ok" else None
+if not isinstance(health, dict):
+    print("unverified")
+elif health.get("status") == "ok" and not health.get("issues"):
+    print("healthy")
+elif health.get("status") == "degraded":
+    issues = health.get("issues")
+    waiting = {"api task-worker heartbeat stale", "bot task-worker heartbeat stale", "scheduler heartbeat missing"}
+    if isinstance(issues, list) and issues and all(isinstance(i, str) and i in waiting for i in issues):
+        print("degraded (waiting for workers)")
+    else:
+        print("degraded")
+else:
+    print("unverified")
+'
+}
+
+# start_all.sh runs this in the foreground before either port can open.
+# Match only a direct child of this checkout's verified supervisor.
+database_starting() {
+	local pid
+	for pid in $1; do
+		if pgrep -P "$pid" -f '^([^ ]*/)?python3 -m forven db init$' >/dev/null 2>&1; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+# During a reload uvicorn can spend minutes in startup before binding the
+# port. Only recognize a direct child of this checkout's supervisor.
+backend_initializing() {
+	local pid
+	[[ -z "$(listener_pids "$BACKEND_PORT")" ]] || return 1
+	for pid in $1; do
+		if pgrep -P "$pid" -f '^([^ ]*/)?python3 -m uvicorn .* forven\.api:app ' >/dev/null 2>&1; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+backend_listeners_owned() {
+	local supervisors=" ${1//$'\n'/ } " pid parent
+	for pid in $2; do
+		parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+		[[ -n "$parent" ]] || return 1
+		[[ "$supervisors" == *" $parent "* ]] && continue
+		# Uvicorn workers can inherit the listener from the supervisor's child.
+		parent="$(ps -o ppid= -p "$parent" 2>/dev/null | tr -d ' ' || true)"
+		[[ -n "$parent" && "$supervisors" == *" $parent "* ]] || return 1
+	done
+}
 
 # Removing a request only acknowledges receipt. A preparation failure may
 # keep the previous listener healthy while no replacement has started.
 wait_for_replacement() {
-	local port="$1" old="$2" url="$3" request="$4" timeout="$5" i pid current prior
-	for ((i = 0; i < timeout; i++)); do
-		if [[ -f "$request.failed" ]] || no_supervisor; then
+	local port="$1" old="$2" url="$3" request="$4" timeout="$5" pid current prior
+	local slow_reload=0 began=$SECONDS elapsed next_update=30
+	while ((SECONDS - began < timeout)); do
+		# Already-running older supervisors write a failure marker after 60s
+		# even while the replacement is still preparing the database.
+		if [[ "$request" == "${BACKEND_REQUEST:-}" && -f "$request.failed" && "$slow_reload" == 0 ]] &&
+			backend_initializing "$(supervisor_pids)"; then
+			slow_reload=1
+		fi
+		if no_supervisor; then
 			warn "Restart did not complete. Check $SUPERVISOR_LOG before retrying."
 			return 1
 		fi
@@ -153,8 +228,21 @@ wait_for_replacement() {
 		for pid in $current; do
 			if [[ " $old " == *" $pid "* ]]; then prior=1; break; fi
 		done
-		if [[ -n "$current" && -z "$prior" ]] && http_ok "$url"; then
+		if [[ -n "$current" && -z "$prior" ]] &&
+			{ [[ ! -f "$request.failed" ]] ||
+				{ [[ "$request" == "${BACKEND_REQUEST:-}" ]] &&
+					backend_listeners_owned "$(supervisor_pids)" "$current"; }; } &&
+			http_ok "$url"; then
 			return 0
+		fi
+		if [[ -f "$request.failed" && "$slow_reload" == 0 ]]; then
+			warn "Restart did not complete. Check $SUPERVISOR_LOG before retrying."
+			return 1
+		fi
+		elapsed=$((SECONDS - began))
+		if [[ "$request" == "${BACKEND_REQUEST:-}" ]] && ((elapsed >= next_update)); then
+			info "Waiting for the replacement backend (${elapsed}s elapsed). A database upgrade can take several minutes."
+			next_update=$((elapsed + 30))
 		fi
 		sleep 1
 	done
@@ -163,12 +251,12 @@ wait_for_replacement() {
 }
 
 cmd_status() {
-	local sup backend frontend
+	local sup backend frontend state
 	sup="$(supervisor_pids | tr '\n' ' ')"
 	backend="stopped"
 	frontend="stopped"
-	if backend_up; then
-		backend="healthy"
+	if state="$(backend_health)"; then
+		backend="$state"
 	elif [[ -n "$(listener_pids "$BACKEND_PORT")" ]]; then
 		backend="starting / not answering"
 	fi
@@ -176,6 +264,12 @@ cmd_status() {
 		frontend="healthy"
 	elif [[ -n "$(listener_pids "$FRONTEND_PORT")" ]]; then
 		frontend="starting / not answering"
+	fi
+	if [[ "$backend" == stopped && "$frontend" == stopped ]] && database_starting "$sup"; then
+		backend="preparing database"
+		frontend="waiting for backend"
+	elif [[ "$backend" == stopped ]] && backend_initializing "$sup"; then
+		backend="starting / checking database"
 	fi
 	echo "Forven at $DIR"
 	echo "  Supervisor: ${sup:-not running}"
@@ -208,9 +302,16 @@ activate_venv() {
 }
 
 cmd_start() {
-	if [[ -n "$(supervisor_pids)" ]]; then
-		info "Forven is already running. Use restart, restart-backend or restart-frontend."
-		return 0
+	local sup
+	sup="$(supervisor_pids)"
+	if [[ -n "$sup" ]]; then
+		if backend_up && frontend_up && frontend_proxy_up; then
+			info "Forven is already running. Use restart, restart-backend or restart-frontend."
+			return 0
+		fi
+		info "A Forven supervisor is already running. Waiting for its startup checks."
+		wait_for_startup
+		return $?
 	fi
 	local port pids
 	for port in "$BACKEND_PORT" "$FRONTEND_PORT"; do
@@ -229,20 +330,58 @@ cmd_start() {
 		setsid nohup "$DIR/start_all.sh" >>"$SUPERVISOR_LOG" 2>&1 </dev/null &
 	)
 	info "Starting Forven in the background (log: $SUPERVISOR_LOG)..."
-	local i
-	for ((i = 0; i < 300; i++)); do
-		if backend_up && frontend_up; then
-			info "Forven is ready: $DASHBOARD_URL"
-			return 0
+	wait_for_startup
+}
+
+wait_for_startup() {
+	# Cover the pre-upgrade backup, schema work and the final health probes.
+	local timeout="${BACKEND_STARTUP_GRACE_SECONDS:-2100}"
+	local start=$SECONDS elapsed sup preparing=0 next_update=0
+	while ((SECONDS - start < timeout)); do
+		sup="$(supervisor_pids)"
+		if [[ -n "$sup" ]] && backend_up && frontend_up && frontend_proxy_up; then
+			report_backend_health "Forven is ready: $DASHBOARD_URL"
+			return $?
 		fi
-		if ((i > 3)) && no_supervisor; then
+		elapsed=$((SECONDS - start))
+		if ((elapsed > 3)) && [[ -z "$sup" ]]; then
 			warn "Startup stopped early. Last lines of the log:"
 			tail -n 25 "$SUPERVISOR_LOG" >&2
 			return 1
 		fi
+		if database_starting "$sup" || backend_initializing "$sup"; then
+			if ((preparing == 0)); then
+				info "Preparing the database. A verified backup before an upgrade can take several minutes."
+				preparing=1
+				next_update=$((elapsed + 30))
+			elif ((elapsed >= next_update)); then
+				info "Still preparing the database (${elapsed}s elapsed). The dashboard will start after the backend."
+				next_update=$((elapsed + 30))
+			fi
+		elif ((preparing)) && [[ -n "$sup" ]]; then
+			info "Waiting for the backend and dashboard to respond..."
+			preparing=0
+		fi
 		sleep 1
 	done
-	warn "Forven is still starting after 5 minutes; see $SUPERVISOR_LOG"
+	warn "Forven did not become ready within ${timeout}s. Check $SUPERVISOR_LOG for current startup progress."
+	return 1
+}
+
+report_backend_health() {
+	local state began=$SECONDS
+	while state="$(backend_health)"; do
+		if [[ "$state" == healthy ]]; then
+			info "$1"
+			return 0
+		fi
+		if [[ "$state" != "degraded (waiting for workers)" ]] || ((SECONDS - began >= 30)); then
+			warn "Backend is responding but health is $state. Check Diagnostics at $DASHBOARD_URL/diagnostics."
+			return 0
+		fi
+		sleep 1
+	done
+	warn "Backend stopped responding during startup. Check $SUPERVISOR_LOG."
 	return 1
 }
 
@@ -270,6 +409,11 @@ cmd_stop() {
 }
 
 cmd_restart() {
+	if database_starting "$(supervisor_pids)" || backend_initializing "$(supervisor_pids)"; then
+		info "Startup is already in progress. Waiting for it to finish."
+		wait_for_startup
+		return $?
+	fi
 	cmd_stop || return 1
 	cmd_start
 }
@@ -281,6 +425,11 @@ cmd_restart_backend() {
 		warn "Forven is not running, so there is no backend to reload. Use start."
 		return 1
 	fi
+	if backend_initializing "$(supervisor_pids)" || database_starting "$(supervisor_pids)"; then
+		info "Backend startup is already in progress. Waiting for it to finish."
+		wait_for_startup
+		return $?
+	fi
 	mkdir -p "$TMP_DIR"
 	local prior
 	prior="$(listener_pids "$BACKEND_PORT" | tr '\n' ' ')"
@@ -291,8 +440,8 @@ cmd_restart_backend() {
 		rm -f "$BACKEND_REQUEST"
 		return 1
 	fi
-	wait_for_replacement "$BACKEND_PORT" "$prior" "$BACKEND_HEALTH_URL" "$BACKEND_REQUEST" 180 || return 1
-	info "Backend reloaded and healthy."
+	wait_for_replacement "$BACKEND_PORT" "$prior" "$BACKEND_HEALTH_URL" "$BACKEND_REQUEST" "$BACKEND_STARTUP_GRACE_SECONDS" || return 1
+	report_backend_health "Backend reloaded and healthy."
 }
 
 cmd_restart_frontend() {
@@ -440,14 +589,37 @@ autostart_mode() {
 	if user_systemd_ok; then echo systemd; else echo xdg; fi
 }
 
+write_autostart_entry() {
+	local target="$1" draft
+	mkdir -p "$(dirname "$target")" || return 1
+	draft="$(mktemp "$target.XXXXXX")" || return 1
+	if cat >"$draft" && mv -fT "$draft" "$target"; then
+		return 0
+	fi
+	rm -f "$draft"
+	return 1
+}
+
 autostart_on() {
-	local mode
+	local mode backup=""
 	mode="$(autostart_mode)"
-	chmod +x "$DIR/launcher.sh" 2>/dev/null || true
+	if [[ ! -x "$DIR/launcher.sh" ]] && ! chmod +x "$DIR/launcher.sh"; then
+		warn "Could not make the launcher executable. Start on boot was not changed."
+		return 1
+	fi
 	if [[ "$mode" == "systemd" ]]; then
-		rm -f "$AUTOSTART_DESKTOP_FILE"
-		mkdir -p "$(dirname "$AUTOSTART_UNIT_FILE")"
-		cat >"$AUTOSTART_UNIT_FILE" <<EOF
+		if [[ -e "$AUTOSTART_UNIT_FILE" || -L "$AUTOSTART_UNIT_FILE" ]]; then
+			if [[ -d "$AUTOSTART_UNIT_FILE" ]] || ! backup="$(mktemp "$AUTOSTART_UNIT_FILE.old.XXXXXX")"; then
+				warn "Could not preserve the existing startup unit. Start on boot was not changed."
+				return 1
+			fi
+			if ! cp -a "$AUTOSTART_UNIT_FILE" "$backup"; then
+				rm -f "$backup"
+				warn "Could not preserve the existing startup unit. Start on boot was not changed."
+				return 1
+			fi
+		fi
+		if ! write_autostart_entry "$AUTOSTART_UNIT_FILE" <<EOF
 # Written by "launcher.sh autostart on"; remove with "launcher.sh autostart off".
 [Unit]
 Description=Forven (start after boot)
@@ -465,15 +637,30 @@ ExecStop="$DIR/launcher.sh" -y stop
 # "launcher.sh start" leaves Forven running in its own session; keep it
 # running when this one-shot unit's start command exits.
 KillMode=process
-TimeoutStartSec=420
+TimeoutStartSec=$((BACKEND_STARTUP_GRACE_SECONDS + 60))
 TimeoutStopSec=120
 
 [Install]
 WantedBy=default.target
 EOF
-		systemctl --user daemon-reload || true
-		if ! systemctl --user enable "$AUTOSTART_UNIT" >/dev/null 2>&1; then
-			warn "Could not enable $AUTOSTART_UNIT; Forven will not start by itself."
+		then
+			[[ -z "$backup" ]] || rm -f "$backup"
+			warn "Could not write the startup unit. Start on boot was not changed."
+			return 1
+		fi
+		if ! systemctl --user daemon-reload || ! systemctl --user enable "$AUTOSTART_UNIT" >/dev/null 2>&1; then
+			if [[ -n "$backup" ]]; then
+				mv -fT "$backup" "$AUTOSTART_UNIT_FILE" || warn "Could not restore the old startup unit from $backup."
+			else
+				rm -f "$AUTOSTART_UNIT_FILE" || warn "Could not remove the incomplete startup unit."
+			fi
+			systemctl --user daemon-reload >/dev/null 2>&1 || true
+			warn "Could not enable $AUTOSTART_UNIT. Check your user systemd service."
+			return 1
+		fi
+		[[ -z "$backup" ]] || rm -f "$backup"
+		if ! rm -f "$AUTOSTART_DESKTOP_FILE"; then
+			warn "Systemd startup is enabled, but could not remove the old desktop startup entry."
 			return 1
 		fi
 		info "Forven will start by itself ($AUTOSTART_UNIT_FILE)."
@@ -484,8 +671,7 @@ EOF
 		fi
 		info "This does not start Forven now; use \"./launcher.sh start\" for that."
 	else
-		mkdir -p "$(dirname "$AUTOSTART_DESKTOP_FILE")"
-		cat >"$AUTOSTART_DESKTOP_FILE" <<EOF
+		if ! write_autostart_entry "$AUTOSTART_DESKTOP_FILE" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Forven
@@ -495,25 +681,38 @@ Path=$DIR
 Terminal=false
 X-GNOME-Autostart-enabled=true
 EOF
+		then
+			warn "Could not write the desktop startup entry. Start on boot was not changed."
+			return 1
+		fi
 		info "Forven will start when you log in to the desktop ($AUTOSTART_DESKTOP_FILE)."
 		info "systemd user services are not available here, so it cannot start before you log in."
 	fi
 }
 
 autostart_off() {
-	local removed=0
+	local removed=0 failed=0
 	if [[ -f "$AUTOSTART_UNIT_FILE" ]]; then
 		if command -v systemctl >/dev/null 2>&1; then
 			systemctl --user disable "$AUTOSTART_UNIT" >/dev/null 2>&1 || true
 		fi
-		rm -f "$AUTOSTART_UNIT_FILE"
-		command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1
-		removed=1
+		if rm -f "$AUTOSTART_UNIT_FILE"; then
+			command -v systemctl >/dev/null 2>&1 && systemctl --user daemon-reload >/dev/null 2>&1
+			removed=1
+		else
+			warn "Could not remove the systemd startup entry at $AUTOSTART_UNIT_FILE."
+			failed=1
+		fi
 	fi
 	if [[ -f "$AUTOSTART_DESKTOP_FILE" ]]; then
-		rm -f "$AUTOSTART_DESKTOP_FILE"
-		removed=1
+		if rm -f "$AUTOSTART_DESKTOP_FILE"; then
+			removed=1
+		else
+			warn "Could not remove the desktop startup entry at $AUTOSTART_DESKTOP_FILE."
+			failed=1
+		fi
 	fi
+	((failed == 0)) || return 1
 	if ((removed)); then
 		info "Forven will no longer start by itself. It keeps running now if it is running."
 	else
@@ -623,4 +822,5 @@ main() {
 	esac
 }
 
-main "$@"
+# Finish this revision even when the script changes during startup.
+{ main "$@"; exit "$?"; }

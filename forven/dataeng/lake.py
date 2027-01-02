@@ -31,6 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+from forven.dataeng.enrichment_policy import source_stamp
+
 log = logging.getLogger("forven.dataeng.lake")
 
 STREAMS: tuple[str, ...] = ("ohlcv", "funding", "oi", "basis", "iv", "ls_ratio", "taker", "liquidations")
@@ -101,7 +103,7 @@ def _footer(path: Path) -> tuple[int, int | None, int | None, str | None, str | 
 
         rows, first_ms, last_ms = _footer_bounds(path)
         meta = pq.read_metadata(path).metadata or {}
-        source = meta.get(b"forven_source")
+        source = source_stamp(meta)
         market = meta.get(b"forven_market")
         value = (
             int(rows),

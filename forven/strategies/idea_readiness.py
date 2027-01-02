@@ -150,8 +150,25 @@ def candidate_readiness(task: dict, input_data: dict) -> dict:
         report.update(status="blocked", can_generate=False)
         return report
     reports = [check_idea_readiness(description, symbol, tf) for symbol in canonical for tf in valid_tfs]
+    for item in reports:
+        if item["issues"]:
+            continue
+        try:
+            warmup = int(input_data.get("warmup_bars", 90))
+            if not 1 <= warmup <= 10000:
+                raise ValueError("invalid_warmup")
+            check = importlib.import_module("forven.strategies.selection_preflight").preflight(
+                item["symbol"], item["timeframe"], task.get("created_at"), warmup,
+            )
+            item["coverage"] = check
+            if check["status"] != "ready":
+                item["issues"].append(f"Insufficient continuous selection history for {item['symbol']} / {item['timeframe']}.")
+        except Exception:
+            item["issues"].append(f"Could not verify selection history for {item['symbol']} / {item['timeframe']}.")
+        if item["issues"]:
+            item["status"] = "blocked"
     report = dict(reports[0])
-    report["datasets"] = [{"symbol": r["symbol"], "timeframe": r["timeframe"], "status": r["status"]} for r in reports]
+    report["datasets"] = [{k: r[k] for k in ("symbol", "timeframe", "status", "coverage") if k in r} for r in reports]
     report["issues"] = list(dict.fromkeys([*(issue for r in reports for issue in r["issues"]), *declared_issues]))
     report["can_generate"] = not report["issues"]
     report["status"] = "checked" if report["can_generate"] else "blocked"

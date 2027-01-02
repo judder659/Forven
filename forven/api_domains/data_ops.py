@@ -127,6 +127,11 @@ def retry_data_job(job_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+def clear_failed_data_jobs(*, routine: bool | None = None) -> dict[str, Any]:
+    """Remove failed and interrupted job history rows."""
+    return {"deleted": jobs.clear_failed_jobs(routine=routine)}
+
+
 class _CancelSignal(threading.Event):
     """An Event whose ``is_set()`` reports the job's cancel flag, for callees
     that poll a ``cancel_event`` between items (and swallow callback errors,
@@ -227,9 +232,112 @@ def history_extend_params(
     }
 
 
+def submit_gap_history(request: dict) -> dict:
+    from forven.dataeng import collector
+
+    stream, venue, symbol, tf = collector.parse_series_id(request["series"])
+    return submit_history_extend(
+        series=[{"symbol": symbol, "timeframe": tf, "stream": stream, "venue": venue}],
+        origin="brain", recovery=request,
+    )
+
+
+def _run_gap_history(request: dict, ctx: jobs.JobContext) -> dict:
+    """Recheck the original scope while collecting and before publishing it."""
+    import pandas as pd
+
+    from forven import data, data_manager, db
+    from forven.dataeng import collector
+    from forven.binance_vision import bv_client
+    from forven.system_mode_policy import brain_feedback_allowed
+
+    sid = request["series"]
+
+    def check() -> None:
+        ctx.check_cancel()
+        with db.kv_read_scope() as conn:
+            if not brain_feedback_allowed(conn) or not conn.execute(
+                "SELECT 1 FROM data_gaps WHERE id=? AND updated_at=?", (request["gap"], request["version"])
+            ).fetchone():
+                raise jobs.JobCancelled("Automatic history collection paused or superseded.")
+            if (sid in db.kv_get(collector.FROZEN_KEY, {}) or not collector.collector_settings()["enabled"]
+                    or data.history_source() != "binance"):
+                raise jobs.JobCancelled("Series is no longer eligible for automatic history collection.")
+
+    check()
+    start, end = pd.Timestamp(request["start"]), pd.Timestamp(request["end"])
+    snapshot = collector.get_snapshot(refresh=True)
+    if not collector.history_eligible(sid, snapshot, start, end):
+        raise jobs.JobCancelled("Series is no longer eligible for automatic history collection.")
+    row = snapshot.by_id()[sid]
+    stream, symbol, tf = row.stream, row.symbol, row.timeframe
+    path = row.file.path
+
+    def before_request() -> None:
+        check()
+        cfg = collector.collector_settings()
+        if not collector.BUDGET.acquire(
+            row.lane, 1, cfg["max_requests_per_minute"], timeout=60, check_cancel=check,
+        ):
+            raise jobs.JobCancelled("Collector request budget exhausted.")
+        check()
+
+    def missing(frame: pd.DataFrame, current: pd.DataFrame | None) -> pd.DataFrame:
+        if current is None or current.empty:
+            raise ValueError("The original history is no longer available.")
+        times = pd.to_datetime(frame["timestamp"], utc=True)
+        return frame.loc[(times >= start) & (times < end)
+                         & ~times.isin(pd.to_datetime(current["timestamp"], utc=True))]
+
+    name = {"ls_ratio": "long_short_ratio", "taker": "taker_volume"}.get(stream, stream)
+
+    def merge(frame: pd.DataFrame, target: Any, archive_stream: str, sym: str) -> int:
+        if target != path or sym != symbol or archive_stream != name:
+            raise ValueError("History write does not match the assigned series.")
+        check()
+        lock = data_manager._history_lock_key(name, symbol, tf)
+        # The REST collector may have published newer rows while the archive was read.
+        with data_manager._get_stream_lock(lock):
+            current = data_manager._load_stream_parquet(path)
+            fresh = missing(frame, current)
+            check()
+            return data_manager._combine_and_save(current, fresh, path, stream=name, symbol=sym)
+
+    if stream in {"oi", "ls_ratio", "taker"}:
+        stats = bv_client.backfill_metrics(
+            symbol, [tf] if stream == "oi" else [], oi_paths={tf: path},
+            lsr_path=path, taker_path=path, save_fn=merge,
+            load_fn=data_manager._load_stream_parquet, only=stream,
+            interval=(start.to_pydatetime(), end.to_pydatetime()), before_request=before_request,
+        )
+    else:
+        frame = bv_client.history_interval(symbol, stream, tf, start, end, before_request)
+        added = 0
+        if not frame.empty:
+            if stream == "ohlcv":
+                from forven.dataeng.revisions import revision_write_lock
+
+                if path != data.parquet_path(symbol, tf):
+                    raise ValueError("History write does not match the assigned candle series.")
+                with data._get_dataset_lock(symbol, tf), revision_write_lock(symbol, tf):
+                    current = data.read_lake_frame(symbol, tf)
+                    fresh = missing(frame, current).drop_duplicates("timestamp")
+                    check()
+                    if not fresh.empty:
+                        data.save_parquet(pd.concat([current, fresh], ignore_index=True), symbol, tf, "binance-vision")
+                        added = len(fresh)
+            else:
+                added = merge(frame, path, name, symbol)
+        stats = {f"ohlcv:{tf}" if stream == "ohlcv" else stream: added}
+    check()
+    return {"series": sid, "results": {symbol: stats}}
+
+
 def _history_runner(params: dict[str, Any]) -> jobs.Runner:
     def run(ctx: jobs.JobContext) -> dict[str, Any]:
         jobs.check_free_disk()
+        if params.get("recovery"):
+            return _run_gap_history(params["recovery"], ctx)
         from forven import data_manager as data_manager_mod
 
         manager = data_manager_mod.get_data_manager()
@@ -243,6 +351,8 @@ def _history_runner(params: dict[str, Any]) -> jobs.Runner:
             _symbol_step(ctx, idx, total, f"{_EXTENDING}{symbol}")
             streams = tuple(params.get("streams") or target.get("streams") or DEFAULT_HISTORY_STREAMS)
             summary = manager.backfill(symbol=symbol, streams=streams, timeframes=target.get("timeframes"))
+            # A cancellation can arrive during the last (or only) symbol.
+            ctx.check_cancel()
             stats = summary.get(symbol) or next((v for v in summary.values() if isinstance(v, dict)), {})
             results[symbol] = stats
             # Funding already includes the repaired gaps. Keep that breakdown
@@ -271,10 +381,15 @@ def submit_history_extend(
     series: list[dict[str, Any]] | None = None,
     streams: list[str] | None = None,
     origin: str = "user",
+    recovery: dict | None = None,
 ) -> dict[str, Any]:
     """Queue a ``history_extend`` job (lane ``binance-vision``). An identical
     request already queued or running is returned instead of a second one."""
     params = history_extend_params(symbols, series, streams)
+    if recovery is not None:
+        if origin != "brain" or not series or len(series) != 1:
+            raise ValueError("Recovery needs one assigned series.")
+        params["recovery"] = recovery
     targets = params["targets"]
     if targets is None:
         title = "Extend history · every stored symbol"
@@ -291,12 +406,13 @@ def submit_history_extend(
             )
         else:
             refs.append({"symbol": target["symbol"], "venue": "canonical"})
-    digest = hashlib.sha1(json.dumps(params, sort_keys=True).encode()).hexdigest()[:16]
+    dedupe = {"series": recovery["series"]} if recovery else params
+    digest = hashlib.sha1(json.dumps(dedupe, sort_keys=True).encode()).hexdigest()[:16]
     return jobs.submit_registered(
         "history_extend",
         params,
         title=title,
-        series=refs,
+        series=series if recovery else refs,
         origin=origin,
         lane="binance-vision",
         dedupe_key=f"history_extend:{digest}",
@@ -710,6 +826,8 @@ def restore_trash(trash_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail=f"trash item not found: {trash_id}") from exc
     except storage.TrashConflict as exc:
         raise HTTPException(status_code=409, detail={"message": str(exc), "conflicts": exc.conflicts}) from exc
+    except storage.TrashMissing as exc:
+        raise HTTPException(status_code=409, detail={"message": str(exc), "missing": exc.missing}) from exc
 
 
 def purge_trash(item_ids: list[str] | str, confirm: str) -> dict[str, Any]:
@@ -763,9 +881,8 @@ def purge_expired_trash_in_background() -> threading.Thread:
 
 
 def run_startup_maintenance() -> dict[str, Any]:
-    """API process startup only: mark jobs a previous process left queued or
-    running as interrupted, prune old job rows, and purge expired trash (in the
-    background — a large purge must not delay startup)."""
+    """Resume orphaned downloads, mark other orphaned jobs interrupted, prune
+    receipts and purge expired trash in the background at API startup."""
     out: dict[str, Any] = {}
     try:
         out["interrupted"] = jobs.recover_interrupted()

@@ -147,6 +147,58 @@ def test_test_endpoint_404_when_server_missing(client):
     assert r.status_code == 404
 
 
+@pytest.mark.parametrize(("method", "action"), [("POST", "test"), ("GET", "tools")])
+def test_probe_refuses_a_changed_server_before_starting_it(client, monkeypatch: pytest.MonkeyPatch, method, action):
+    from unittest.mock import AsyncMock
+
+    from forven.routers import mcp
+
+    name = "pending-probe"
+    _cleanup(name=name)
+    config = {"name": name, "transport": "stdio", "command": "reviewed-command", "enabled": False}
+    try:
+        original = client.post("/api/mcp/servers", json=config).json()
+        changed = client.put(f"/api/mcp/servers/{name}", json={"command": "changed-command"}).json()
+        assert original["updated_at"] != changed["updated_at"]
+        connect = AsyncMock(side_effect=RuntimeError("fake server is offline"))
+        monkeypatch.setattr(mcp, "mcp_connect", connect)
+
+        response = client.request(method, f"/api/mcp/servers/{name}/{action}",
+                                  params={"expected_updated_at": original["updated_at"]})
+        assert response.status_code == 409, response.text
+        connect.assert_not_awaited()
+
+        client.request(method, f"/api/mcp/servers/{name}/{action}",
+                       params={"expected_updated_at": changed["updated_at"]})
+        assert connect.await_args.args[0].command == "changed-command"
+    finally:
+        _cleanup(name=name)
+
+
+def test_mcp_edit_discards_previous_probe_status(client: TestClient) -> None:
+    from forven.agents.mcp_client import record_status
+
+    name = "probe-status-before-edit"
+    _cleanup(name=name)
+    try:
+        original = client.post("/api/mcp/servers", json={
+            "name": name, "transport": "stdio", "command": "first-command", "enabled": False,
+        })
+        assert original.status_code == 201
+        record_status(name, ok=True)
+        assert client.get(f"/api/mcp/servers/{name}").json()["last_status"] == "ok"
+
+        response = client.put(f"/api/mcp/servers/{name}", json={"command": "next-command"})
+        assert response.status_code == 200
+        assert response.json()["last_status"] is None
+        record_status(name, ok=True, expected_updated_at=original.json()["updated_at"])
+        assert client.get(f"/api/mcp/servers/{name}").json()["last_status"] is None
+        record_status(name, ok=True, expected_updated_at=response.json()["updated_at"])
+        assert client.get(f"/api/mcp/servers/{name}").json()["last_status"] == "ok"
+    finally:
+        _cleanup(name=name)
+
+
 def test_test_endpoint_succeeds_against_fake_server(client):
     name = "p4t07-test-ok"
     _cleanup(name=name)

@@ -160,13 +160,16 @@ def _creation_task(task_type: str = "generate_strategies", strategy_id: str | No
         return int(cursor.lastrowid)
 
 
-@pytest.mark.parametrize("task_type,registered,expect_nudge", [
-    ("generate_strategies", False, True),
-    ("generate_strategies", True, False),
-    ("analysis", False, False),
+@pytest.mark.parametrize("task_type,registered,restriction,expect_nudge", [
+    ("generate_strategies", False, None, True),
+    ("generate_strategies", True, None, False),
+    ("analysis", False, None, False),
+    ("generate_strategies", False, "registration_cap", False),
+    ("develop_candidate", False, "attempt_limit", False),
+    ("generate_strategies", False, "no_registration_tool", False),
 ])
 def test_creation_task_is_nudged_to_register_before_ending(forven_db, monkeypatch, task_type, registered,
-                                                           expect_nudge):
+                                                           restriction, expect_nudge):
     from forven.agents import runner
     from forven.agents.execution_state import ExecutionState, current_execution
 
@@ -174,18 +177,25 @@ def test_creation_task_is_nudged_to_register_before_ending(forven_db, monkeypatc
         with get_db() as conn:
             conn.execute("INSERT INTO strategies (id, name) VALUES ('S-REG', 'c')")
     task_id = _creation_task(task_type, "S-REG" if registered else None)
+    if restriction == "attempt_limit":
+        with get_db() as conn:
+            conn.execute("UPDATE agent_tasks SET input_data=? WHERE id=?", ('{"no_signal_attempts":3}', task_id))
+    if restriction == "registration_cap":
+        monkeypatch.setattr("forven.strategies.candidate_checks.registration_cap_error", lambda: "Daily cap reached.")
+    tool = "list_local_datasets" if restriction == "no_registration_tool" else "register_strategy"
     provider = _Provider()
     monkeypatch.setattr("forven.agents.providers.get_provider", lambda *a: provider)
     monkeypatch.setattr("forven.auth.store.get_token", lambda *a: "fake")
     monkeypatch.setattr("forven.model_selection.assert_callable", lambda *a, **k: None)
     monkeypatch.setattr("forven.billing_guard.check_daily_cost_cap", lambda: (True, None))
-    monkeypatch.setattr(runner, "record_response", lambda *a, **k: None)
+    # The model is simulated, but each round needs a real usage receipt
+    # before the next registration nudge can safely ask for another call.
     token = current_execution.set(ExecutionState(task_id=task_id, agent_id="quant-researcher",
                                                  checkpoint={"has_tools": True}))
     try:
         asyncio.run(runner._call_with_tools_single(
-            "openai", "m", [{"role": "user", "content": "go"}], "system",
-            tools=[{"name": "register_strategy", "description": "", "input_schema": {}}],
+            "openai", "gpt-4o-mini", [{"role": "user", "content": "go"}], "system",
+            tools=[{"name": tool, "description": "", "input_schema": {}}],
         ))
     finally:
         current_execution.reset(token)
@@ -196,6 +206,9 @@ def test_creation_task_is_nudged_to_register_before_ending(forven_db, monkeypatc
     assert nudged is expect_nudge
     # A model that keeps ending without registering is nudged a bounded number of times.
     assert provider.calls == (1 + runner._MAX_REGISTRATION_NUDGES if expect_nudge else 1)
+    with get_db() as conn:
+        receipts = conn.execute("SELECT state FROM agent_call_reservations WHERE task_id=?", (task_id,))
+        assert [row["state"] for row in receipts] == ["settled"] * provider.calls
 
 
 def test_register_nudge_names_the_tool_and_the_way_out():

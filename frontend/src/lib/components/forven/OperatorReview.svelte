@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { pilot } from '$lib/stores/pilot';
+	$: shared = $pilot.mode!=='compare' && $pilot.mode!=='slots';
 	import { onMount, tick } from 'svelte';
 	import { getForvenDashboard, getForvenRisk, getSystemStatus, resetTradingHalt, setSystemMode, triggerEmergencyHalt } from '$lib/api/forven';
 	import { forvenDashboard, shellHealth } from '$lib/stores/forven';
@@ -16,7 +18,7 @@
 	$: mode = review.kind === 'mode' ? review.target : null;
 	$: label = modes.find(item => item.value === mode)?.label ?? '';
 	$: title = review.kind === 'halt' ? 'Emergency Halt' : review.kind === 'reset' ? 'Reset Trading Halt' : `Switch to ${label} mode`;
-	$: confirmLabel = review.kind === 'halt' ? 'Pause and close live positions' : review.kind === 'reset' ? 'Reset halt' : `Switch to ${label}`;
+	$: confirmLabel = review.kind === 'halt' ? (shared ? 'Pause and request exits':'Pause and close live positions') : review.kind === 'reset' ? 'Reset halt' : `Switch to ${label}`;
 	$: danger = mode === null || mode === 'auto';
 
 	function dismiss(): void {
@@ -72,12 +74,16 @@
 				if (status.system_mode !== review.current || (status.system_mode_at ?? null) !== review.changedAt) {
 					throw new Error('Autonomy changed. Review the current mode before switching.');
 				}
-				const result = await setSystemMode(review.target);
+				const result = await setSystemMode(review.target, {
+					system_mode: review.current,
+					system_mode_at: review.changedAt,
+				});
 				if (result.ok !== true || result.system_mode !== review.target) {
 					throw new Error('Mode change unconfirmed. Refresh status before trying again.');
 				}
 				forvenDashboard.update(current => current && ({ ...current, system_mode: result.system_mode,
-					system_mode_at: result.system_mode_at, paused_manual_counts: result.paused_manual_counts }));
+					system_mode_at: result.system_mode_at, generation_paused: result.generation_paused,
+					paused_manual_counts: result.paused_manual_counts }));
 				outcome = { ok: true, message: `${label} mode enabled. Existing trading halts remain in effect.` };
 			}
 		} catch (error) {
@@ -104,7 +110,7 @@
 		<div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
 			<h2 id="operator-review-title" class="text-lg font-semibold">{title}</h2>
 			<span class="text-xs font-semibold {review.network === 'testnet' ? 'text-emerald-400' : 'text-red-400'}">
-				{review.network ? exchangeLabel(review.network) : 'Network unknown · real funds possible'}
+				{shared ? $pilot.view ? exchangeLabel($pilot.view.network) : 'Network unknown · real funds possible' : review.network ? exchangeLabel(review.network) : 'Network unknown · real funds possible'}
 			</span>
 		</div>
 		<div id="operator-review-copy" class="space-y-2 text-sm leading-relaxed text-sc-ink2">
@@ -119,10 +125,19 @@
 				<p role="status">Waiting for confirmation. Do not repeat the action.</p>
 				{#if review.kind === 'halt'}<p>Check the venue directly if you need to monitor open orders while you wait.</p>{/if}
 			{:else if review.kind === 'halt'}
+				{#if shared}
+					<p>Pause the application and request emergency exits. Automatic reductions require an active signer and explicit emergency authority. Opposing strategies can remain open even if the exchange is flat.</p>
+					<p>Use the independent operator console and confirm the result directly at the exchange.</p>
+				{:else}
 				<p>Forven will pause new entries and request market exits for live positions across <strong>all configured wallets</strong>.</p>
 				<p>This affects live trading even when viewing Paper. Paper positions stay open. Check the venue for unfilled exits and open orders.</p>
+				{/if}
 			{:else if review.kind === 'reset'}
-				<p>This clears the trading pause, drawdown kill switch and daily loss halt. New live orders may resume immediately.</p>
+				{#if shared}
+					<p>This clears the application pause, drawdown kill switch and daily loss halt. An emergency hold on the shared pool requires separate resolution.</p>
+				{:else}
+					<p>This clears the trading pause, drawdown kill switch and daily loss halt. New live orders may resume immediately.</p>
+				{/if}
 				<p>Confirm only after resolving the cause and checking all wallets and outstanding orders.</p>
 			{:else}
 				<p>{systemModeDescription(review.target)}</p>

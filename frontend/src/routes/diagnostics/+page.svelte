@@ -1,4 +1,6 @@
 <script lang="ts">
+	import AgentIcon from '$lib/components/agents/AgentIcon.svelte';
+	import '$lib/components/ui/workspace.css';
 	import { onDestroy, onMount } from 'svelte';
 	import {
 		getDiagnosticsSnapshot,
@@ -14,10 +16,7 @@
 	import NotificationsInbox from '$lib/components/diagnostics/NotificationsInbox.svelte';
 	import { setPageContext } from '$lib/stores/pageContext';
 
-	// Task types that place orders / mutate external state. As of commit b008c12 these
-	// are deliberately NOT auto-resumed without a checkpoint, so a manual resume can
-	// re-run a side effect (e.g. double-place an order). Warn before resuming them.
-	const EXTERNAL_MUTATING_TYPES = new Set(['trade_execution', 'phantom_repair']);
+	import { resumeWarning } from '$lib/utils/resumableTasks';
 
 	const AUTO_REFRESH_MS = 60_000;
 
@@ -25,10 +24,14 @@
 	let resumable: ResumableTask[] = [];
 	let loading = true;
 	let error = '';
+	let runsError = '';
+	let checkingRuns = true;
+	let readVersion = 0;
 	let actionError = '';
 	let actionMessage = '';
 	let resumingId: number | null = null;
 	let refreshTimer: ReturnType<typeof setInterval> | null = null;
+	let lastReadStarted = 0;
 	let expanded = new Set<string>();
 
 	$: if (snapshot) {
@@ -40,7 +43,7 @@
 				overall: overall ?? 'unknown',
 				failing_checks: failing,
 				warning_checks: warning,
-				resumable_tasks: resumable.length,
+				resumable_tasks: checkingRuns || runsError ? null : resumable.length,
 			},
 		});
 	}
@@ -96,17 +99,14 @@
 		const row = list.find((c) => c.name === 'recent_costs');
 		if (!row) return null;
 		const d = row.detail ?? {};
-		const num = (v: unknown): number => (typeof v === 'number' ? v : Number(v) || 0);
+		if (d.cost_usd == null || d.cost_usd === '' || !Number.isFinite(Number(d.cost_usd))) return null;
+		const num = (v: unknown): number => Number(v) || 0;
 		return {
 			cost_usd: num(d.cost_usd),
 			task_count: num(d.task_count),
 			total_tokens: num(d.total_tokens),
 			window_hours: num(d.window_hours) || 24,
 		};
-	}
-
-	function isExternalMutating(type: string | null | undefined): boolean {
-		return type != null && EXTERNAL_MUTATING_TYPES.has(type);
 	}
 
 	function formatTimestamp(value: string | null | undefined): string {
@@ -138,27 +138,56 @@
 		expanded = next;
 	}
 
-	async function loadAll() {
-		error = '';
+	async function loadSnapshot(version: number) {
 		try {
-			const [snap, list] = await Promise.all([
-				getDiagnosticsSnapshot(),
-				getResumableTasks(),
-			]);
+			const snap = await getDiagnosticsSnapshot();
+			if (version !== readVersion) return;
 			snapshot = snap;
-			resumable = list.tasks ?? [];
+			error = '';
 		} catch (err) {
+			if (version !== readVersion) return;
+			snapshot = null;
 			error = err instanceof Error ? err.message : 'Failed to load diagnostics.';
 		} finally {
-			loading = false;
+			if (version === readVersion) loading = false;
 		}
+	}
+
+	async function loadRuns(version: number) {
+		checkingRuns = true;
+		try {
+			const list = await getResumableTasks();
+			if (version !== readVersion) return;
+			resumable = list.tasks ?? [];
+			runsError = '';
+		} catch (err) {
+			if (version !== readVersion) return;
+			resumable = [];
+			runsError = err instanceof Error ? err.message : 'Failed to check resumable runs.';
+		} finally {
+			if (version === readVersion) checkingRuns = false;
+		}
+	}
+
+	function loadAll() {
+		const version = ++readVersion;
+		lastReadStarted = Date.now();
+		return Promise.all([loadSnapshot(version), loadRuns(version)]);
+	}
+
+	function refreshAfterReconnect() {
+		if (!document.hidden && resumingId === null) void loadAll();
+	}
+
+	function refreshOnReturn() {
+		if (Date.now() - lastReadStarted >= AUTO_REFRESH_MS) refreshAfterReconnect();
 	}
 
 	// The button shows progress for a manual run only, so background refreshes
 	// don't flicker it.
 	let running = false;
 	async function runChecksNow() {
-		if (running) return;
+		if (running || resumingId !== null) return;
 		running = true;
 		try {
 			await loadAll();
@@ -168,26 +197,22 @@
 	}
 
 	async function handleResume(task: ResumableTask) {
-		if (resumingId !== null) return;
-		if (isExternalMutating(task.type)) {
-			const ok = window.confirm(
-				`"${task.type}" tasks place orders or mutate external state. ` +
-					`Re-queuing this task may repeat that side effect (e.g. double-place an order). Resume anyway?`,
-			);
-			if (!ok) return;
-		}
+		if (resumingId !== null || checkingRuns || task.provider_receipt_hold || !resumable.includes(task)) return;
+		const warning = resumeWarning(task);
+		if (warning && !window.confirm(`${warning} Resume ${task.display_id ?? '#' + task.id} anyway?`)) return;
 		resumingId = task.id;
 		actionMessage = '';
 		actionError = '';
 		try {
 			await resumeTask(task.id);
-			actionMessage = `Task ${task.display_id ?? task.id} re-queued. Runner will pick it up on next tick.`;
-			await loadAll();
+			resumable = resumable.filter(row => row.id !== task.id);
+			actionMessage = `Task ${task.display_id ?? task.id} re-queued.`;
 		} catch (err) {
 			actionError = `Resume of ${task.display_id ?? `#${task.id}`} failed: ${
 				err instanceof Error ? err.message : 'unknown error'
 			}`;
 		} finally {
+			if (refreshTimer !== null) await loadAll();
 			resumingId = null;
 		}
 	}
@@ -195,18 +220,28 @@
 	onMount(() => {
 		void loadAll();
 		refreshTimer = setInterval(() => {
-			void loadAll();
+			if (!running && !checkingRuns && !loading) refreshOnReturn();
 		}, AUTO_REFRESH_MS);
+		window.addEventListener('forven:reconnected', refreshAfterReconnect);
+		document.addEventListener('visibilitychange', refreshOnReturn);
+		return () => {
+			window.removeEventListener('forven:reconnected', refreshAfterReconnect);
+			document.removeEventListener('visibilitychange', refreshOnReturn);
+		};
 	});
 
 	onDestroy(() => {
+		readVersion++;
 		if (refreshTimer !== null) {
 			clearInterval(refreshTimer);
 			refreshTimer = null;
 		}
 	});
 
+	let checkFilter = '';
 	$: checks = snapshot?.checks ?? [];
+	$: visibleChecks = checks.filter(check => !checkFilter || check.status === checkFilter);
+	let runs: HTMLDivElement;
 	$: summary = snapshot?.summary ?? { pass: 0, warn: 0, fail: 0 };
 	// A snapshot with zero checks is "unknown", not healthy — never imply false-green.
 	$: overall = checks.length === 0 ? undefined : snapshot?.overall;
@@ -219,32 +254,16 @@
 	<meta name="description" content="Health checks, 24h cost rollup, and resumable runs for the Forven runtime." />
 </svelte:head>
 
-<div class="h-full overflow-y-auto p-4 sm:p-6 space-y-6">
-	<div class="flex flex-wrap items-center justify-between gap-4">
-		<div class="flex items-center gap-3">
-			<svg class="w-6 h-6 text-sc-ink2" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-				<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8zm-1-13h2v6h-2zm0 8h2v2h-2z" />
-			</svg>
-			<div>
-				<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Diagnostics</h1>
-				<div class="text-[11px] text-sc-ink3 mt-0.5">
-					{#if snapshot}
-						Updated {formatTimestamp(snapshot.generated_at)} · auto-refresh 60s
-					{:else}
-						Health checks, 24h cost rollup, and resumable runs
-					{/if}
-				</div>
-			</div>
+<div class="work-page work-stack diagnostics" data-testid="diagnostics">
+	<header class="work-heading">
+		<div class="work-actions">
+			<h1>Diagnostics</h1>
+			{#if snapshot}<span class="work-sub">Updated {formatTimestamp(snapshot.generated_at)} · every 60s</span>{/if}
 		</div>
-		<button
-			class="rounded-md text-[12px] border border-sc-line2 px-3 py-1.5 text-sc-ink2 hover:text-sc-ink hover:border-sc-line2 transition-colors disabled:opacity-60"
-			on:click={() => void runChecksNow()}
-			disabled={loading || running}
-			title="Re-run all checks immediately"
-		>
-			{loading || running ? 'Running…' : 'Run checks now'}
+		<button class="work-button action" type="button" on:click={runChecksNow} disabled={loading || running || resumingId !== null}>
+			<AgentIcon name="refresh" />{loading || running ? 'Running…' : 'Run checks now'}
 		</button>
-	</div>
+	</header>
 
 	{#if error}
 		<ErrorBanner message={error} tone="error" />
@@ -264,53 +283,56 @@
 		<LoadingState message="Running diagnostics…" />
 	{/if}
 
+	{#if snapshot}
+		<section class="stats work-card" aria-label="Snapshot summary">
+			<div>
+				<div class="stat-title"><AgentIcon name="tasks" />Runtime checks</div>
+				<strong aria-live="polite" class:good={overall === 'pass'} class:warn={overall === 'warn'} class:bad={overall === 'fail'}>{overallTitle(overall)}</strong>
+				{#if checks.length}
+					<div class="bar" aria-hidden="true">
+						{#each ['pass','warn','fail'] as status}
+							{@const n = summary[status as CheckStatus]}
+							{#if n}<i class={status} style:flex-grow={n}></i>{/if}
+						{/each}
+					</div>
+					{summary.pass} pass · {summary.warn} warn · {summary.fail} fail
+				{/if}
+				<p>Trading alerts are tracked separately in Notifications.</p>
+			</div>
+			<div>
+				<div class="stat-title"><AgentIcon name="brief" />Cost{#if cost} ({cost.window_hours}h){/if}</div>
+				{#if cost}
+					<strong>${cost.cost_usd.toFixed(4)}</strong>
+					{cost.task_count} {cost.task_count === 1 ? 'task' : 'tasks'} · {cost.total_tokens.toLocaleString()} tokens
+				{:else}
+					<strong>—</strong>No cost data
+				{/if}
+			</div>
+			<button type="button" on:click={() => { runs.focus({ preventScroll: true }); runs.scrollIntoView({ block: 'start' }); }}>
+				<div class="stat-title"><AgentIcon name="refresh" />Resumable Runs <AgentIcon name="chevron" /></div>
+				<strong>{runsError || checkingRuns ? '—' : resumable.length}</strong>Review interrupted tasks
+			</button>
+		</section>
+	{/if}
+
 	<!-- Independent of the snapshot: the sidebar badge counts these, so the inbox
 	     must render (and be actionable) even if the health checks fail to load. -->
 	<NotificationsInbox />
 
 	{#if snapshot}
-		<div class="grid grid-cols-2 lg:grid-cols-5 gap-4">
-			<div class="border p-4 col-span-1 md:col-span-2 {statusClasses(overall)}">
-				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] opacity-80">Runtime checks</div>
-				<div class="text-2xl font-bold mt-1">{overallTitle(overall)}</div>
-				<div class="text-xs mt-2 opacity-90">
-					{summary.pass} pass / {summary.warn} warn / {summary.fail} fail
-					<span class="block mt-1">Trading alerts are tracked separately in Notifications.</span>
+		<div class="work-card">
+			<div class="work-card-heading">
+				<h2>Health Checks</h2>
+				<div class="work-actions">
+					<span class="work-sub">{visibleChecks.length} of {checks.length}</span>
+					<select class="work-select" aria-label="Filter health checks" bind:value={checkFilter}>
+						<option value="">All checks</option><option value="fail">Failed</option>
+						<option value="warn">Warnings</option><option value="pass">Passed</option>
+					</select>
 				</div>
-			</div>
-			<div class="rounded-md border border-sc-line bg-sc-panel p-4">
-				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
-					Cost{#if cost}{` (${cost.window_hours}h)`}{/if}
-				</div>
-				{#if cost}
-					<div class="text-2xl font-bold mt-1 text-sc-ink">${cost.cost_usd.toFixed(4)}</div>
-					<div class="text-[11px] text-sc-ink3 mt-1">
-						{cost.task_count} task(s) · {cost.total_tokens.toLocaleString()} tokens
-					</div>
-				{:else}
-					<div class="text-sm font-bold mt-1 text-sc-ink3">—</div>
-					<div class="text-[11px] text-sc-ink3 mt-1">no cost data</div>
-				{/if}
-			</div>
-			<div class="rounded-md border border-sc-line bg-sc-panel p-4">
-				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Resumable Runs</div>
-				<div class="text-2xl font-bold mt-1 text-sc-ink">{resumable.length}</div>
-				<div class="text-[11px] text-sc-ink3 mt-1">interrupted · review before resuming</div>
-			</div>
-			<div class="rounded-md border border-sc-line bg-sc-panel p-4">
-				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Last Snapshot</div>
-				<div class="text-sm font-bold mt-1 text-sc-ink">{formatTimestamp(snapshot.generated_at)}</div>
-				<div class="text-[11px] text-sc-ink3 mt-1">auto-refreshes every 60s</div>
-			</div>
-		</div>
-
-		<div class="rounded-md border border-sc-line bg-sc-panel">
-			<div class="px-4 py-3 border-b border-sc-line flex items-center justify-between">
-				<h2 class="text-[14px] font-semibold text-sc-ink2">Health Checks</h2>
-				<span class="text-[10px] text-sc-ink3">click a row for detail</span>
 			</div>
 			<div class="divide-y divide-sc-line">
-				{#each checks as check (check.name)}
+				{#each visibleChecks as check (check.name)}
 					{@const isOpen = expanded.has(check.name)}
 					{@const details = detailEntries(check.detail ?? {})}
 					<div class="px-4 py-3">
@@ -322,14 +344,14 @@
 							<div class="flex items-start gap-3 min-w-0">
 								<span class="mt-1 inline-block w-2 h-2 rounded-full shrink-0 {statusDot(check.status)}"></span>
 								<div class="min-w-0">
-									<div class="text-xs font-bold text-sc-ink truncate">{check.name}</div>
+									<div class="text-sm font-medium text-sc-ink">{check.name}</div>
 									<div class="text-[11px] text-sc-ink2 mt-0.5">{check.summary}</div>
 									{#if check.checked_at}
 										<div class="text-[10px] text-sc-ink3 mt-0.5">checked {formatTimestamp(check.checked_at)}</div>
 									{/if}
 								</div>
 							</div>
-							<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] px-2 py-0.5 border shrink-0 {statusClasses(check.status)}">
+							<span class="font-plex-cond text-[11px] font-medium rounded-md px-2 py-0.5 border shrink-0 {statusClasses(check.status)}">
 								{STATUS_LABEL[check.status] ?? check.status}
 							</span>
 						</button>
@@ -347,6 +369,8 @@
 				{/each}
 				{#if checks.length === 0}
 					<div class="px-4 py-6 text-center text-xs text-sc-ink3">No checks reported.</div>
+				{:else if !visibleChecks.length}
+					<p class="p-5 work-sub">No matching checks. <button class="underline" on:click={() => checkFilter = ''}>Show all checks</button></p>
 				{/if}
 			</div>
 		</div>
@@ -355,12 +379,12 @@
 			<div class="rounded-md border border-sc-line bg-sc-panel">
 				<div class="px-4 py-3 border-b border-sc-line flex items-center justify-between">
 					<h2 class="text-[14px] font-semibold text-sc-ink2">MCP Servers</h2>
-					<span class="text-[10px] text-sc-ink3">click a row to manage</span>
+					<span class="text-[10px] text-sc-ink3">Select a server to manage</span>
 				</div>
 				<div class="divide-y divide-sc-line">
 					{#each mcpServers as server (server.name)}
 						<a
-							href="/integrations/mcp/{server.name}"
+							href="/integrations/mcp/{encodeURIComponent(server.name)}"
 							class="px-4 py-3 flex items-start justify-between gap-4 hover:bg-sc-panel2 transition-colors"
 						>
 							<div class="flex items-start gap-3 min-w-0">
@@ -374,7 +398,7 @@
 												: 'bg-sc-line2'}"
 								></span>
 								<div class="min-w-0">
-									<div class="text-xs font-bold text-sc-ink truncate">
+									<div class="text-sm font-medium text-sc-ink">
 										{server.name}
 										{#if server.transport}
 											<span class="text-[10px] font-normal text-sc-ink3">· {server.transport}</span>
@@ -401,69 +425,106 @@
 			</div>
 		{/if}
 
-		<div class="rounded-md border border-sc-line bg-sc-panel">
-			<div class="px-4 py-3 border-b border-sc-line flex items-center justify-between">
-				<h2 class="text-[14px] font-semibold text-sc-ink2">Resumable Runs</h2>
-				<span class="text-[10px] text-sc-ink3">{resumable.length} waiting</span>
+	{/if}
+
+	<div bind:this={runs} class="work-card scroll-mt-4" tabindex="-1">
+		<div class="px-4 py-3 border-b border-sc-line flex items-center justify-between">
+			<h2 class="text-[14px] font-semibold text-sc-ink2">Resumable Runs</h2>
+			<span class="text-[10px] text-sc-ink3">{#if !runsError && !checkingRuns}{resumable.length} waiting{/if}</span>
+		</div>
+		{#if runsError}
+			<ErrorBanner message={runsError} tone="warning" />
+		{:else if checkingRuns && !resumable.length}
+			<LoadingState message="Checking interrupted runs…" />
+		{:else if resumable.length === 0}
+			<div class="px-4 py-6 text-center text-xs text-sc-ink3">
+				No interrupted runs. Runs left going when the app closes show up here.
 			</div>
-			{#if resumable.length === 0}
-				<div class="px-4 py-6 text-center text-xs text-sc-ink3">
-					No interrupted runs. Runs left going when the app closes show up here.
-				</div>
-			{:else}
-				<div class="divide-y divide-sc-line">
-					{#each resumable as task (task.id)}
-						{@const external = isExternalMutating(task.type)}
-						<div class="px-4 py-3 flex flex-wrap items-center justify-between gap-4">
-							<div class="min-w-0">
-								<div class="text-xs font-bold text-sc-ink truncate flex items-center gap-2">
-									<span class="truncate">{task.display_id ?? `#${task.id}`} · {task.title}</span>
-									{#if task.type}
-										<span
-											class="text-[10px] font-normal uppercase tracking-wider px-1.5 py-0.5 border shrink-0 {external
-												? 'text-yellow-400 border-yellow-900 bg-yellow-500/10'
-												: 'text-sc-ink2 border-sc-line2 bg-sc-panel2'}"
-										>
-											{task.type}
-										</span>
-									{/if}
-								</div>
-								<div class="text-[11px] text-sc-ink3 mt-0.5">
-									Agent {task.agent_id ?? 'unknown'} · interrupted {formatTimestamp(task.interrupted_at)}
-									{#if task.started_at}
-										· started {formatTimestamp(task.started_at)}
-									{/if}
-									{#if task.checkpoint_count > 0}
-										· {task.checkpoint_count} checkpoint(s)
-									{:else}
-										· No checkpoint saved. Resuming may repeat work.
-									{/if}
-								</div>
-								{#if task.latest_checkpoint}
-									<div class="text-[11px] text-sc-ink2 mt-1 truncate">
-										latest: {task.latest_checkpoint.key} ({formatTimestamp(task.latest_checkpoint.updated_at)})
-									</div>
-								{/if}
-								{#if external}
-									<div class="text-[11px] text-yellow-400 mt-1">
-										⚠ Not auto-resumed by design — re-queuing may repeat an external side effect (e.g. place an
-										order). Resume only if you are sure it did not already run.
-									</div>
+		{:else}
+			<div class="divide-y divide-sc-line">
+				{#each resumable as task (task.id)}
+					{@const warning = resumeWarning(task)}
+					<div class="px-4 py-3 flex flex-wrap items-center justify-between gap-4">
+						<div class="min-w-0">
+							<div class="text-sm font-medium text-sc-ink flex items-center gap-2">
+								<span class="truncate">{task.display_id ?? `#${task.id}`} · {task.title}</span>
+								{#if task.type}
+									<span
+										class="text-[10px] font-normal uppercase tracking-wider px-1.5 py-0.5 border shrink-0 {warning
+											? 'text-yellow-400 border-yellow-900 bg-yellow-500/10'
+											: 'text-sc-ink2 border-sc-line2 bg-sc-panel2'}"
+									>
+										{task.type}
+									</span>
 								{/if}
 							</div>
+							<div class="text-[11px] text-sc-ink3 mt-0.5">
+								Agent {task.agent_id ?? 'unknown'} · interrupted {formatTimestamp(task.interrupted_at)}
+								{#if task.started_at}
+									· started {formatTimestamp(task.started_at)}
+								{/if}
+								{#if task.checkpoint_count > 0}
+									· {task.checkpoint_count} checkpoint(s)
+								{/if}
+							</div>
+							{#if task.latest_checkpoint}
+								<div class="text-[11px] text-sc-ink2 mt-1 truncate">
+									latest: {task.latest_checkpoint.key} ({formatTimestamp(task.latest_checkpoint.updated_at)})
+								</div>
+							{/if}
+							{#if warning}
+								<div class="text-[11px] text-yellow-400 mt-1">
+									{warning}
+								</div>
+							{/if}
+						</div>
+						{#if !task.provider_receipt_hold}
 							<button
-								class="rounded-md text-[12px] border px-3 py-1.5 transition-colors disabled:opacity-60 {external
+								class="rounded-md text-[12px] border px-3 py-1.5 transition-colors disabled:opacity-60 {warning
 									? 'border-yellow-800 text-yellow-300 hover:bg-yellow-500/10'
 									: 'border-sc-line2 text-sc-ink2 hover:border-sc-line2 hover:text-sc-ink'}"
 								on:click={() => handleResume(task)}
-								disabled={resumingId !== null}
+								disabled={resumingId !== null || checkingRuns}
 							>
-								{resumingId === task.id ? 'Resuming…' : external ? 'Resume (caution)' : 'Resume'}
+								{resumingId === task.id ? 'Resuming…' : warning ? 'Resume (caution)' : 'Resume'}
 							</button>
-						</div>
-					{/each}
-				</div>
-			{/if}
-		</div>
-	{/if}
+						{/if}
+					</div>
+				{/each}
+			</div>
+		{/if}
+	</div>
 </div>
+
+<style>
+	.stats { display: grid; grid-template-columns: minmax(0,1.5fr) repeat(2,minmax(0,1fr)); overflow: hidden; }
+	.stats > * { padding: 18px 22px; font-size: 13px; color: #a4b5cc; text-align: left; }
+	.stats > * + * { border-left: 1px solid #253146; }
+	.stats > div:first-child { background: linear-gradient(115deg,#152539,#101824); }
+	.stats button { align-self: stretch; display: flex; flex-direction: column; align-items: flex-start; }
+	.stats button:hover { background: #172438; }
+	.stat-title { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 500; color: #e4edfc; }
+	.stat-title :global(svg) { color: #8dbfff; }
+	strong { display: block; margin: 8px 0; font-size: 22px; font-weight: 600; letter-spacing: -.4px; color: #e9f1fe; }
+	.stats p { font-size: 12px; margin-top: 5px; }
+	.good { color: #59dabc; }
+	.warn { color: #efbc77; }
+	.bad { color: #ff94a1; }
+	.bar { display: flex; width: 100%; gap: 2px; height: 6px; border-radius: 4px; overflow: hidden; margin-bottom: 7px; }
+	.pass { background: #59dabc; }
+	i.warn { background: #efbc77; }
+	.fail { background: #ff94a1; }
+	.diagnostics :global(.work-card-heading select) { min-height: 32px; padding: 4px 9px; }
+	@media (max-width: 960px) {
+		.stats { grid-template-columns: repeat(2,minmax(0,1fr)); }
+		.stats > div:first-child { grid-column: 1/-1; border-bottom: 1px solid #253146; }
+		.stats > * { padding: 14px; }
+		.stats > div:nth-child(2) { border-left: none; }
+	}
+	@media (max-width: 430px) {
+		.stats > * { padding: 12px; font-size: 12px; }
+		.stat-title { font-size: 13px; }
+		.stat-title :global(svg) { display: none; }
+		strong { font-size: 18px; }
+	}
+</style>

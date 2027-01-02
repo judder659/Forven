@@ -6,7 +6,9 @@ from __future__ import annotations
 import io
 import threading
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 import pandas as pd
@@ -274,48 +276,103 @@ class TestMetricsMulti:
 
 
 class TestUniverseConfig:
-    def test_config_update_validates_and_clamps(self, monkeypatch):
+    def test_config_update_validates_and_clamps(self, forven_db: Path) -> None:
         from forven.api_domains.data import post_universe_config
-
-        saved = {}
-
-        class _Settings:
-            research_universe = {
-                "enabled": True, "size": 50, "base_timeframes": ["1h", "4h", "1d"],
-                "intraday_timeframes": ["15m", "5m"], "intraday_top": 20,
-                "minute_top": 10, "metrics_days": 365,
-            }
-
-        monkeypatch.setattr(
-            "forven.dataeng.settings.load_data_engine_settings", lambda: _Settings()
-        )
-        monkeypatch.setattr(
-            "forven.dataeng.settings.save_data_engine_settings",
-            lambda s: saved.update(s.research_universe),
-        )
+        from forven.dataeng.settings import load_data_engine_settings
 
         out = post_universe_config({"size": 10, "enabled": True})
         assert out["config"]["size"] == 10
         # Tier tops clamp to the new size (a 1m tier larger than the plan is meaningless).
         assert out["config"]["intraday_top"] == 10
         assert out["config"]["minute_top"] == 10
-        assert saved["size"] == 10
+        assert load_data_engine_settings().research_universe == out["config"]
 
-    def test_config_rejects_out_of_range(self, monkeypatch):
+    def test_config_rejects_out_of_range(self) -> None:
         from fastapi import HTTPException
 
         from forven.api_domains.data import post_universe_config
 
-        class _Settings:
-            research_universe = {"enabled": True, "size": 50, "intraday_top": 20, "minute_top": 10}
-
-        monkeypatch.setattr(
-            "forven.dataeng.settings.load_data_engine_settings", lambda: _Settings()
-        )
         with pytest.raises(HTTPException):
             post_universe_config({"size": 0})
         with pytest.raises(HTTPException):
             post_universe_config({"size": "lots"})
+
+    def test_config_preserves_a_legacy_network_fallback(self, forven_db: Path) -> None:
+        from forven import api_core, db
+        from forven.api_domains.data import post_universe_config
+
+        db.kv_set(api_core._SETTINGS_STORAGE_KEY, {"hyperliquid_wallet": "0x" + "1" * 40})
+        post_universe_config({"size": 31})
+
+        saved = db.kv_get(api_core._SETTINGS_STORAGE_KEY)
+        assert saved["data_engine_settings"]["research_universe"]["size"] == 31
+        assert "hyperliquid_testnet" not in saved
+
+    @pytest.mark.parametrize("section", ["universe", "hyperliquid"])
+    def test_concurrent_settings_edits_are_preserved(
+        self, forven_db: Path, monkeypatch: pytest.MonkeyPatch, section: str,
+    ) -> None:
+        from forven import api_core
+        from forven.api_domains.data import post_universe_config
+
+        previous_wallet = "0x" + "1" * 40
+        new_wallet = "0x" + "2" * 40
+        api_core._save_settings_payload({
+            "hyperliquid_wallet": previous_wallet,
+            "hyperliquid_testnet": True,
+        })
+        first_ready = threading.Event()
+        release_first = threading.Event()
+        worker = threading.local()
+        save_payload = api_core._save_settings_payload
+        settings_lock = api_core._SETTINGS_MUTATION_LOCK
+
+        class _ObservedLock:
+            def __enter__(self) -> None:
+                if not settings_lock.acquire(blocking=False):
+                    release_first.set()
+                    settings_lock.acquire()
+
+            def __exit__(self, *_exc: object) -> None:
+                settings_lock.release()
+
+        def pause_before_write(payload: dict, **kwargs: object) -> None:
+            if getattr(worker, "first", False):
+                first_ready.set()
+                assert release_first.wait(5)
+            save_payload(payload, **kwargs)
+
+        def save_first() -> dict:
+            worker.first = True
+            return post_universe_config({"size": 8})
+
+        def save_second() -> None:
+            try:
+                if section == "universe":
+                    post_universe_config({"metrics_days": 90, "intraday_top": 12})
+                else:
+                    api_core.put_settings_section("hyperliquid", {"actual_wallet_address": new_wallet})
+            finally:
+                # Unlocked code allows the second writer to finish before the first
+                # one persists its prior read. With the lock, it waits instead.
+                release_first.set()
+
+        monkeypatch.setattr(api_core, "_SETTINGS_MUTATION_LOCK", _ObservedLock())
+        monkeypatch.setattr(api_core, "_save_settings_payload", pause_before_write)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(save_first)
+            assert first_ready.wait(5)
+            second = pool.submit(save_second)
+            assert first.result(timeout=5)["config"]["size"] == 8
+            second.result(timeout=5)
+
+        saved = api_core._load_settings_payload()
+        universe = saved["data_engine_settings"]["research_universe"]
+        assert (universe["size"], universe["intraday_top"], universe["minute_top"]) == (8, 8, 8)
+        if section == "universe":
+            assert universe["metrics_days"] == 90
+        else:
+            assert saved["hyperliquid_wallet"] == new_wallet
 
 
 class TestDelistedSkip:

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 import pytest
@@ -47,6 +49,47 @@ def test_get_agent_tasks_merges_agent_and_global_rows(forven_db):
     assert len(payload) == 2
     assert payload[0]["source"] == "agent_tasks"
     assert payload[1]["source"] == "tasks"
+
+
+def test_queue_metadata_matches_the_public_fields_without_reading_agent_payloads(forven_db, monkeypatch):
+    now = datetime.now(timezone.utc).isoformat()
+    payload = json.dumps({"agent_name": "worker", "details": [{"private": "large task input"}] * 500})
+    with get_db() as conn:
+        conn.execute(
+            """INSERT INTO agent_tasks(agent_id,type,status,priority,created_at,retry_count,input_data)
+               VALUES ('worker','review','failed',8,?,4,?)""",
+            (now, payload),
+        )
+        conn.executemany(
+            """INSERT INTO tasks(type,status,priority,created_at,payload) VALUES (?,?,?,?,?)""",
+            [
+                ("review", "running", 9, now, payload),
+                ("brain_invoke", "done", 10, now, '{"source":"agent_callback"}'),
+                ("brain_invoke", "pending", 7, now, "invalid json"),
+            ],
+        )
+
+    from forven.control_plane.status import _HEARTBEAT_TASK_FIELDS
+
+    expected = [
+        {field: row[field] for field in _HEARTBEAT_TASK_FIELDS if field in row}
+        for row in tasks_domain.get_agent_tasks()
+    ]
+
+    def only_queue_fields(action, table, column, *_):
+        private_agent_columns = {"input_data", "output_data", "audit_log", "title", "description", "error"}
+        if action == sqlite3.SQLITE_READ and table == "agent_tasks" and column in private_agent_columns:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    @contextmanager
+    def metadata_connection():
+        with get_db() as conn:
+            conn.set_authorizer(only_queue_fields)
+            yield conn
+
+    monkeypatch.setattr(tasks_domain, "get_db", metadata_connection)
+    assert tasks_domain.get_agent_tasks(include_details=False) == expected
 
 
 def test_get_agent_tasks_filters_stale_brain_callback_history(forven_db):
@@ -186,6 +229,59 @@ def test_dismiss_running_task_is_rejected(forven_db):
     assert exc.value.status_code == 409
 
 
+def test_runs_cannot_dismiss_a_comparison_needed_by_mission_recovery(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.agents.execution_state import resume_checkpoint
+    from forven.api_domains.agents_fleet import build_fleet
+    from forven.research_missions import queries, worker
+    from tests.mission_helpers import act, enable, scalar, start
+
+    enable(monkeypatch)
+    mission = start()
+    task_id = mission["attempts"][0]["task_id"]
+    assert build_fleet()["totals"]["pending"] == 1
+    monkeypatch.delenv("FORVEN_RESEARCH_MISSIONS")
+    assert worker.process_one()
+    monkeypatch.setenv("FORVEN_RESEARCH_MISSIONS", "1")
+    blocked = queries.detail(mission["id"])
+    assert blocked["state"] == "blocked" and blocked["reason"]
+    assert "resume" in blocked["allowed_actions"]
+    row, = tasks_domain.get_task_containers(status="blocked")["tasks"]
+    assert row["mission_id"] == mission["id"] and row["mission_terminal"] is False
+    for action in (tasks_domain.dismiss_agent_task, resume_checkpoint):
+        with pytest.raises(HTTPException) as exc:
+            action(task_id)
+        assert exc.value.status_code == 409 and "Missions" in exc.value.detail
+    assert scalar("SELECT dismissed_at FROM agent_tasks WHERE id=?", task_id) is None
+
+    # A matching error from a normal task still gets its legacy action group.
+    with get_db() as conn:
+        ordinary_id = conn.execute(
+            """INSERT INTO agent_tasks(agent_id,type,title,status,error,created_at)
+               VALUES('simulation-agent','analysis','Ordinary task','blocked',?,CURRENT_TIMESTAMP)""",
+            (row["error"],),
+        ).lastrowid
+    fleet = build_fleet()
+    assert fleet["totals"]["blocked"] == 2
+    group, = fleet["attention"]["blocked"]
+    assert group["task_ids"] == [ordinary_id]
+    assert tasks_domain.dismiss_agent_task(ordinary_id)["ok"]
+
+    resumed = act(blocked, "resume")
+    assert resumed["state"] == "active" and len(resumed["attempts"]) == 2
+    with pytest.raises(HTTPException) as exc:
+        tasks_domain.dismiss_agent_task(task_id)
+    assert exc.value.status_code == 409
+    cancelled = act(resumed, "cancel", reason="Stop the comparison.")
+    assert cancelled["state"] == "cancelled"
+    row, = tasks_domain.get_task_containers(status="blocked")["tasks"]
+    assert row["mission_terminal"] is True
+    assert tasks_domain.dismiss_agent_task(task_id)["ok"]
+    assert tasks_domain.get_task_containers(status="blocked")["tasks"] == []
+    assert queries.detail(mission["id"])["attempts"] == cancelled["attempts"]
+
+
 def test_get_task_containers_filters_and_audit_lookup(forven_db):
     now = datetime.now(timezone.utc).isoformat()
     _ensure_agent()
@@ -211,6 +307,8 @@ def test_get_task_containers_filters_and_audit_lookup(forven_db):
     audit = tasks_domain.get_task_container_audit("AT20001")
 
     assert containers["tasks"][0]["display_id"] == "AT20001"
+    assert "mission_id" not in containers["tasks"][0]
+    assert "mission_terminal" not in containers["tasks"][0]
     assert audit["task"]["strategy_id"] == "S20001"
     assert audit["tool_calls"] == []
 

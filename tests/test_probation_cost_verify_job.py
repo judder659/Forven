@@ -528,3 +528,139 @@ def test_probation_cost_held_policy_dedupes_hourly_repeats_and_alerts_on_new_tra
             "AND status NOT IN ('acknowledged', 'suppressed')"
         ).fetchone()[0]
     assert open_count == 0
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_pool_local_entry_refusal_is_not_exposure(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, before: bool,
+) -> None:
+    from forven.notifications import emit_notification
+
+    sid, report = _seed_probation_strategy(monkeypatch)
+    start = (_REVIEW + timedelta(hours=3)).replace(minute=5, second=4, microsecond=0)
+    end = start + timedelta(minutes=70)
+    fills, funding = _add_netted_trade(sid, report, hour_id=1, start=start, end=end, entry_oid=10, exit_oid=12)
+    monkeypatch.setattr(costs, "_account", lambda: (True, "a"))
+    monkeypatch.setattr(costs, "_read_account", lambda *a: (fills, funding))
+    db.kv_set("forven:settings", {"live_allocator": "pool"})
+    at = start - timedelta(seconds=7) if before else end + timedelta(seconds=5)
+    why = "protection_unknown. Reconcile live positions first." if before else "signal_outside_entry_window"
+    reason = f"refusing to open peer: {why}"
+    sd = {"entry_finalization_state": "order_pending", "open_execution_failed": True,
+          "open_execution_failure_reason": reason, "pending_entry": before, "sizing_submitted_units": 1}
+    with db.get_db() as conn:
+        conn.execute("""INSERT INTO trades(id,strategy,strategy_id,execution_type,asset,opened_at,closed_at,
+                        status,direction,size,entry_price,pnl,signal_data,failure_reason)
+                        VALUES ('peer','other','other','live','ETH',?,?,'FAILED','long',1,100,0,?,?)""",
+                     (at.isoformat(), (at + timedelta(seconds=1)).isoformat(), json.dumps(sd), reason))
+        original = [tuple(row) for row in conn.execute("SELECT * FROM trades ORDER BY id")]
+        for suffix, ids in (("same", ["1"]), ("different", ["2"])):
+            conn.execute("""INSERT INTO notifications(event_type,title,dedupe_key,metadata)
+                            VALUES ('probation_cost_held','Old',?,?)""",
+                         (f"probation_cost_held:{sid}:{suffix}", json.dumps({"strategy_id": sid, "trade_ids": ids})))
+
+    result = costs.review_all_pending(notify=emit_notification)
+    assert result["verified_trades"] == 1 and result["held_trades"] == 0
+    assert costs.review_all_pending()["checked_strategies"] == 0
+    with db.get_db() as conn:
+        assert original == [tuple(row) for row in conn.execute("SELECT * FROM trades ORDER BY id")]
+        assert [r[0] for r in conn.execute("SELECT status FROM notifications WHERE title='Old' ORDER BY id")] == [
+            "acknowledged", "new",
+        ]
+        # Late evidence of submission must invalidate the saved receipt even without an acknowledgement.
+        conn.execute("""INSERT INTO portfolio_strict_submissions
+                        (trade_id,account_tag,client_id,submitted_ms,asset,side,units,price_limit,stop,reserved_usd)
+                        VALUES ('peer','acct','client',1,'ETH','long','1','100','95','5')""")
+    assert costs.review_all_pending()["held_trades"] == 1
+
+
+def test_pool_cost_alert_replaces_legacy_notice_and_respects_ack(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven import notifications
+
+    sid, report = _seed_probation_strategy(monkeypatch)
+    start = (_REVIEW + timedelta(hours=3)).replace(minute=5, second=4, microsecond=0)
+    fills, funding = _add_netted_trade(
+        sid, report, hour_id=1, start=start, end=start + timedelta(minutes=70), entry_oid=10, exit_oid=12,
+    )
+    monkeypatch.setattr(costs, "_account", lambda: (True, "a"))
+    monkeypatch.setattr(costs, "_read_account", lambda *a: ([], []))
+    monkeypatch.setattr(notifications, "_discord_configured", lambda: False)
+    notify = notifications.emit_notification
+    assert costs.review_all_pending(notify=notify)["held_trades"] == 1
+    db.kv_set("forven:settings", {"live_allocator": "pool"})
+    assert costs.review_all_pending(notify=notify)["held_trades"] == 1
+    with db.get_db() as conn:
+        old, new = conn.execute("SELECT * FROM notifications WHERE event_type LIKE '%cost_held' ORDER BY id")
+        assert old["status"] == "acknowledged"
+        assert new["event_type"] == "live_cost_held" and new["status"] == "stored"
+        assert sid in new["title"] and "missing_fills" in new["summary"]
+        assert "probation" not in (new["title"] + new["summary"] + new["source"]).lower()
+    notifications.acknowledge_notifications([new["id"]])
+    costs.review_all_pending(notify=notify)
+    with db.get_db() as conn:
+        assert conn.execute("SELECT status FROM notifications ORDER BY id DESC LIMIT 1").fetchone()[0] == "suppressed"
+    monkeypatch.setattr(costs, "_read_account", lambda *a: (fills, []))
+    assert costs.review_all_pending(notify=notify)["held_trades"] == 1
+    with db.get_db() as conn:
+        assert conn.execute("SELECT status FROM notifications ORDER BY id DESC LIMIT 1").fetchone()[0] == "stored"
+    monkeypatch.setattr(costs, "_read_account", lambda *a: (fills, funding))
+    assert costs.review_all_pending(notify=notify)["verified_trades"] == 1
+    with db.get_db() as conn:
+        assert conn.execute("SELECT status FROM notifications ORDER BY id DESC LIMIT 1").fetchone()[0] == "acknowledged"
+
+
+def test_pool_review_keeps_graduated_costs_and_hides_legacy_size(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sid, report = _seed_probation_strategy(monkeypatch, state="graduated")
+    start = (_REVIEW + timedelta(hours=3)).replace(minute=5, second=4, microsecond=0)
+    fills, funding = _add_netted_trade(
+        sid, report, hour_id=1, start=start, end=start + timedelta(minutes=70), entry_oid=10, exit_oid=12,
+    )
+    monkeypatch.setattr(costs, "_account", lambda: (True, "a"))
+    monkeypatch.setattr(costs, "_read_account", lambda *a: (fills, funding))
+    assert costs.review_all_pending()["checked_strategies"] == 0
+    db.kv_set("forven:settings", {"live_allocator": "pool"})
+    before = probation.get_record(sid)
+    report = probation.status(sid)
+    assert report["record"]["size_pct"] is None
+    assert report["record"]["in_probation"] is report["in_probation"] is False
+    assert report["next_step"] is None
+    assert costs.review_all_pending()["verified_trades"] == 1
+    assert probation.get_record(sid) == before
+
+
+def test_uncertain_or_conflicting_failed_entries_stay_in_book(forven_db: object) -> None:
+    reason = "refusing to open peer: signal_outside_entry_window"
+    sd = {"entry_finalization_state": "order_pending", "open_execution_failed": True,
+          "open_execution_failure_reason": reason}
+    row = {"id": "peer", "status": "FAILED", "execution_type": "live", "failure_reason": reason,
+           "closed_at": _REVIEW.isoformat(), "signal_data": sd}
+    with db.get_db() as conn:
+        assert costs._unsent_entry(conn, row)
+        for key, value in (("fill_entry_price", 100), ("fill_exit_price", 101), ("pnl_usd", 1),
+                           ("status", "OPEN"), ("closed_at", None), ("failure_reason", "timeout")):
+            assert not costs._unsent_entry(conn, {**row, key: value})
+        for key, value in (("pending_open_reconcile", True), ("filled_size", 1), ("entry_exchange_order_id", 77),
+                           ("entry_finalization_state", "reconcile_required"), ("open_execution_failed", False),
+                           ("netting_account", "other"), ("fill_persistence_failed", True)):
+            assert not costs._unsent_entry(conn, {**row, "signal_data": {**sd, key: value}})
+        timeout = {**sd, "open_execution_failure_reason": "timeout"}
+        assert not costs._unsent_entry(conn, {**row, "failure_reason": "timeout", "signal_data": timeout})
+
+
+def test_scheduler_relabels_only_default_names_without_reseeding(forven_db: object) -> None:
+    scheduler.seed_forven_jobs()
+    with db.get_db() as conn:
+        conn.execute("""UPDATE scheduler_jobs SET enabled=0, schedule_expr='7200000',
+                        name='Probation Netted-Cost Verification' WHERE id='forven-probation-cost-verify'""")
+        conn.execute("UPDATE scheduler_jobs SET name='My checks' WHERE id='forven-probation-watchdog'")
+    scheduler.reconcile_forven_jobs()
+    with db.get_db() as conn:
+        assert tuple(conn.execute("""SELECT name,enabled,schedule_expr FROM scheduler_jobs
+                                  WHERE id='forven-probation-cost-verify'""").fetchone()) == (
+            "Live Netted-Cost Verification", 0, "7200000",
+        )
+        assert conn.execute("SELECT name FROM scheduler_jobs WHERE id='forven-probation-watchdog'").fetchone()[0] == "My checks"

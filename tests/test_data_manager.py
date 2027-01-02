@@ -105,6 +105,54 @@ def test_save_stream_parquet_atomic(tmp_path):
     assert not Path(str(path) + ".tmp").exists()
 
 
+@pytest.mark.parametrize("currency", ["BTC", "ETH"])
+def test_dvol_collector_identity_survives_catalog_and_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, currency: str,
+) -> None:
+    import pyarrow.parquet as pq
+
+    from forven import data
+    from forven.data_manager import ImpliedVolCollector
+    from forven.dataeng import lake
+    from forven.research_missions.gap_alignment import provenance
+
+    monkeypatch.setattr("forven.data_manager.VOL_DIR", tmp_path / "volatility")
+    response = MagicMock()
+    response.json.return_value = {"result": {"data": [[1735689600000, 41, 43, 40, 42]]}}
+    with patch("forven.data_manager._http_session") as session:
+        session.return_value.get.return_value = response
+        assert ImpliedVolCollector()._collect_currency(currency) == 1
+        assert session.return_value.get.call_args.args[0].startswith("https://www.deribit.com/")
+    series, = lake.enumerate_series(root=tmp_path, streams=("iv",))
+    assert (series.symbol, series.source, series.market) == (currency, "deribit", "index")
+    assert provenance(series, currency, "iv", data)["source"] == "deribit"
+
+    # Old Forven releases stamped DVOL just like Binance futures. Do not
+    # attribute these local observations to either venue without evidence.
+    table = pq.read_table(series.path)
+    metadata = dict(table.schema.metadata or {})
+    metadata.pop(b"forven_market", None)
+    metadata[b"forven_source"] = b"binanceusdm"
+    pq.write_table(table.replace_schema_metadata(metadata), series.path)
+    legacy, = lake.enumerate_series(root=tmp_path, streams=("iv",))
+    assert legacy.source is None
+    assert provenance(legacy, currency, "iv", data)["source"] is None
+    with pytest.raises(ValueError, match="identity conflicts"):
+        provenance(legacy, "BTC" if currency == "ETH" else "ETH", "iv", data)
+
+
+@pytest.mark.parametrize(("stream", "provider"), [
+    ("funding", "binanceusdm"), ("oi", "binanceusdm"), ("fear_greed", "alternative.me"),
+    ("macro_vix", "yfinance"), ("btc_dominance", "coingecko"),
+])
+def test_stream_writer_records_collector_source(tmp_path: Path, stream: str, provider: str) -> None:
+    import pyarrow.parquet as pq
+
+    path = tmp_path / "stream.parquet"
+    _save_stream_parquet(_make_funding(3), path, stream, "global")
+    assert pq.read_metadata(path).metadata[b"forven_source"].decode() == provider
+
+
 def test_import_fails_loudly_when_pyarrow_missing(monkeypatch):
     """If pyarrow ever isn't importable, data_manager must raise at import time."""
     import importlib

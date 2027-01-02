@@ -1,0 +1,11 @@
+[Unit]
+Description=Check the configured Forven API wallet expiry
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Projects/forven
+Environment=FORVEN_HOME=%h/.forven
+ExecStart=%h/Projects/forven/.venv/bin/python -B -m forven.wallet_expiry
+UMask=0077
+NoNewPrivileges=true
+TimeoutStartSec=45s

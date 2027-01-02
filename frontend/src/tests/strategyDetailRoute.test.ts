@@ -43,13 +43,13 @@ const paperMocks = vi.hoisted(() => ({
 	closePaperPosition: vi.fn(),
 }));
 
-const appMocks = vi.hoisted(() => ({
-	goto: vi.fn(),
-	pageValue: {
+const appMocks = vi.hoisted(() => {
+	const page = {
 		params: { id: 'S0001' },
 		url: new URL('http://localhost/lab/strategy/S0001'),
-	},
-}));
+	};
+	return { goto: vi.fn(), pageValue: page, subscribers: new Set<(value: typeof page) => void>() };
+});
 
 const toastMocks = vi.hoisted(() => ({
 	addToast: vi.fn(),
@@ -96,7 +96,8 @@ vi.mock('$app/stores', () => ({
 	page: {
 		subscribe(callback: (value: typeof appMocks.pageValue) => void) {
 			callback(appMocks.pageValue);
-			return () => {};
+			appMocks.subscribers.add(callback);
+			return () => appMocks.subscribers.delete(callback);
 		},
 	},
 }));
@@ -693,6 +694,9 @@ describe('/lab/strategy/[id] backtest history', () => {
 		expect(lifecycleMocks.getStrategyExecutionGrowth).toHaveBeenCalledWith('S0001');
 		expect(lifecycleMocks.getStrategyExecutionGrowth).not.toHaveBeenCalledWith('adl');
 		expect(target.querySelector('[data-testid="run-facts-id"]')?.textContent).toBe('adl-manual-saved');
+		expect(target.querySelector('[data-testid="offline-example"] a')?.getAttribute('href')).toBe('/backtest/new?strategy=adl');
+		expect(target.querySelector('#runs-new-backtest')?.closest('details')?.open).toBe(false);
+		expect(target.querySelector('[data-testid="report-oos"]')?.textContent).toContain('Out of sample');
 	});
 
 	it('reads a saved offline example outside canonical history without offering it as a baseline', async () => {
@@ -1329,6 +1333,77 @@ describe('/lab/strategy/[id] backtest history', () => {
 		}), { background: true });
 		expect(target.textContent).toContain('B2002');
 		expect(target.querySelector('[data-testid="selected-chart-source"]')?.textContent).toContain('Stored snapshot');
+	});
+
+	it('opens the completed job’s exact report even when it was a what-if run', async () => {
+		const updated = buildContainer(['B3003', 'B2002', 'B1001']);
+		const history = updated.history as { backtests: Record<string, unknown>[] };
+		history.backtests[1] = buildHistoryItem('B2002', { config: { what_if: true } });
+		apiMocks.getStrategyContainer.mockResolvedValueOnce(buildContainer(['B1001'])).mockResolvedValueOnce(updated);
+		apiMocks.submitBacktest.mockResolvedValue({ job_id: 'JOB-2', status: 'queued', result_id: 'B2002' });
+		apiMocks.getJob.mockResolvedValue({ status: 'succeeded', result_id: 'B2002' });
+		apiMocks.getResult.mockImplementation(async (resultId: string) => buildResult(resultId));
+		apiMocks.getResultChartContext.mockImplementation(async (resultId: string) => buildChartContext(resultId));
+		app = mount(StrategyDetailPage, { target });
+		await openBacktestHistory(target);
+		clickButtonByText(target, 'Run the Gauntlet');
+		await waitForCondition(() => apiMocks.getResultChartContext.mock.calls.some(([id]) => id === 'B2002'));
+		expect(apiMocks.getResultChartContext).not.toHaveBeenCalledWith('B3003');
+	});
+
+	it('keeps edits made while a background Gauntlet run is finishing', async () => {
+		const job = deferred<{ status: string; result_id: string }>();
+		apiMocks.getStrategyContainer.mockResolvedValueOnce(buildContainer(['B1001']))
+			.mockResolvedValueOnce(buildContainer(['B2002', 'B1001']));
+		apiMocks.submitBacktest.mockResolvedValue({ job_id: 'JOB-2', status: 'queued', result_id: 'B2002' });
+		apiMocks.getJob.mockReturnValue(job.promise);
+		apiMocks.getResult.mockImplementation(async (id: string) => buildResult(id));
+		apiMocks.getResultChartContext.mockImplementation(async (id: string) => buildChartContext(id));
+		app = mount(StrategyDetailPage, { target });
+		await openBacktestHistory(target);
+		clickButtonByText(target, 'Run the Gauntlet');
+		await waitForCondition(() => apiMocks.getJob.mock.calls.length === 1);
+		const symbol = () => target.querySelector<HTMLInputElement>('#container-backtest-symbol')!;
+		symbol().value = 'ETH/USDT';
+		symbol().dispatchEvent(new Event('input', { bubbles: true }));
+		await flush();
+		expect(symbol().value).toBe('ETH/USDT');
+		job.resolve({ status: 'succeeded', result_id: 'B2002' });
+		await waitForCondition(() => apiMocks.getResultChartContext.mock.calls.some(([id]) => id === 'B2002'));
+		expect(symbol().value).toBe('ETH/USDT');
+	});
+
+	it.each(['submission', 'poll'])('keeps an old strategy’s pending %s out of a new strategy', async (pending) => {
+		const response = deferred<{ job_id: string; status: string }>();
+		const job = deferred<{ status: string }>();
+		const next = buildContainer(['B2002'], { strategyName: 'Next strategy' });
+		Object.assign(next.strategy as object, { id: 'S0002', display_id: 'S0002' });
+		apiMocks.getStrategyContainer
+			.mockImplementation(async (id) => id === 'S0001' ? buildContainer(['B1001']) : next);
+		apiMocks.submitBacktest.mockReturnValue(response.promise);
+		apiMocks.getJob.mockReturnValue(job.promise);
+		apiMocks.getResult.mockImplementation(async (id: string) => buildResult(id));
+		apiMocks.getResultChartContext.mockImplementation(async (id: string) => buildChartContext(id));
+		app = mount(StrategyDetailPage, { target });
+		await openBacktestHistory(target);
+		clickButtonByText(target, 'Run the Gauntlet');
+		await waitForCondition(() => apiMocks.submitBacktest.mock.calls.length === 1);
+		if (pending === 'poll') {
+			response.resolve({ job_id: 'JOB-OLD', status: 'queued' });
+			await waitForCondition(() => apiMocks.getJob.mock.calls.length === 1);
+		}
+
+		const page = { params: { id: 'S0002' }, url: new URL('http://localhost/lab/strategy/S0002') };
+		for (const callback of appMocks.subscribers) callback(page);
+		await waitForCondition(() => target.querySelector('[data-testid="backtest-row-B2002"]') !== null);
+		response.resolve({ job_id: 'JOB-OLD', status: 'succeeded' });
+		job.resolve({ status: 'succeeded' });
+		await flush();
+		expect(target.textContent).not.toContain('JOB-OLD');
+		expect(target.textContent).not.toContain('Gauntlet completed.');
+		expect(toastMocks.addToast).not.toHaveBeenCalledWith('Gauntlet completed', 'success', '/lab/strategy/S0002');
+		const button = [...target.querySelectorAll('button')].find((el) => el.textContent?.includes('Run the Gauntlet'));
+		expect(button?.disabled).toBe(false);
 	});
 
 	it('surfaces stock datasets as backtestable symbol suggestions', async () => {
@@ -2238,6 +2313,140 @@ describe('/lab/strategy/[id] backtest history', () => {
 		expect(target.querySelector('[data-testid="overview-growth-card"]')?.textContent).toContain(
 			'No closed paper/live trades yet',
 		);
+	});
+
+	it('keeps an unresolved live close visible without plotting a gross gain', async () => {
+		apiMocks.getStrategyContainer.mockResolvedValue(buildContainer(['B1001']));
+		lifecycleMocks.getStrategyExecutionGrowth.mockResolvedValue({
+			ok: true, strategy_id: 'S0001',
+			trades: [
+				{ closed_at: '2026-01-01T12:00:00Z', execution_type: 'live', pnl: 1, net_pnl_usd: -1, measurement_status: 'complete' },
+				{ closed_at: '2026-01-02T12:00:00Z', execution_type: 'live', pnl: 30, net_pnl_usd: null, measurement_status: 'unavailable' },
+			],
+		});
+		app = mount(StrategyDetailPage, { target });
+		await waitForCondition(() => target.querySelector('[data-testid="strategy-tab-execution"]') !== null);
+		clickByTestId(target, 'strategy-tab-execution');
+		await waitForCondition(() => target.textContent?.includes('1 of 2 closes measured') ?? false);
+		const card = target.querySelector('[data-testid="overview-growth-card"]');
+		expect(card?.textContent).toContain('Growth unavailable');
+		expect(card?.querySelector('[data-testid="equity-chart-stub"]')).toBeNull();
+		const summary = target.querySelector('[data-testid="execution-summary-live"]');
+		expect(summary?.textContent).toContain('Unavailable');
+		expect(summary?.textContent).not.toContain('+$31.00');
+	});
+
+	it('uses settled net, fees and funding in the execution table, fallback summary and parity', async () => {
+		const container = buildContainer(['B1001']);
+		(container.execution as Record<string, unknown>).trades = [{
+			id: 'verified', status: 'CLOSED', execution_type: 'live', closed_at: '2026-03-02T00:00:00Z',
+			leverage: 2, pnl_usd: 1, pnl_pct: 0.02, net_pnl_pct: 0.0188, fees_pct: 0.0012,
+			net_pnl_usd: -0.28, measurement_status: 'complete', measured_return: -0.0056, return_basis: 'margin',
+			measured_fee_fraction: 0.0016, measured_funding_fraction: 0.024,
+		}];
+		apiMocks.getStrategyContainer.mockResolvedValue(container);
+		lifecycleMocks.getStrategyExecutionGrowth.mockRejectedValue(new Error('offline'));
+		app = mount(StrategyDetailPage, { target });
+		await waitForCondition(() => target.querySelector('[data-testid="strategy-tab-execution"]') !== null);
+		clickByTestId(target, 'strategy-tab-execution');
+		await waitForCondition(() => target.querySelector('[data-testid="execution-closed-trades"]') !== null);
+		const table = target.querySelector('[data-testid="execution-closed-trades"]')?.textContent;
+		for (const text of ['-$0.28', '-0.56%', 'margin', '0.160%', '2.400%']) expect(table).toContain(text);
+		expect(table).not.toContain('1.88%');
+		expect(table).not.toContain('0.120%');
+		expect(target.querySelector('[data-testid="execution-summary-live"]')?.textContent).toContain('-0.560%');
+		const parity = target.querySelector('[data-testid="overview-parity-card"]')?.textContent;
+		expect(parity).toContain('2.560%');
+		expect(parity).toContain('fees 0.160%');
+	});
+
+	it('keeps a measured zero and a funding credit separate from stale or excluded closes', async () => {
+		const container = buildContainer(['B1001']);
+		const flat = {
+			id: 'flat', status: 'CLOSED', execution_type: 'live', closed_at: '2026-03-02T00:00:00Z',
+			leverage: 2, net_pnl_usd: 0, measurement_status: 'complete', measured_return: 0, return_basis: 'margin',
+			measured_fee_fraction: 0, measured_funding_fraction: -0.002,
+		};
+		const stale = {
+			...flat, id: 'stale', leverage: 9, net_pnl_usd: null, measurement_status: 'unavailable',
+			pnl_pct: 0.03, net_pnl_pct: 0.025, fees_pct: 0.005,
+		};
+		(container.execution as Record<string, unknown>).trades = [
+			flat, stale, { ...flat, id: 'test', report_included: 0, measured_fee_fraction: 0.05 },
+		];
+		apiMocks.getStrategyContainer.mockResolvedValue(container);
+		app = mount(StrategyDetailPage, { target });
+		await waitForCondition(() => target.querySelector('[data-testid="strategy-tab-execution"]') !== null);
+		clickByTestId(target, 'strategy-tab-execution');
+		await waitForCondition(() => target.querySelector('[data-testid="execution-closed-trades"]') !== null);
+		const rows = target.querySelectorAll('[data-testid="execution-closed-trades"] tbody tr');
+		for (const text of ['0.00%', '0.000%', '-0.200%']) expect(rows[0].textContent).toContain(text);
+		expect(rows[1].textContent).toContain('Unavailable');
+		expect(rows[1].textContent).not.toContain('%');
+		expect(rows[2].textContent).toContain('Excluded');
+		expect(rows[2].textContent).not.toContain('%');
+		const summary = target.querySelector('[data-testid="execution-summary-live"]')?.textContent;
+		expect(summary).toContain('1 of 2 closes measured');
+		expect(summary).not.toContain('0.000%');
+		const parity = target.querySelector('[data-testid="overview-parity-card"]')?.textContent;
+		for (const text of ['-0.200%', 'avg leverage 2.0×', 'n=1']) expect(parity).toContain(text);
+	});
+
+	it('keeps measured dollars but omits averages across margin and paper equity returns', async () => {
+		apiMocks.getStrategyContainer.mockResolvedValue(buildContainer(['B1001']));
+		const close = {
+			status: 'CLOSED', execution_type: 'paper', net_pnl_usd: 1, measurement_status: 'complete',
+		};
+		lifecycleMocks.getStrategyExecutionGrowth.mockResolvedValue({
+			ok: true, strategy_id: 'S0001',
+			trades: [
+				{ ...close, closed_at: '2026-03-02T00:00:00Z', measured_return: 0.01, return_basis: 'margin' },
+				{ ...close, closed_at: '2026-03-03T00:00:00Z', measured_return: 0.0001, return_basis: 'equity' },
+			],
+		});
+		app = mount(StrategyDetailPage, { target });
+		await waitForCondition(() => target.querySelector('[data-testid="strategy-tab-execution"]') !== null);
+		clickByTestId(target, 'strategy-tab-execution');
+		await waitForCondition(() => target.querySelector('[data-testid="execution-summary-paper"]') !== null);
+		const summary = target.querySelector('[data-testid="execution-summary-paper"]')?.textContent;
+		expect(summary).toContain('+$2.00');
+		expect(summary).toContain('Avg Net —');
+	});
+
+	it('withholds lifetime growth if the history request fails and only a recent page is available', async () => {
+		const container = buildContainer(['B1001']);
+		Object.assign(container.execution as Record<string, unknown>, {
+			trades_truncated: true,
+			trades: [{ status: 'CLOSED', closed_at: '2026-01-01T12:00:00Z', execution_type: 'live', pnl: 30, net_pnl_usd: 30 }],
+		});
+		apiMocks.getStrategyContainer.mockResolvedValue(container);
+		lifecycleMocks.getStrategyExecutionGrowth.mockRejectedValue(new Error('offline'));
+		app = mount(StrategyDetailPage, { target });
+		await waitForCondition(() => target.querySelector('[data-testid="strategy-tab-execution"]') !== null);
+		clickByTestId(target, 'strategy-tab-execution');
+		await waitForCondition(() => target.querySelector('[data-testid="overview-growth-card"]') !== null);
+		const card = target.querySelector('[data-testid="overview-growth-card"]');
+		expect(card?.textContent).toContain('Full trade history unavailable');
+		expect(card?.querySelector('[data-testid="equity-chart-stub"]')).toBeNull();
+		expect(target.querySelector('[data-testid="execution-summary-live"]')).toBeNull();
+	});
+
+	it('does not drop an undated close to draw a misleading growth curve', async () => {
+		apiMocks.getStrategyContainer.mockResolvedValue(buildContainer(['B1001']));
+		lifecycleMocks.getStrategyExecutionGrowth.mockResolvedValue({
+			ok: true, strategy_id: 'S0001',
+			trades: [
+				{ status: 'CLOSED', closed_at: '2026-01-01T12:00:00Z', execution_type: 'live', net_pnl_usd: 20 },
+				{ status: 'CLOSED', closed_at: null, execution_type: 'live', net_pnl_usd: -50 },
+			],
+		});
+		app = mount(StrategyDetailPage, { target });
+		await waitForCondition(() => target.querySelector('[data-testid="strategy-tab-execution"]') !== null);
+		clickByTestId(target, 'strategy-tab-execution');
+		await waitForCondition(() => target.querySelector('[data-testid="overview-growth-card"]') !== null);
+		const card = target.querySelector('[data-testid="overview-growth-card"]');
+		expect(card?.textContent).toContain('missing a valid close time');
+		expect(card?.querySelector('[data-testid="equity-chart-stub"]')).toBeNull();
 	});
 
 	it('prefers the uncapped execution-growth endpoint over the container trade slice', async () => {

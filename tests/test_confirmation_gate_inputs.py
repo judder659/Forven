@@ -142,17 +142,32 @@ def test_explicit_losing_profit_factor_still_fails_on_merit(
 
 def _bound_workflow(monkeypatch: pytest.MonkeyPatch, screen: dict, confirmation: dict) -> str:
     from forven.gauntlet.store import create_or_get_workflow
+    from forven.strategies import registry
+    from tests.gauntlet_artifact_fixtures import confirmation_config
+    from tests.test_promotion_execution_contract import _contract
 
+    registry.discover(include_custom=False)
     _stub_prereqs(monkeypatch, {})
     with get_db() as conn:
         _insert_gauntlet(conn, "bound", screen)
-        conn.execute("UPDATE strategies SET symbol='ETH/USDT', timeframe='1h' WHERE id='bound'")
+        conn.execute("UPDATE strategies SET symbol='ETH/USDT', timeframe='1h', params='{}' WHERE id='bound'")
     workflow = create_or_get_workflow(strategy_id="bound", settings_snapshot={})
+    confirmation = copy.deepcopy(confirmation)
+    start, end = "2025-01-01", "2025-06-01"
+    oos = confirmation["out_of_sample"]
+    split = bool(confirmation.get("in_sample", {}).get("total_trades"))
+    if split:
+        confirmation["in_sample"].update(start_date=start, end_date="2025-04-30")
+    oos.setdefault("total_trades", confirmation["total_trades"])
+    oos.update(start_date="2025-05-01" if split else start, end_date=end, avg_trade_pct=.002)
+    confirmation.update(total_trades=oos["total_trades"], scored_window="split" if split else "whole")
+    config = confirmation_config(_contract(), "ETH/USDT", whole_window=not split)
     with get_db() as conn:
         for rid, metrics in (("confirmed", confirmation), ("unrelated-later", screen)):
             conn.execute(
-                "INSERT INTO backtest_results(result_id, strategy_id, result_type, metrics_json, config_json) "
-                "VALUES (?, 'bound', 'backtest', ?, '{}')", (rid, json.dumps(metrics)),
+                "INSERT INTO backtest_results(result_id, strategy_id, result_type, metrics_json, config_json, "
+                "symbol, timeframe, start_date, end_date) VALUES (?, 'bound', 'backtest', ?, ?, 'ETH/USDT', '1h', ?, ?)",
+                (rid, json.dumps(metrics), json.dumps(config), start, end),
             )
         conn.execute(
             "UPDATE gauntlet_steps SET status='passed', result_id='confirmed' "

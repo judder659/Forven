@@ -11,16 +11,22 @@ Operator-submitted ideas queue the same task type.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
+import re
 import sqlite3
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
-from forven.db import get_db, kv_read_scope
+from forven import creation_declaration as design
+from forven.db import agent_task_is_mission, get_db, get_db_immediate, kv_read_scope
+from forven.research_missions import commission_record
 
 if TYPE_CHECKING:
     from forven.creation_research import Assignment
@@ -32,6 +38,7 @@ CREATION_AGENT_ID = "strategy-developer"
 CREATION_TASK_TYPE = "generate_strategies"
 AUTONOMOUS_ORIGIN = "autonomous_creation"
 OPERATOR_ORIGIN = "operator_idea"
+SUBMISSION_ID_PATTERN = r"^[A-Za-z0-9_-][A-Za-z0-9._:-]{0,127}$"
 
 DEFAULT_DAILY_BUDGET = 40  # mirrors research_contract's shipped default
 DEFAULT_MAX_IN_FLIGHT = 2
@@ -97,7 +104,7 @@ AUTONOMOUS_TASK_DESCRIPTION = "Write one new trading idea and build a strategy f
         "Pick one idea worth testing. Its mechanism must say what market behaviour it exploits, "
         "why that edge exists, and who is on the other side of the trade. Use inputs that exist "
         "with enough history (see the data schema in your context; list_local_datasets shows "
-        "what is stored). When causal `funding_rate` (already supplied) or an aligned `btc_close` "
+        "what is stored). When causal `funding_rate` or an aligned `btc_close` "
         "reference series is available in the frame, you may use them strictly shifted/causal; "
         "arbitrary multi-asset fetches, order book, options, and news remain unavailable.",
         "Use the assigned research question and prior results to avoid known dead ends. Distinguish "
@@ -115,6 +122,30 @@ AUTONOMOUS_TASK_DESCRIPTION = "Write one new trading idea and build a strategy f
         *_BUILD_STEPS,
     )
 )
+
+# Only scheduler-authenticated paired challenges receive this narrower tool protocol.
+_CHALLENGE_MEASUREMENT = (
+    "This assigned comparison supersedes generic instructions to try variants or write Python. "
+    "Call create_hypothesis once before testing. Include the assigned market, only the assigned timeframe, "
+    "the precise claim, mechanism, competing_explanation and disproof. "
+    "Call run_backtest once with only the assigned asset and timeframe, strategy_type=rule_engine, "
+    "compare_entry_filter=true and params={\"assigned_probe\":true}. "
+    "Compare later net returns with and without the filter on the primary market. Report the peer, early slice, "
+    "cost stress and contrary evidence. The peer and control are for comparison only. "
+)
+CHALLENGE_PROTOCOL = _CHALLENGE_MEASUREMENT + (
+    "Register only the assigned primary through forven_create_strategy with strategy_type=rule_engine, "
+    "the assigned symbol and timeframe, the returned prototype_params as params and the original hypothesis_id. "
+    "Do not optimize or change the rule. Stop and report missing inputs or an incomplete test. "
+    "Report the registration ID, ordinary trade check and any failed checks. No preview confers gate credit."
+)
+CHALLENGE_TOOLS = frozenset({"create_hypothesis", "run_backtest", "forven_create_strategy"})
+
+
+def challenge_protocol(payload: dict) -> str:
+    if (payload.get("research_contract") or {}).get("reference_only_datasets"):
+        return _CHALLENGE_MEASUREMENT + design.REFERENCE_STOP + " Do not call forven_create_strategy."
+    return CHALLENGE_PROTOCOL
 
 
 OUTSIDE_TASK_TITLE = "Test an outside idea"
@@ -229,9 +260,9 @@ def _utc_day_start() -> str:
     return now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
 
 
-def creation_task_counts() -> dict[str, int]:
-    """Autonomous creation tasks queued today, and creation tasks pending or running."""
-    with get_db() as conn:
+def creation_task_counts(*, connection: sqlite3.Connection | None = None) -> dict[str, int]:
+    """Count daily autonomous work separately from shared in-flight capacity."""
+    with (get_db() if connection is None else nullcontext(connection)) as conn:
         created_today = conn.execute(
             """
             SELECT COUNT(*) FROM agent_tasks
@@ -242,8 +273,15 @@ def creation_task_counts() -> dict[str, int]:
             """,
             (CREATION_TASK_TYPE, AUTONOMOUS_ORIGIN, _utc_day_start()),
         ).fetchone()[0]
+        # Count the durable owner until it acknowledges a stop. A damaged
+        # task marker must neither free a live lease nor strand a closed slot.
+        # A packet-only review has no experiment and cannot start a preview.
         in_flight = conn.execute(
-            "SELECT COUNT(*) FROM agent_tasks WHERE type = ? AND status IN ('pending', 'running')",
+            """SELECT (SELECT COUNT(*) FROM agent_tasks t
+                       WHERE t.type=? AND t.status IN ('pending','running')
+                         AND NOT EXISTS (SELECT 1 FROM research_attempts WHERE task_id=t.id))
+                  + (SELECT COUNT(*) FROM research_attempts WHERE status IN ('queued','running','stopping')
+                         AND NOT (step='review' AND experiment_id IS NULL))""",
             (CREATION_TASK_TYPE,),
         ).fetchone()[0]
     return {"created_today": int(created_today or 0), "in_flight": int(in_flight or 0)}
@@ -256,7 +294,8 @@ def _creation_task(conn: sqlite3.Connection, task_id: str | None) -> sqlite3.Row
     task_id = task_id.strip()
     match = "id" if task_id.isdecimal() else "display_id"
     rows = conn.execute(
-        f"SELECT id, agent_id, type, status, source, input_data, strategy_id FROM agent_tasks WHERE {match}=? LIMIT 2",
+        "SELECT id, agent_id, type, status, source, input_data, strategy_id, created_at, started_at, title, description "
+        f"FROM agent_tasks WHERE {match}=? LIMIT 2",
         (task_id,),
     ).fetchall()
     return rows[0] if len(rows) == 1 else None
@@ -333,7 +372,11 @@ def observed_selection_end(task_display_id: str | None) -> datetime | None:
         if task is None:
             return None
         previous = kv_get(_selection_key(task["id"]))
+        commissioned = commission_record.lookup(conn, task)
     end = _selection_date(previous) if previous is not None else None
+    if commissioned:
+        bound = _selection_date(commissioned["cutoff"])
+        end = max(end, bound) if end else bound
     payload = result_object(task["input_data"]) or {}
     study = payload.get("discovery")
     if (task["type"] == CREATION_TASK_TYPE and payload.get("origin_mode") == AUTONOMOUS_ORIGIN
@@ -415,6 +458,54 @@ def _assigned_market(payload: dict) -> str | None:
     return None
 
 
+def active_creation_pair_symbols(exclude_symbol: str | None = None) -> tuple[str, ...]:
+    """Return sibling markets assigned to the active creation task, if any.
+
+    Used by ``generation_calendar`` so a peer preview on a younger coin (e.g.
+    SUI/USDT with a 2024-09-25 cutoff) never advances the task's recorded
+    selection end past the target coin's earlier confirmation start (2024-07-01).
+    """
+    from forven.agents.context import _current_task_display_id_var
+    from forven.db import kv_get, kv_read_scope
+    from forven.strategies.candidate_checks import CREATION_TASK_TYPES
+    from forven.symbols import normalize_symbol
+    from forven.transition_evidence import result_object
+
+    ref = _current_task_display_id_var.get()
+    if not ref:
+        return ()
+    excluded = normalize_symbol(str(exclude_symbol or "")).symbol if exclude_symbol else ""
+    try:
+        with kv_read_scope() as conn:
+            task = _creation_task(conn, str(ref))
+            if task is None or task["type"] not in CREATION_TASK_TYPES:
+                return ()
+            symbols: list[str] = []
+            frozen_pair = kv_get(_paired_key(int(task["id"])))
+            if isinstance(frozen_pair, (list, tuple)):
+                symbols.extend(str(s) for s in frozen_pair if isinstance(s, str))
+            payload = result_object(task["input_data"]) or {}
+            if isinstance(payload, dict):
+                if isinstance(payload.get("discovery"), dict):
+                    pair = _assigned_pair(payload)
+                    if pair:
+                        symbols.extend(pair)
+                primary = _assigned_market(payload)
+                if primary:
+                    symbols.append(primary)
+    except Exception:
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for sym in symbols:
+        norm = normalize_symbol(sym)
+        if not norm.ok or norm.symbol == excluded or norm.symbol in seen:
+            continue
+        seen.add(norm.symbol)
+        out.append(norm.symbol)
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class DiscoveryPlan:
     """The scheduler's assignment and the one idea written for it by this worker."""
@@ -425,17 +516,147 @@ class DiscoveryPlan:
     hypothesis_id: str | None
     strategy_id: str | None
     timeframes: tuple[str, ...] = ()
+    experiment: design.PairedDesign | None = None
 
     @property
     def key(self) -> str:
         return f"forven:creation_plan:{self.task_id}"
 
 
-def _declaration_hash(idea: dict) -> str:
+def _phase2_enabled() -> bool:
+    from forven import config
+    from forven.research_missions.availability import phase2_enabled
+
+    return phase2_enabled(config.get_execution_mode)
+
+
+def _challenge_key(task_id: int) -> str:
+    return f"forven:creation_challenge:{task_id}"
+
+
+def challenge_tool_scope(conn: sqlite3.Connection, ref: str) -> bool:
+    """Only paired challenges have already performed the registration trade check."""
+    task = _creation_task(conn, ref)
+    return bool(task and conn.execute("SELECT 1 FROM kv WHERE key=?", (_challenge_key(task["id"]),)).fetchone())
+
+
+def challenge_tools(conn: sqlite3.Connection, ref: str) -> frozenset[str] | None:
+    from forven.transition_evidence import result_object
+
+    task = _creation_task(conn, ref)
+    if not task:
+        return None
+    if conn.execute("SELECT 1 FROM research_mainnet_commissions WHERE task_id=?", (task["id"],)).fetchone():
+        # Already measured. Permit only the exact registration, retaining
+        # the ordinary intake trade check and all subsequent gates.
+        try:
+            commission_record.lookup(conn, task, active=True)
+        except ValueError:
+            return frozenset()
+        return frozenset({"create_hypothesis", "forven_create_strategy"})
+    if not conn.execute("SELECT 1 FROM kv WHERE key=?", (_challenge_key(task["id"]),)).fetchone():
+        return None
+    payload = result_object(task["input_data"]) or {}
+    contract = payload.get("research_contract")
+    if not isinstance(contract, dict) or contract.get("reference_only_datasets"):
+        return CHALLENGE_TOOLS - {"forven_create_strategy"}
+    return CHALLENGE_TOOLS
+
+
+def check_challenge_dispatch(task_id: int, payload: dict | None = None) -> None:
+    """Never spend on a disabled, substituted or out-of-scope scheduled assignment."""
+    ref = str(task_id)
+    with kv_read_scope() as conn:
+        task = _creation_task(conn, ref)
+        commissioned = commission_record.lookup(conn, task, active=True)
+        if commissioned and "grant_id" in commissioned:
+            if payload is not None and payload != json.loads(task["input_data"]):
+                raise ValueError("The reviewed discovery assignment changed.")
+            return
+        if payload and "mainnet_commission" in payload:
+            raise ValueError("The reviewed discovery receipt is unavailable.")
+        if commissioned:
+            if payload is not None and payload.get("operator_idea") != json.loads(task["input_data"])["operator_idea"]:
+                raise ValueError("The original research idea changed.")
+            return
+        if not challenge_tool_scope(conn, ref) and not (payload and "experiment_version" in payload):
+            return
+        plan = discovery_plan(ref)
+        if (not plan or "assignment_digest" not in plan.study
+                or (payload is not None and _challenge_identity(_creation_task(conn, ref), payload)
+                    != plan.study["assignment_digest"])):
+            raise ValueError("The original scheduled discovery comparison is unavailable.")
+
+
+def _challenge_contract(payload: dict) -> dict:
+    from forven.discovery import BTC_REFERENCE
+    from forven.research_contract import build_research_contract, get_effective_research_settings
+
+    pair = _assigned_pair(payload)
+    if not pair or payload["discovery"]["kind"] != "challenge":
+        raise ValueError("This comparison requires two assigned markets and a discovery challenge.")
+    study = payload["discovery"]
+    reference = [f"{BTC_REFERENCE}-{study['timeframe']}"] if study["mechanism_id"].endswith("_btc_rel_strength") else []
+    contract = build_research_contract(
+        lane="exploitation", settings=get_effective_research_settings(),
+        available_datasets=[f"{market}-{study['timeframe']}" for market in pair] + reference,
+    ).to_dict()
+    if reference:
+        contract["reference_only_datasets"] = reference
+    return contract
+
+
+def _challenge_identity(task: sqlite3.Row, payload: dict) -> str:
+    return design.fingerprint({
+        "task_id": task["id"], "created_at": task["created_at"],
+        **{k: payload.get(k) for k in ("target_symbol", "discovery", "research_contract", "experiment_version")},
+    })
+
+
+def _check_challenge_policy(payload: dict, experiment: design.PairedDesign | None, *, created: str) -> None:
+    from forven.api_core import get_settings
+    from forven.gauntlet.history import _bar
+    from forven.market_data import resolve_market_data_source
+    from forven.strategies.candidate_checks import check_selection_cutoff, declared_trade_sample
+    from forven.system_mode_policy import autonomous_hypothesis_generation_allowed
+    from forven.system_pause import get_system_mode, is_generation_paused, is_system_paused
+
+    if (not _phase2_enabled() or not autonomous_hypothesis_generation_allowed(get_system_mode())
+            or is_system_paused() or is_generation_paused()):
+        raise ValueError("The assigned Phase 2 comparison is disabled or generation is paused.")
+    settings = get_settings()
+    if (payload.get("research_contract") != _challenge_contract(payload)
+            or settings.get("backtest_include_funding", True) is not True
+            or settings.get("kernel_intrabar_resolution", False) is not False):
+        raise ValueError("The discovery research contract, funding or execution timing changed.")
+    question = payload["discovery"]
+    # The queued prompt includes a prior screen. Its summary must remain
+    # permitted even before the worker has declared any measurements.
+    end = _selection_date(question["end_exclusive"])
+    for key, default in (("fee_bps", 4.5), ("slippage_bps", 2.0)):
+        value = settings.get("backtest_" + key, default)
+        if (type(value) not in (float, int) or not math.isfinite(value * 2.0) or value < 0
+                or value != question.get(key) or (experiment and value != getattr(experiment, key))):
+            raise ValueError("Review the changed discovery fees or slippage before testing.")
+    if experiment:
+        if experiment.funding_source != resolve_market_data_source():
+            raise ValueError("The declared funding source changed. Use a new discovery assignment.")
+        if (experiment.code_digest != design.code_digest()
+                or declared_trade_sample(experiment.registration_window)
+                != (experiment.minimum_trades, experiment.registration_sample)):
+            raise ValueError("The comparison code or sample policy changed. Use a new discovery assignment.")
+        latest = max(_selection_date(experiment.last_open), _selection_date(experiment.registration_window["end_date"]))
+        end = max(end, latest + _bar(experiment.timeframe))
+    check_selection_cutoff(created=created, end_exclusive=end)
+
+
+def _declaration_hash(idea: dict, *, bind_author: bool = False) -> str:
     """Bind the written test without duplicating its text or locking unrelated operator notes."""
     from forven.creation_trials import preview_fingerprint
 
     fields = ("title", "market_thesis", "mechanism", "disproof", "target_assets", "target_timeframes")
+    if bind_author:
+        fields += ("source_type", "origin_agent_id", "origin_role", "origin_model", "origin_model_id")
     digest = preview_fingerprint("discovery_declaration", {k: idea.get(k) for k in fields})
     if not digest:
         raise ValueError("Cannot verify the declared hypothesis.")
@@ -450,14 +671,17 @@ def discovery_plan(task_display_id: str | None) -> DiscoveryPlan | None:
     if not task_display_id:
         return None
     with kv_read_scope() as conn:
+        if agent_task_is_mission(conn, task_display_id):
+            raise ValueError("Run the frozen comparison through Missions. Generic strategy tools are unavailable.")
         task = _creation_task(conn, task_display_id)
         if task is None:
             return None
         frozen = kv_get(f"forven:creation_plan:{task['id']}")
         assigned = _discovery_assignment(task, running=False)
+        authorized = kv_get(_challenge_key(task["id"]))
         target = _assigned_market(assigned[1]) if assigned else None
         if not target or not assigned:
-            if frozen is not None:
+            if frozen is not None or authorized is not None:
                 raise ValueError("The discovery assignment changed after declaration. Review the original task.")
             return None
         if task["status"] != "running":
@@ -465,6 +689,24 @@ def discovery_plan(task_display_id: str | None) -> DiscoveryPlan | None:
         study, payload = assigned
         question = payload["discovery"]
         identity = {**study, "target": target, "peer": question.get("comparison_market")}
+        experiment = None
+        if authorized is not None or "experiment_version" in payload:
+            from forven.agent_claims import require_claim
+
+            require_claim(conn, task["id"])
+            if (payload.get("experiment_version") != 2 or authorized != _challenge_identity(task, payload)
+                    or not _assigned_pair(payload) or question["kind"] != "challenge"):
+                raise ValueError("Cannot verify the original scheduled discovery comparison.")
+            identity.update(assignment_digest=authorized, as_of=task["created_at"])
+            if frozen is None and (kv_get(_paired_key(task["id"])) or kv_get(_preview_ledger_key(study))):
+                raise ValueError("The original discovery declaration is missing. Use a new assignment.")
+            if frozen is not None:
+                if not isinstance(frozen, dict) or "declaration_hash" not in frozen:
+                    raise ValueError("The frozen declaration is missing.")
+                experiment = design.PairedDesign.model_validate(frozen.get("experiment"))
+                if experiment.digest != frozen.get("plan_digest") or experiment.assignment_digest != authorized:
+                    raise ValueError("The frozen discovery comparison changed. Review the original task.")
+            _check_challenge_policy(payload, experiment, created=task["created_at"])
         # Earlier plans bound the assignment and idea ID only. Retain those
         # checks without claiming to know their pre-preview hypothesis text.
         legacy = isinstance(frozen, dict) and "declaration_hash" not in frozen
@@ -473,12 +715,14 @@ def discovery_plan(task_display_id: str | None) -> DiscoveryPlan | None:
         if frozen is not None and (not isinstance(frozen, dict) or frozen.get("study") != identity
                                    or not frozen.get("hypothesis_id")):
             raise ValueError("The discovery assignment changed after declaration. Review the original task.")
+        if experiment:
+            _challenge_trials(frozen, experiment)
         timeframes = ()
         if frozen is not None and not legacy:
             # An operator or a different task can edit a hypothesis in place.
             # Check the original claim on the same connection as registration.
             idea = _fetch_hypothesis(conn, frozen["hypothesis_id"])
-            if not idea or frozen.get("declaration_hash") != _declaration_hash(idea):
+            if not idea or frozen.get("declaration_hash") != _declaration_hash(idea, bind_author=experiment is not None):
                 raise ValueError("The declared hypothesis changed. Review the original research question.")
             timeframes = tuple(str(tf).strip().lower() for tf in idea["target_timeframes"])
             if study["trials"]:
@@ -486,15 +730,119 @@ def discovery_plan(task_display_id: str | None) -> DiscoveryPlan | None:
 
                 timeframes = (INTERVAL,)
         return DiscoveryPlan(task["id"], target, identity, (frozen or {}).get("hypothesis_id"),
-                             task["strategy_id"], timeframes)
+                             task["strategy_id"], timeframes, experiment)
 
 
-def declare_discovery_idea(ref: str, fields: dict) -> dict | None:
+def _prepare_challenge(
+    ref: str, fields: dict, competing_explanation: object,
+) -> design.PairedDesign | None:
+    """Load the two local frames before acquiring the hypothesis writer, without observing any return."""
+    from forven.market_data import resolve_market_data_source
+    from forven.strategies.candidate_checks import declared_trade_sample, entry_filter_inputs
+    from forven.symbols import normalize_symbol
+
+    with kv_read_scope() as conn:
+        plan = discovery_plan(ref)
+        if not plan or plan.hypothesis_id or "assignment_digest" not in plan.study:
+            return None
+        task = _creation_task(conn, ref)
+        payload = json.loads(task["input_data"])
+    study = plan.study
+    if fields.get("derived_from_hypothesis_id"):
+        raise ValueError("This scheduled comparison cannot adopt a parent hypothesis.")
+    markets = {normalize_symbol(str(m)).symbol for m in fields.get("target_assets", [])}
+    if plan.market not in markets or markets - {plan.market, study["peer"]}:
+        raise ValueError("Declare only the assigned primary and its comparison market.")
+    if fields.get("target_timeframes") != [study["timeframe"]]:
+        raise ValueError("Declare the single assigned challenge timeframe.")
+    inputs = entry_filter_inputs(
+        None, target=plan.market, peer=study["peer"], timeframe=study["timeframe"], created=task["created_at"],
+        assigned=study,
+    )
+    funding_source = resolve_market_data_source()
+    _, digests = inputs.preflight()
+    minimum, registration_sample = declared_trade_sample(inputs.registration_window)
+    return design.design(
+        fields=fields, competing_explanation=competing_explanation, study=study,
+        assignment_digest=study["assignment_digest"], contract=payload["research_contract"],
+        prior_screen={k: payload["discovery"][k] for k in ("fit", "replication", "end_exclusive")
+                      if k in payload["discovery"]},
+        inputs=inputs.manifest(), data_digests=digests, minimum_trades=minimum, registration_sample=registration_sample,
+        funding_source=funding_source,
+    )
+
+
+def _discovery_author(conn: sqlite3.Connection, task: sqlite3.Row) -> tuple[str | None, str | None]:
+    """Resolve the call issuing this declaration, independently of the configured model."""
+    from forven.agent_spend import task_receipts
+    from forven.db import agent_checkpoint_key, kv_get
+    from forven.transition_evidence import evidence_timestamp
+
+    missing = (None, None)
+    task_id = task["id"]
+    receipt = task_receipts(conn, [task_id]).get(task_id)
+    if not receipt:
+        return missing
+    provider, model_id = receipt.get("provider"), receipt.get("model_id")
+    stamp = None
+    pending = receipt.get("pending_call_ids")
+    if pending:
+        # Claude Code runs tools before settlement. The usage summary still
+        # names the last completed call, possibly from an earlier worker.
+        if len(pending) != 1:
+            return missing
+        caller = conn.execute(
+            """SELECT provider,model_id,requested_at FROM agent_call_reservations
+               WHERE id=? AND task_id=? AND agent_id=? AND state='pending'
+                 AND NOT EXISTS (SELECT 1 FROM agent_model_calls WHERE id=?)""",
+            (pending[0], task_id, task["agent_id"], pending[0]),
+        ).fetchone()
+        if not caller or not (stamp := evidence_timestamp(caller["requested_at"])):
+            return missing
+        provider, model_id = caller["provider"], caller["model_id"]
+    else:
+        # Normal tool calls settle first. SQLite MAX in a usage summary
+        # cannot establish which response was last when timestamps tie.
+        caller = None
+        for row in conn.execute(
+            """SELECT c.id,c.agent_id,c.provider,c.model_id,c.created_at,
+                      (r.id IS NULL OR (r.state='settled' AND r.task_id=c.task_id AND r.agent_id=c.agent_id
+                          AND r.provider=c.provider AND r.model_id=c.model_id AND r.requested_at=c.created_at)) AS reconciled
+               FROM agent_model_calls c LEFT JOIN agent_call_reservations r ON r.id=c.id
+               WHERE c.task_id=?""", (task_id,),
+        ):
+            requested = evidence_timestamp(row["created_at"])
+            if not requested:
+                return missing
+            if stamp is None or requested > stamp:
+                stamp, caller = requested, row
+            elif requested == stamp:
+                caller = None
+        if stamp is not None or receipt.get("n"):
+            if (not caller or caller["agent_id"] != task["agent_id"] or not caller["reconciled"]
+                    or not caller["id"] or str(caller["id"]).startswith("legacy-task:")):
+                return missing
+            provider, model_id = caller["provider"], caller["model_id"]
+    if not all(isinstance(value, str) and value.strip() for value in (provider, model_id)):
+        return missing
+    started = evidence_timestamp(task["started_at"])
+    if task["started_at"] and (not started or not stamp or stamp < started):
+        return missing
+    checkpoint = kv_get(agent_checkpoint_key(task_id), {})
+    if not isinstance(checkpoint, dict):
+        return missing
+    if checkpoint.get("inflight") and (checkpoint.get("provider"), checkpoint.get("model_id")) != (provider, model_id):
+        return missing
+    return provider, model_id
+
+
+def declare_discovery_idea(ref: str, fields: dict, *, competing_explanation: object = None) -> dict | None:
     """Insert and bind the declaration atomically, including retries from concurrent tool calls."""
     from forven.db import kv_set, kv_write_scope
     from forven.hypotheses import create_hypothesis
     from forven.symbols import normalize_symbol
 
+    experiment = _prepare_challenge(ref, fields, competing_explanation)
     with kv_write_scope() as conn:
         plan = discovery_plan(ref)
         if not plan:
@@ -509,8 +857,25 @@ def declare_discovery_idea(ref: str, fields: dict) -> dict | None:
             if INTERVAL not in {str(tf).strip().lower() for tf in fields.get("target_timeframes") or []}:
                 raise ValueError(f"Include the assigned {INTERVAL} challenge interval in target_timeframes.")
             _advance_selection_end(plan.task_id, _selection_date(plan.study["end_exclusive"]))
-        idea = create_hypothesis(**fields, connection=conn)
-        kv_set(plan.key, {"study": plan.study, "hypothesis_id": idea["id"], "declaration_hash": _declaration_hash(idea)})
+        record = {"study": plan.study}
+        if "assignment_digest" in plan.study or experiment:
+            if not experiment or experiment.assignment_digest != plan.study.get("assignment_digest"):
+                raise ValueError("The discovery assignment changed while checking the local data.")
+            task = _creation_task(conn, ref)
+            _check_challenge_policy(json.loads(task["input_data"]), experiment, created=task["created_at"])
+            # Use the scheduler's identity and the actual provider receipt when available.
+            # A model cannot label an internal test as an operator seed or imported claim.
+            provider, model_id = _discovery_author(conn, task)
+            fields = {
+                **fields, "source_type": "agent_original", "lane": experiment.research_contract["lane"],
+                "origin_agent_id": CREATION_AGENT_ID, "origin_role": CREATION_AGENT_ID,
+                "origin_model": provider, "origin_model_id": model_id,
+            }
+            record.update(experiment=experiment.model_dump(), plan_digest=experiment.digest)
+        idea = create_hypothesis(**fields, connection=conn, discovery_study=plan.study,
+                                 discovery_design=record.get("experiment"))
+        kv_set(plan.key, {**record, "hypothesis_id": idea["id"],
+                          "declaration_hash": _declaration_hash(idea, bind_author=experiment is not None)})
         return idea
 
 
@@ -525,8 +890,320 @@ def require_declared_idea(ref: str | None) -> DiscoveryPlan | None:
     return plan
 
 
+def current_challenge(ref: str | None) -> design.PairedDesign | None:
+    """A tool cannot opt out by omitting an assigned_probe flag or using a compatibility alias."""
+    from forven.agents.context import _current_agent_id_var, _current_tools_context_var
+
+    plan = discovery_plan(ref)
+    if not plan or "assignment_digest" not in plan.study:
+        return None
+    if _current_agent_id_var.get() != CREATION_AGENT_ID or _current_tools_context_var.get() != "develop":
+        raise ValueError("Only the assigned developer can run this research comparison.")
+    if not plan.experiment:
+        raise ValueError("Call create_hypothesis first to freeze the discovery comparison.")
+    return plan.experiment
+
+
+def begin_challenge(
+    ref: str, experiment: design.PairedDesign, data_digests: dict[str, str], *, attempt: str | None = None,
+) -> dict | None:
+    """Commit a single measurement intent. Uncertain attempts cannot silently spend another study."""
+    from forven.creation_trials import preview_fingerprint
+    from forven.db import kv_get, kv_set, kv_write_scope
+
+    with kv_write_scope():
+        plan = require_declared_idea(ref)
+        assignment = paired_assignment(ref)
+        if (not plan or not assignment or plan.experiment != experiment or plan.strategy_id
+                or experiment.data_digests != data_digests):
+            raise ValueError("The exact declared inputs are required. Use a new assignment after a change.")
+        frozen = kv_get(plan.key)
+        measurement = frozen.get("measurement")
+        if measurement:
+            if (measurement.get("state") == "completed"
+                    and measurement.get("digest") == design.fingerprint(measurement.get("report"))):
+                return measurement["report"]
+            raise ValueError("This comparison has an unresolved attempt. No new measurement was authorized.")
+        frozen["measurement"] = {
+            "state": "running", "started_at": datetime.now(timezone.utc).isoformat(), "completed_legs": [],
+            "attempt": attempt or uuid4().hex,
+            "preview_digest": preview_fingerprint("entry_filter", experiment.preview_request(assignment[2])),
+        }
+        kv_set(plan.key, frozen)
+    return None
+
+
+def _pending_measurement(
+    conn: sqlite3.Connection, ref: str, experiment: design.PairedDesign, attempt: str,
+) -> tuple[str, dict] | None:
+    """Match the exact issued attempt even after a stop. This cannot authorize more work."""
+    from forven.db import kv_get
+
+    task = _creation_task(conn, ref)
+    if not task:
+        return None
+    key = f"forven:creation_plan:{task['id']}"
+    frozen = kv_get(key)
+    if (not isinstance(frozen, dict) or frozen.get("plan_digest") != experiment.digest
+            or frozen.get("experiment") != experiment.model_dump() or not isinstance(frozen.get("study"), dict)
+            or frozen["study"].get("task_id") != task["id"]
+            or frozen["study"].get("assignment_digest") != experiment.assignment_digest):
+        return None
+    receipt = frozen.get("measurement")
+    if (not isinstance(receipt, dict) or receipt.get("state") != "running"
+            or not attempt or receipt.get("attempt") != attempt):
+        return None
+    return key, frozen
+
+
+def interrupt_challenge(ref: str, experiment: design.PairedDesign, attempt: str, error: BaseException) -> None:
+    """Close only our own pending intent without exposing incomplete evidence or permitting a retry."""
+    from forven.db import kv_set, kv_write_scope
+    from forven.redact import redact
+
+    with kv_write_scope() as conn:
+        if pending := _pending_measurement(conn, ref, experiment, attempt):
+            key, frozen = pending
+            detail = redact(str(error))[0][:300] if isinstance(error, ValueError) else ""
+            frozen["measurement"].update(
+                state="incomplete", ended_at=datetime.now(timezone.utc).isoformat(),
+                reason=detail or "The assigned comparison was interrupted. Review the recorded attempt.",
+            )
+            kv_set(key, frozen)
+
+
+def _challenge_leg(experiment: design.PairedDesign, index: int) -> tuple[str, str, str]:
+    return (experiment.market if index < 4 else experiment.peer,
+            "normal" if index % 4 < 2 else "double_cost",
+            "proposed" if index % 2 == 0 else "control")
+
+
+def record_challenge_leg(
+    ref: str, experiment: design.PairedDesign, market: str, scenario: str, variant: str, observation: dict,
+    *, attempt: str,
+) -> None:
+    """Keep verified legs when a later engine call fails. A retry cannot spend them again."""
+    from forven.db import kv_set, kv_write_scope
+
+    with kv_write_scope() as conn:
+        pending = _pending_measurement(conn, ref, experiment, attempt)
+        if not pending:
+            raise ValueError("The assignment changed before the result could be recorded.")
+        key, frozen = pending
+        measurement = frozen["measurement"]
+        legs = measurement.get("completed_legs")
+        if not isinstance(legs, list) or len(legs) >= 8 or not measurement.get("preview_digest"):
+            raise ValueError("There is no current discovery measurement.")
+        _challenge_trials(frozen, experiment)
+        if (market, scenario, variant) != _challenge_leg(experiment, len(legs)):
+            raise ValueError("The measured leg is outside the assigned comparison order.")
+        legs.append({"market": market, "scenario": scenario, "variant": variant, "observation": observation})
+        # One search choice per distinct rule, even across markets and costs.
+        # Use the completed report's key so publication cannot count it twice.
+        _record_trial(frozen["study"], measurement["preview_digest"], len({leg["variant"] for leg in legs}))
+        kv_set(key, frozen)
+
+
+def _verified_markets(
+    experiment: design.PairedDesign, legs: list[dict], report: dict,
+) -> list[str] | None:
+    """Only a result reconstructed from recorded kernel legs may release registration."""
+    from forven.creation_experiment import compare_legs
+
+    fields = {"scope": "selection_only", "start": experiment.start, "last_open": experiment.last_open,
+              "timeframe": experiment.timeframe, "trade_mode": "both", "leverage": 1.,
+              "fee_bps": experiment.fee_bps, "slippage_bps": experiment.slippage_bps,
+              "mechanism_id": experiment.mechanism_id, "prototype_params": experiment.params}
+    if (not isinstance(legs, list) or len(legs) > 8 or not isinstance(report.get("markets"), dict)
+            or any(report.get(key) != value for key, value in fields.items())):
+        return None
+    measured = []
+    try:
+        for index, market in enumerate((experiment.market, experiment.peer)):
+            observations = report["markets"][market]
+            if len(legs) < (index + 1) * 4:
+                if (set(report["markets"]) != {*measured, market} or set(observations) != {"unavailable"}
+                        or not isinstance(observations["unavailable"], str) or not observations["unavailable"]):
+                    return None
+                return measured
+            actual = {
+                scenario: compare_legs({leg["variant"]: leg["observation"] for leg in legs
+                                        if leg["market"] == market and leg["scenario"] == scenario})
+                for scenario in ("normal", "double_cost")
+            }
+            if observations != actual:
+                return None
+            measured.append(market)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return measured if set(measured) == set(report["markets"]) else None
+
+
+def finish_challenge(ref: str, experiment: design.PairedDesign, report: dict) -> None:
+    assignment = paired_assignment(ref)
+    if not assignment or not record_preview(
+        kind="entry_filter", trials=2, request=experiment.preview_request(assignment[2]), report=report,
+    ):
+        try:
+            current_challenge(ref)
+        except ValueError as exc:
+            raise ValueError(f"The assigned comparison could not be verified. {exc}") from exc
+        raise ValueError("The assigned comparison could not be verified. No further preview is authorized.")
+
+
+def challenge_report_complete(ref: str, report: dict) -> bool:
+    """An audit success means both markets were measured, regardless of which rule won."""
+    from forven.db import kv_get
+
+    with kv_read_scope():
+        plan = require_declared_idea(ref)
+        if not plan or not plan.experiment:
+            return False
+        measurement = kv_get(plan.key).get("measurement") or {}
+        return (measurement.get("state") == "completed" and measurement.get("report") == report
+                and measurement.get("digest") == design.fingerprint(report))
+
+
+def challenge_stop_reason(task_id: int) -> str | None:
+    """Give the worker the service's recorded reason, independent of its final narrative."""
+    from forven.db import kv_get
+
+    with kv_read_scope() as conn:
+        if not challenge_tool_scope(conn, str(task_id)):
+            return None
+        frozen = kv_get(f"forven:creation_plan:{task_id}")
+        if isinstance(frozen, dict):
+            for key in ("registration_preview", "measurement"):
+                record = frozen.get(key)
+                if isinstance(record, dict) and record.get("reason"):
+                    return str(record["reason"])[:300]
+            if (frozen.get("measurement") or {}).get("state") == "completed":
+                return (frozen.get("experiment") or {}).get("registration_block")
+    return None
+
+
+def verify_challenge_registration(
+    ref: str, *, hypothesis_id: str | None, kind: str, params: dict, market: str, timeframe: str,
+    parent_strategy_id: str | None, stage: str,
+) -> dict | None:
+    """Verify the last preview before the candidate becomes visible to any validation worker."""
+    from forven.creation_trials import preview_fingerprint
+    from forven.db import kv_get, kv_set, kv_write_scope
+    from forven.gauntlet.history import _bar
+    from forven.gauntlet.preview import verify_preview_end
+    from forven.strategies.candidate_checks import (
+        check_declared_trades, registration_frames, registration_stamp, verify_registration_sources,
+    )
+
+    plan = discovery_plan(ref)
+    if not plan or "assignment_digest" not in plan.study:
+        return None
+    if parent_strategy_id or stage != "quick_screen":
+        raise ValueError("The declared primary must be testable and cannot adopt a parent strategy.")
+    if error := declared_registration_error(ref, hypothesis_id):
+        raise ValueError(error)
+    experiment = current_challenge(ref)
+    if not experiment:
+        raise ValueError("The assigned comparison changed before registration.")
+    experiment.check_candidate(kind, params, market, timeframe)
+    frames = registration_frames(experiment, plan.study)
+    with kv_write_scope():
+        if current_challenge(ref) != experiment or declared_registration_error(ref, hypothesis_id):
+            raise ValueError("The registration attempt is unavailable. Report the existing evidence.")
+        frozen = kv_get(plan.key)
+        intent = {"state": "running", "attempt": uuid4().hex, "started_at": datetime.now(timezone.utc).isoformat()}
+        frozen["registration_preview"] = intent
+        kv_set(plan.key, frozen)
+    # Do not hold a SQLite writer during the kernel call. An interrupted attempt
+    # stays spent, even if the task's mutable strategy link is subsequently cleared.
+    receipt = None
+    try:
+        result, check = check_declared_trades(experiment, frames["registration"])
+        last_open = verify_preview_end(result, experiment.registration_window["end_date"])
+        digest = preview_fingerprint("run_backtest", _backtest_identity(result, last_open))
+        if not digest:
+            raise ValueError("The registration preview did not produce a verifiable receipt.")
+        receipt = {
+            **intent, "state": "completed", "ended_at": datetime.now(timezone.utc).isoformat(),
+            "digest": digest, "status": check.status, "trades": check.trades, "minimum": check.min_trades,
+            "screen": check.screen, "screen_failures": list(check.screen_failures),
+        }
+        if check.status != "ok":
+            receipt["reason"] = (
+                f"The assigned rule made {check.trades} trades on {market} {timeframe}. "
+                f"The preview needs at least {check.min_trades}. Report the result and stop. No registration is authorized."
+            )
+        # The kernel verified the original frame. Recheck the current calendar,
+        # rules, feed labels and all three frames before accepting that result.
+        # Build the receipt first so a changed input still spends this trial.
+        with kv_read_scope() as conn:
+            if current_challenge(ref) != experiment:
+                raise ValueError("The declared registration check changed while it ran.")
+            receipt["symbols"] = {k: frame.attrs["forven_candle_source"]["symbol"] for k, frame in frames.items()}
+            receipt["inputs_stamp"] = registration_stamp(conn, experiment, receipt["symbols"])
+        registration_frames(experiment, plan.study)
+        with kv_write_scope() as conn:
+            frozen = kv_get(plan.key)
+            if current_challenge(ref) != experiment or frozen.get("registration_preview") != intent:
+                raise ValueError("The declared registration check changed while it ran.")
+            verify_registration_sources(conn, experiment, receipt)
+            frozen["registration_preview"] = receipt
+            kv_set(plan.key, frozen)
+            _advance_selection_end(plan.task_id, last_open + _bar(experiment.timeframe))
+            _record_trial(plan.study, digest, 1)
+    except BaseException as exc:
+        from forven.redact import redact
+
+        with kv_write_scope():
+            frozen = kv_get(plan.key)
+            if (frozen and frozen.get("plan_digest") == experiment.digest
+                    and frozen.get("registration_preview") == intent):
+                # A verified result is still a spent preview if permission
+                # ended mid-call. Only a completed receipt may be linked.
+                if receipt:
+                    _advance_selection_end(plan.task_id, last_open + _bar(experiment.timeframe))
+                    _record_trial(plan.study, receipt["digest"], 1)
+                detail = redact(str(exc))[0][:300] if isinstance(exc, (ValueError, TimeoutError)) else ""
+                frozen["registration_preview"] = {
+                    **(receipt or intent), "state": "incomplete", "ended_at": datetime.now(timezone.utc).isoformat(),
+                    "reason": detail or "The registration check could not finish.",
+                }
+                kv_set(plan.key, frozen)
+        raise
+    if check.status != "ok":
+        raise ValueError(receipt["reason"])
+    return receipt
+
+
+def interrupt_registration(ref: str, receipt: dict, reason: str) -> None:
+    """Keep the spent receipt and stop reason when the container transaction rolls back."""
+    from forven.db import kv_get, kv_set, kv_write_scope
+    from forven.redact import redact
+
+    with kv_write_scope(timeout_seconds=1.0) as conn:
+        task = _creation_task(conn, ref)
+        if task:
+            key = f"forven:creation_plan:{task['id']}"
+            frozen = kv_get(key)
+            if isinstance(frozen, dict) and frozen.get("registration_preview") == receipt:
+                frozen["registration_preview"].update(state="incomplete", reason=redact(reason)[0][:300])
+                kv_set(key, frozen)
+
+
+def link_challenge_registration(task_id: int, strategy_id: str, receipt: dict) -> None:
+    """Inside the container writer, make the single completed attempt permanently attributable."""
+    from forven.db import kv_get, kv_set
+
+    key = f"forven:creation_plan:{task_id}"
+    frozen = kv_get(key)
+    if not frozen or frozen.get("registration_preview") != receipt or "strategy_id" in receipt:
+        raise ValueError("The registration receipt cannot be reused.")
+    frozen["registration_preview"]["strategy_id"] = strategy_id
+    kv_set(key, frozen)
+
+
 def declared_registration_error(
-    ref: str | None, hypothesis_id: str | None, *, candidate: sqlite3.Row | None = None,
+    ref: str | None, hypothesis_id: str | None, *, candidate: sqlite3.Row | None = None, receipt: dict | None = None,
 ) -> str | None:
     """Recheck inside the container write, before linking it to the running task."""
     from forven.creation_trials import preview_fingerprint
@@ -534,6 +1211,14 @@ def declared_registration_error(
     from forven.symbols import normalize_symbol
 
     try:
+        with kv_read_scope() as connection:
+            task = _creation_task(connection, ref)
+            commissioned = commission_record.lookup(connection, task, active=True)
+            if commissioned:
+                if task["strategy_id"]:
+                    return "The reviewed idea already has a registration."
+                if candidate is not None:
+                    commission_record.require_rule(candidate, commissioned)
         plan = require_declared_idea(ref)
     except ValueError as exc:
         return str(exc)
@@ -542,6 +1227,27 @@ def declared_registration_error(
             return f"Register only the predeclared idea for this task. Use hypothesis_id={plan.hypothesis_id}."
         if plan.strategy_id:
             return f"This task already registered {plan.strategy_id}. Report its result without trying a replacement."
+        if plan.experiment:
+            if plan.experiment.registration_block:
+                return plan.experiment.registration_block
+            frozen = kv_get(plan.key)
+            measurement = frozen.get("measurement") or {}
+            if (measurement.get("state") != "completed" or not measurement.get("report")
+                    or measurement.get("digest") != design.fingerprint(measurement["report"])):
+                return "Complete the exact paired comparison before registering its primary rule."
+            check = frozen.get("registration_preview")
+            if candidate is None and check is not None:
+                return "The one registration check was already attempted. Report the result and stop."
+            if candidate is not None:
+                if (not receipt or receipt != check or check.get("state") != "completed"
+                        or check.get("status") != "ok" or "strategy_id" in check or candidate["parent_strategy_id"]):
+                    return "Registration requires this assignment's completed, unused trade check."
+                try:
+                    plan.experiment.check_candidate(
+                        candidate["type"], json.loads(candidate["params"]), candidate["symbol"], candidate["timeframe"],
+                    )
+                except (ValueError, TypeError):
+                    return "Register only the frozen primary rule_engine prototype with its exact parameters."
         if candidate is not None:
             if normalize_symbol(candidate["symbol"]).symbol != plan.market:
                 return f"Register only the assigned market {plan.market}."
@@ -615,6 +1321,100 @@ def _preview_ledger_key(study: dict) -> str:
     return f"forven:creation_trials:v{study['version']}:{study['task_id']}"
 
 
+def _legacy_completed_preview(frozen: dict, experiment: design.PairedDesign, strategy_id: str | None) -> bool:
+    """Recognize the original completed receipt that stored the request digest only in the ledger."""
+    from forven.db import kv_get
+
+    measurement = frozen["measurement"]
+    if ("funding_source" in frozen["experiment"] or design.fingerprint(frozen["experiment"]) != frozen["plan_digest"]
+            or set(measurement) != {"state", "started_at", "completed_legs", "digest", "report", "ended_at"}
+            or measurement["state"] != "completed"
+            or kv_get(_paired_key(frozen["study"]["task_id"])) != [experiment.market, experiment.peer]):
+        return False
+    if "registration_preview" not in frozen:
+        return strategy_id is None
+    # Registration already had its own attempt ID. The feed stamps arrived
+    # with the new measurement format and cannot belong to an old receipt.
+    receipt = frozen["registration_preview"]
+    return (isinstance(receipt, dict) and receipt.get("state") == "completed"
+            and isinstance(receipt.get("attempt"), str) and len(receipt["attempt"]) == 32
+            and "inputs_stamp" not in receipt and "symbols" not in receipt
+            and (strategy_id is None or receipt.get("strategy_id") == strategy_id)
+            and ("strategy_id" not in receipt or receipt.get("status") == "ok"))
+
+
+def _challenge_trials(
+    frozen: dict, experiment: design.PairedDesign, *, history_only: bool = False, strategy_id: str | None = None,
+) -> int:
+    """Reconcile the two durable records before more work or an optimizer snapshot."""
+    from forven.creation_trials import preview_fingerprint
+    from forven.db import kv_get
+
+    error = "Cannot verify the discovery trial ledger against its recorded attempts. Review the original task."
+    study = frozen["study"]
+    if type(study.get("trials")) is not int or study["trials"] != experiment.prior_trials:
+        raise ValueError(error)
+    expected: dict[str, int] = {}
+    measurement = frozen.get("measurement")
+    if "measurement" in frozen:
+        if not isinstance(measurement, dict) or measurement.get("state") not in ("running", "completed", "incomplete"):
+            raise ValueError(error)
+        legs = measurement.get("completed_legs")
+        keys = ("task_id", "version", "mechanism_id", "end_exclusive", "trials", "horizon")
+        request = experiment.preview_request({k: study[k] for k in keys if k in study})
+        digest = preview_fingerprint("entry_filter", request)
+        if (not digest or not isinstance(legs, list) or len(legs) > 8
+                or (measurement["state"] == "completed" and len(legs) != 8)):
+            raise ValueError(error)
+        if digest != measurement.get("preview_digest"):
+            # Only the provenance reader can reconstruct the missing request
+            # digest. The same legs, report and exact ledger still have to agree.
+            if not history_only or not _legacy_completed_preview(frozen, experiment, strategy_id):
+                raise ValueError(error)
+        for index, leg in enumerate(legs):
+            if (not isinstance(leg, dict) or (leg.get("market"), leg.get("scenario"), leg.get("variant"))
+                    != _challenge_leg(experiment, index)):
+                raise ValueError(error)
+        if measurement["state"] == "completed":
+            report = measurement.get("report")
+            if (not isinstance(report, dict) or measurement.get("digest") != design.fingerprint(report)
+                    or _verified_markets(experiment, legs, report) != [experiment.market, experiment.peer]):
+                raise ValueError(error)
+        if legs:
+            # Only the first observation of each distinct rule counts.
+            expected[digest] = len({leg["variant"] for leg in legs})
+    elif kv_get(_paired_key(study["task_id"])) is not None:
+        raise ValueError(error)
+    if "registration_preview" in frozen:
+        registration = frozen["registration_preview"]
+        if (not measurement or measurement["state"] != "completed" or experiment.registration_block
+                or not isinstance(registration, dict)
+                or registration.get("state") not in ("running", "completed", "incomplete")):
+            raise ValueError(error)
+        # A verified trade check is spent even if permission ended mid-call.
+        if registration["state"] == "completed" or "digest" in registration:
+            digest = registration.get("digest")
+            if (registration["state"] == "running" or not isinstance(digest, str)
+                    or not re.fullmatch("[0-9a-f]{64}", digest) or digest in expected):
+                raise ValueError(error)
+            expected[digest] = 1
+    counts = kv_get(_preview_ledger_key(study), {})
+    if not isinstance(counts, dict) or counts != expected or any(type(n) is not int for n in counts.values()):
+        raise ValueError(error)
+    return sum(expected.values())
+
+
+def _record_trial(study: dict, fingerprint: str, trials: int) -> None:
+    """Called inside the same writer that stores the measurement or registration receipt."""
+    from forven.db import kv_get, kv_set
+
+    key = _preview_ledger_key(study)
+    counts = kv_get(key, {})
+    if trials > counts.get(fingerprint, 0):
+        counts[fingerprint] = trials
+        kv_set(key, counts)
+
+
 def _record_comparison_control(plan: DiscoveryPlan, request: dict) -> None:
     """Keep only digests of measured rules. Caller holds the preview ledger writer."""
     from forven.creation_experiment import assigned_prototype, without_entry_filter
@@ -639,7 +1439,7 @@ def _record_comparison_control(plan: DiscoveryPlan, request: dict) -> None:
     kv_set(plan.key, frozen)
 
 
-def record_preview(*, kind: str, request: dict, trials: int = 1) -> bool:
+def record_preview(*, kind: str, request: dict, trials: int = 1, report: dict | None = None) -> bool:
     """Record a successful preview under the running task's own identity."""
     from forven.agents.context import _current_agent_id_var, _current_task_display_id_var, _current_tools_context_var
     from forven.creation_trials import preview_fingerprint
@@ -658,7 +1458,8 @@ def record_preview(*, kind: str, request: dict, trials: int = 1) -> bool:
     with kv_write_scope() as conn:
         task = _creation_task(conn, ref)
         assignment = _discovery_assignment(task, running=True)
-        if task is not None and kv_get(f"forven:creation_plan:{task['id']}") is not None:
+        if task is not None and (kv_get(f"forven:creation_plan:{task['id']}") is not None
+                                 or kv_get(_challenge_key(task["id"])) is not None):
             try:
                 plan = require_declared_idea(ref)
             except ValueError:
@@ -673,14 +1474,38 @@ def record_preview(*, kind: str, request: dict, trials: int = 1) -> bool:
             return False
         study, payload = assignment
         if kind == "entry_filter":
-            # Freeze only the scheduler's own markets in the same transaction as
-            # the count. A changed assignment cannot publish the old results.
+            # Check the scheduler's own markets before writing any part of the measurement.
             pair = _assigned_pair(payload)
             key = _paired_key(study["task_id"])
             if (not pair or request.get("target", pair[0]) != pair[0] or request.get("peer", pair[1]) != pair[1]
                     or ("assigned_probe" in request and request["assigned_probe"] != study)
                     or kv_get(key, list(pair)) != list(pair)):
                 return False
+        if plan and plan.experiment:
+            frozen = kv_get(plan.key)
+            if kind == "entry_filter":
+                observation = frozen.get("measurement") or {}
+                if (not report or trials != 2 or request != plan.experiment.preview_request(study)
+                        or observation.get("state") != "running"):
+                    return False
+                measured = _verified_markets(plan.experiment, observation.get("completed_legs"), report)
+                if measured is None:
+                    return False
+                if len(measured) != 2:
+                    from forven.redact import redact
+
+                    observation["state"] = "incomplete"
+                    observation["measured_markets"] = measured
+                    observation["reason"] = redact(report["markets"][pair[len(measured)]]["unavailable"])[0][:300]
+                else:
+                    observation.update(state="completed", digest=design.fingerprint(report), report=report)
+                observation["ended_at"] = datetime.now(timezone.utc).isoformat()
+                kv_set(plan.key, frozen)
+                if not measured:
+                    return True
+            else:
+                raise ValueError("Only the predeclared comparison and registration trade check are permitted.")
+        if kind == "entry_filter":
             kv_set(key, list(pair))
             if "last_open" in request:
                 from forven.gauntlet.history import _bar
@@ -688,12 +1513,15 @@ def record_preview(*, kind: str, request: dict, trials: int = 1) -> bool:
                 _advance_selection_end(study["task_id"], _selection_date(request["last_open"]) + _bar(request["timeframe"]))
                 if plan and plan.hypothesis_id:
                     _record_comparison_control(plan, request)
-        key = _preview_ledger_key(study)
-        counts = kv_get(key, {})
-        if trials > counts.get(fingerprint, 0):
-            counts[fingerprint] = trials
-            kv_set(key, counts)
+        _record_trial(study, fingerprint, trials)
     return True
+
+
+def _backtest_identity(result: dict, last_open: datetime) -> dict:
+    return {
+        "contract": {k: v for k, v in result["metrics"]["execution_contract"].items() if k != "params"},
+        "start": str(result["start_date"]), "last_open": last_open.isoformat(),
+    }
 
 
 def record_backtest_preview(*, kind: str, request: dict, result: dict) -> None:
@@ -712,14 +1540,24 @@ def record_backtest_preview(*, kind: str, request: dict, result: dict) -> None:
         contract = metrics.get("execution_contract")
         if isinstance(contract, dict) and contract.get("params_hash") and result.get("start_date"):
             kind = "run_backtest"
-            request = {
-                "contract": {k: v for k, v in contract.items() if k != "params"},
-                "start": str(result["start_date"]), "last_open": last_open.isoformat(),
-            }
-        record_preview(kind=kind, request=request)
+            request = _backtest_identity(result, last_open)
+        if record_preview(kind=kind, request=request) and isinstance(result.get("trades"), list):
+            from forven.agents.context import _current_task_display_id_var
+            from forven.db import kv_set
+            from forven.experiment_lineage import behavior, digest
+            from forven.transition_evidence import evidence_timestamp
+
+            start = evidence_timestamp(result.get("start_date"))
+            plan = discovery_plan(_current_task_display_id_var.get())
+            if plan and plan.hypothesis_id and start and isinstance(contract, dict):
+                signature = behavior(result["trades"], start, last_open)
+                if signature:
+                    kv_set(f"forven:behavior:{plan.hypothesis_id}:{digest(request)}", {
+                        **signature, "market": contract.get("asset"), "timeframe": contract.get("timeframe"),
+                    })
 
 
-def discovery_provenance(task_display_id: str | None) -> dict[str, Any] | None:
+def discovery_provenance(task_display_id: str | None, *, strategy_id: str | None = None) -> dict[str, Any] | None:
     """Freeze the task's cumulative screen and preview counts at optimizer submission."""
     if not task_display_id:
         return None
@@ -727,11 +1565,57 @@ def discovery_provenance(task_display_id: str | None) -> dict[str, Any] | None:
 
     with kv_read_scope() as conn:
         task = _creation_task(conn, str(task_display_id))
+        # The independent queue freezes the developer's study and records
+        # each additional paired comparison once, before the first claim.
+        # A pruned or reused display ID alone must never transfer its trials.
+        linked = conn.execute(
+            """SELECT h.strategy_id,h.origin_task_key,h.origin_task_created_at,h.preview_trials,
+                      s.created_at AS strategy_created,e.payload_json,t.id AS current_key
+               FROM research_handoffs h
+               JOIN gauntlet_workflows w ON w.id=h.workflow_id AND w.strategy_id=h.strategy_id
+               JOIN strategies s ON s.id=h.strategy_id AND s.origin_task_id=h.origin_task_id
+               LEFT JOIN agent_tasks t ON t.id=h.origin_task_key AND t.display_id=h.origin_task_id
+                                        AND t.created_at=h.origin_task_created_at
+               LEFT JOIN gauntlet_events e ON e.workflow_id=w.id AND e.event_type='research_handoff'
+               WHERE h.origin_task_id=? OR h.origin_task_key=? ORDER BY h.rowid""",
+            (str(task_display_id), task["id"] if task else None),
+        ).fetchall()
+        if linked:
+            original = next((r for r in linked if r["strategy_id"] == strategy_id), None)
+            if original is not None:
+                linked = [r for r in linked if r["origin_task_key"] == original["origin_task_key"]
+                          and r["origin_task_created_at"] == original["origin_task_created_at"]]
+            else:
+                linked = [r for r in linked if task and r["current_key"] == task["id"]]
+        if linked:
+            # The first snapshot predates all handoffs for this origin. A
+            # later snapshot may already include the preceding comparisons.
+            try:
+                events = [json.loads(r["payload_json"]) for r in linked]
+                if (len({r["strategy_id"] for r in linked}) != len(linked)
+                        or any(e["strategy_created_at"] != r["strategy_created"] for e, r in zip(events, linked))):
+                    raise ValueError
+                study = events[0]["discovery"]
+                if study is None:
+                    study = {"task_id": linked[0]["origin_task_key"], "trials": 0}
+                if study["task_id"] != linked[0]["origin_task_key"]:
+                    raise ValueError
+                study["preview_trials"] = study.get("preview_trials", 0) + sum(row["preview_trials"] for row in linked)
+                return study
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("Cannot verify the original research handoff and trial count.") from exc
+        registered = commission_record.registered(conn, strategy_id)
+        if registered and registered["origin"] == task_display_id:
+            return {"task_id": registered["task_id"], "trials": 0, "preview_trials": registered["trials"]}
         if task is None:
             return None
+        commissioned = commission_record.lookup(conn, task)
+        if commissioned:
+            return {"task_id": task["id"], "trials": 0, "preview_trials": commissioned["trials"]}
         # Optimizer submission may follow task completion or an edit. Account
         # for the search that actually took place, even if the task changed.
         frozen = kv_get(f"forven:creation_plan:{task['id']}")
+        experiment = None
         if frozen is not None:
             original = frozen.get("study") if isinstance(frozen, dict) else None
             fields = ("task_id", "version", "mechanism_id", "end_exclusive", "trials")
@@ -741,12 +1625,26 @@ def discovery_provenance(task_display_id: str | None) -> dict[str, Any] | None:
             study = {k: original[k] for k in fields}
             if "horizon" in original:
                 study["horizon"] = original["horizon"]
+            if "assignment_digest" in original or "experiment" in frozen or kv_get(_challenge_key(task["id"])) is not None:
+                experiment = design.PairedDesign.model_validate(frozen.get("experiment"))
+                if (experiment.digest != frozen.get("plan_digest")
+                        or experiment.assignment_digest != original.get("assignment_digest")):
+                    raise ValueError("Cannot verify the frozen discovery experiment.")
+                study["plan_digest"] = experiment.digest
         else:
             assignment = _discovery_assignment(task, running=False)
             if assignment is None:
                 return None
             study, _ = assignment
-        previews = sum(kv_get(_preview_ledger_key(study), {}).values())
+            if (kv_get(_challenge_key(task["id"])) is not None
+                    and (kv_get(_paired_key(task["id"])) is not None or kv_get(_preview_ledger_key(study)) is not None)):
+                raise ValueError("Cannot verify the discovery trial ledger without its original declaration.")
+        if experiment:
+            previews = _challenge_trials(
+                frozen, experiment, history_only=True, strategy_id=strategy_id or task["strategy_id"],
+            )
+        else:
+            previews = sum(kv_get(_preview_ledger_key(study), {}).values())
     if previews:
         study["preview_trials"] = previews
     return study if study["trials"] or previews else None
@@ -860,6 +1758,17 @@ def _research_panel(universe: list[str], created_at: str) -> tuple[list[Probe], 
         frames, end=end, fee_bps=fee, slippage_bps=slippage,
         horizons=discovery.HORIZONS, include_extended=True,
     )
+    # Keep these fixed comparisons out of allocation and the discovery grid.
+    try:
+        from forven import alpha_studies
+        from forven.db import kv_set_best_effort
+
+        report = alpha_studies.study(frames, end, fee, slippage)
+        kv_set_best_effort(alpha_studies.KEY, {**report, "generated_at": created_at})
+        studies = [p for p in studies if not p.replicated_on or all(
+            report["coverage"].get(m, {}).get("status") == "ready" for m in p.replicated_on)]
+    except Exception:
+        log.warning("Selection study unavailable", exc_info=True)
     return studies, end.isoformat(), fee, slippage
 
 
@@ -1033,6 +1942,105 @@ def format_discovery_feedback(feedback: Mapping[str, Any] | None) -> str:
     )
 
 
+def _exploration_coverage(market: str, peer: str | None, tf: str, created: str) -> dict:
+    """Measure actual local preview inputs. No run, network fallback or validation data."""
+    import numpy as np
+    import pandas as pd
+
+    from forven.market_data import local_market_replay
+    from forven.strategies.backtest import load_backtest_candles
+    from forven.strategies.candidate_checks import candidate_window, min_feed_coverage_pct
+    from forven.strategies.data_availability import FEED_BY_COLUMN
+    from forven.symbols import normalize_symbol
+
+    symbols = [market, *([peer] if peer else [])]
+    windows = [candidate_window(s, tf, created_at=created) for s in symbols]
+    step = pd.Timedelta(tf.replace("d", "D"))
+    end = min(pd.Timestamp(w["end_date"]) for w in windows)
+    count = int(windows[0]["bars"])
+    start = end - step * (count - 1)
+    opens = pd.date_range(start, end, freq=step)
+    required = min_feed_coverage_pct()
+    ready = set(FEED_BY_COLUMN) | {"btc_close"}
+    shared = {}
+    with local_market_replay():
+        for symbol in symbols:
+            frame = load_backtest_candles(
+                symbol,
+                timeframe=tf,
+                start_date=start.isoformat(),
+                end_date=end.isoformat(),
+                as_of=created,
+                warmup_bars=0,
+                offline_example=True,
+                enrich_market_data=True,
+            )
+            actual = (frame.attrs.get("forven_candle_source") or {}).get("symbol")
+            if (
+                not actual
+                or normalize_symbol(actual).symbol != symbol
+                or frame.empty
+                or not frame.index.is_monotonic_increasing
+                or not frame.index.is_unique
+                or frame.index.max() > end
+            ):
+                raise ValueError("No matching local preview candles.")
+            frame = frame.reindex(opens)
+            close = pd.to_numeric(frame["close"], errors="coerce")
+            valid_bar = np.isfinite(close) & (close > 0)
+            present = set()
+            for column in ready.intersection(frame.columns):
+                values = pd.to_numeric(frame[column], errors="coerce")
+                valid = np.isfinite(values) & valid_bar
+                if column in shared:
+                    valid &= shared[column]
+                shared[column] = valid
+                if (
+                    valid.any()
+                    and valid.sum() * 100 >= required * count
+                    and (
+                        column not in {"long_liq_usd", "short_liq_usd", "open_interest", "btc_close"}
+                        or (values[valid] > 0).any()
+                    )
+                ):
+                    present.add(column)
+            ready &= present
+    if "BTC/USDT" in symbols:
+        ready.discard("btc_close")
+    return {
+        "markets": symbols,
+        "timeframe": tf,
+        "start": start.isoformat(),
+        "last_open": end.isoformat(),
+        "bars": count,
+        "minimum_pct": required,
+        "available": sorted(ready),
+    }
+
+
+def _exploration_inputs(slots: list[tuple[int, str | None]], universe: list[str]) -> dict[int, dict]:
+    from forven.creation_markets import pick_creation_timeframe
+
+    checked = {}
+    reports = {}
+    created = datetime.now(timezone.utc).isoformat()
+    for ordinal, market in slots:
+        if not market:
+            continue
+        peers = [m for m in universe if m != market]
+        peer = peers[(ordinal - 1) % len(peers)] if peers else None
+        tf = pick_creation_timeframe(market, ordinal)
+        key = (market, peer, tf)
+        if key not in checked:
+            try:
+                checked[key] = _exploration_coverage(market, peer, tf, created)
+            except Exception as exc:
+                log.info("Cannot confirm optional inputs for %s %s (%s)", market, tf, type(exc).__name__)
+                checked[key] = {"timeframe": tf, "available": [], "unverified": True}
+        reports[ordinal] = checked[key]
+    return reports
+
+
 def _plan_questions(
     slots: list[tuple[int, str | None]],
     universe: list[str],
@@ -1057,8 +2065,22 @@ def _plan_questions(
             # A data problem can leave questions open. It cannot clear a
             # validation, extend a date range or cause an external data fetch.
             log.warning("No matched event study available for this creation cycle", exc_info=True)
-    return assign_questions(slots, probes=studies, end=end, fee_bps=fee, slippage_bps=slip,
-                            recent=recent, outcomes=outcomes, feedback=discovery_feedback)
+    reports = _exploration_inputs(slots, universe)
+    questions = assign_questions(
+        slots,
+        probes=studies,
+        end=end,
+        fee_bps=fee,
+        slippage_bps=slip,
+        recent=recent,
+        outcomes=outcomes,
+        feedback=discovery_feedback,
+        available_inputs={i: set(v["available"]) for i, v in reports.items()},
+    )
+    for ordinal, question in questions.items():
+        if question.record.get("kind") == "explore" and ordinal in reports:
+            question.record["input_coverage"] = reports[ordinal]
+    return questions
 
 
 def _log_idle(message: str) -> None:
@@ -1081,6 +2103,15 @@ def run_creation_cycle() -> dict[str, Any]:
     if not autonomous_hypothesis_generation_allowed(system_mode):
         _log_idle(f"autonomous generation is off in {system_mode} mode")
         return {"status": "skipped", "reason": f"autonomous generation is off in {system_mode} mode"}
+    from forven.db import get_db
+    from forven.research_missions import creation_status
+
+    # Brain, CLI and scheduler all enter here. A handback restores the
+    # owner's name but must not revive a plan from an earlier revision.
+    with get_db() as conn:
+        origin = creation_status.status(conn)
+    if origin["owner"] != "legacy":
+        raise sqlite3.IntegrityError("Research rehearsal owns scheduled creation")
     settings = creation_settings()
     counts = creation_task_counts()
     if counts["created_today"] >= settings["daily_budget"]:
@@ -1101,6 +2132,7 @@ def run_creation_cycle() -> dict[str, Any]:
         return {"status": "skipped", "reason": "creation tasks already in flight", **counts, **settings}
 
     from forven.brain import assign_task
+    from forven.db import kv_get, kv_set, kv_write_scope
 
     global _last_idle_logged
     _last_idle_logged = None
@@ -1110,7 +2142,12 @@ def run_creation_cycle() -> dict[str, Any]:
     )
     day = datetime.now(timezone.utc).date().isoformat()
     # Each task gets one liquid coin, least-used first (forven.creation_markets).
-    from forven.creation_markets import liquid_universe, market_assignment_text, pick_creation_markets
+    from forven.creation_markets import (
+        liquid_universe,
+        market_assignment_text,
+        pick_creation_markets,
+        pick_creation_timeframe,
+    )
 
     universe = liquid_universe()
     markets = pick_creation_markets(room, universe=universe)
@@ -1133,6 +2170,24 @@ def run_creation_cycle() -> dict[str, Any]:
             or fresh["in_flight"] + len(markets) > settings["max_in_flight"]
             or registration_cap_error()):
         return {"status": "skipped", "reason": "creation capacity changed during planning"}
+    coverage_brief_text = ""
+    coverage_snapshot: dict[str, Any] | None = None
+    try:
+        from forven.gauntlet.portfolio_fit import live_portfolio_coverage_brief
+
+        cov = live_portfolio_coverage_brief(universe=universe)
+        if cov.get("available") and cov.get("live_count", 0) > 0:
+            coverage_brief_text = str(cov.get("summary_text") or "").strip()
+            coverage_snapshot = {
+                "live_count": cov.get("live_count"),
+                "effective_bets": cov.get("effective_bets"),
+                "direction_priority": cov.get("direction_priority"),
+                "long_trade_share": cov.get("long_trade_share"),
+                "underrepresented_coins": cov.get("underrepresented_coins"),
+                "overcrowded_coins": cov.get("overcrowded_coins"),
+            }
+    except Exception:
+        pass
     task_ids = []
     for index, market in enumerate(markets):
         ordinal = counts["created_today"] + index + 1
@@ -1140,6 +2195,8 @@ def run_creation_cycle() -> dict[str, Any]:
         title = OUTSIDE_TASK_TITLE if outside else AUTONOMOUS_TASK_TITLE
         description = _outside_task_description(outside_sources) if outside else AUTONOMOUS_TASK_DESCRIPTION
         input_data: dict[str, Any] = {"origin_mode": AUTONOMOUS_ORIGIN}
+        if coverage_snapshot:
+            input_data["portfolio_coverage"] = coverage_snapshot
         if outside:
             # The benchmarking contract is what lets this task use the
             # discover_/inspect_ tools (tools_research._external_source_access_error).
@@ -1150,6 +2207,14 @@ def run_creation_cycle() -> dict[str, Any]:
             if question.record.get("kind") == "challenge":
                 _selection_date(question.record.get("end_exclusive"))
             description += f"\n\nResearch question\n{question.brief}"
+            if coverage := question.record.get("input_coverage"):
+                feeds = ", ".join(coverage["available"]) or "none confirmed"
+                description += (
+                    f"\n\nLocal preview coverage for {coverage['timeframe']}. Optional inputs meeting the "
+                    f"history check across assigned markets: {feeds}. Choose an original mechanism using "
+                    "only OHLCV or those inputs. Verify the actual candles and timing before declaring "
+                    "the idea. Never substitute inputs for an existing claim."
+                )
             if question.record.get("kind") == "explore" and feedback_section:
                 description += f"\n\n{feedback_section}"
             input_data["discovery"] = dict(question.record)
@@ -1161,11 +2226,25 @@ def run_creation_cycle() -> dict[str, Any]:
             if market and peers:
                 peer = peers[(ordinal - 1) % len(peers)]
                 input_data["discovery"]["comparison_market"] = peer
-                description += f"\n\n{question.comparison_brief(market, peer)}"
+                if question.record.get("kind") == "challenge" and _phase2_enabled():
+                    input_data["target_symbol"] = market
+                    input_data.update(experiment_version=2, research_contract=_challenge_contract(input_data))
+                    description = f"{challenge_protocol(input_data)}\n\nResearch question\n{question.brief}"
+                else:
+                    description += f"\n\n{question.comparison_brief(market, peer)}"
         if market:
+            discovery = input_data.get("discovery") or {}
+            target_tf = (
+                pick_creation_timeframe(market, ordinal)
+                if not outside and discovery.get("kind") == "explore"
+                else None
+            )
             assignment = market_assignment_text(
-                market, universe, comparison=(input_data.get("discovery") or {}).get("comparison_market"),
+                market, universe, comparison=discovery.get("comparison_market"),
                 assigned_only=not outside,
+                timeframe=target_tf,
+                preview_only=bool(input_data.get("experiment_version") == 2
+                                  and input_data["research_contract"].get("reference_only_datasets")),
             )
             if outside:
                 assignment = (
@@ -1174,15 +2253,43 @@ def run_creation_cycle() -> dict[str, Any]:
                 )
             description = f"{description}\n\n{assignment}"
             input_data["target_symbol"] = market
-        task_id = assign_task(
-            agent_id=CREATION_AGENT_ID,
-            task_type=CREATION_TASK_TYPE,
-            # Distinct titles: pending tasks with the same agent, type and title
-            # dedupe into one, which would cap creation at one task in flight.
-            title=f"{title} ({day} #{ordinal})",
-            description=description,
-            input_data=input_data,
-        )
+            if target_tf:
+                input_data["target_timeframe"] = target_tf
+        if coverage_brief_text:
+            description = f"{description}\n\nPortfolio coverage priorities\n{coverage_brief_text}"
+        # A mission or a second scheduler may win the last slot while we build
+        # the brief. Serialize only the final admission and assignment.
+        with kv_write_scope() as conn:
+            owner = creation_status.status(conn)
+            if owner["owner"] != "legacy":
+                raise sqlite3.IntegrityError("Research rehearsal owns scheduled creation")
+            if owner["version"] != origin["version"]:
+                if task_ids:
+                    break
+                return {"status": "skipped", "reason": "creation ownership changed during planning"}
+            locked = creation_task_counts(connection=conn)
+            if (not autonomous_hypothesis_generation_allowed(get_system_mode())
+                    or day != datetime.now(timezone.utc).date().isoformat()
+                    or settings != creation_settings() or locked["created_today"] != ordinal - 1
+                    or locked["in_flight"] >= settings["max_in_flight"] or registration_cap_error()):
+                if task_ids:
+                    break
+                return {"status": "skipped", "reason": "creation capacity changed during planning"}
+            task_id = assign_task(
+                agent_id=CREATION_AGENT_ID,
+                task_type=CREATION_TASK_TYPE,
+                # Distinct titles keep multiple eligible slots separate.
+                title=f"{title} ({day} #{ordinal})",
+                description=description,
+                input_data=input_data,
+                connection=conn,
+            )
+            if task_id and input_data.get("experiment_version") == 2:
+                # Bind the queue's assignment independently of mutable worker input.
+                # An older task returned by title deduplication must keep its own contract.
+                task = _creation_task(conn, str(task_id))
+                if task and json.loads(task["input_data"]) == input_data and kv_get(_challenge_key(task["id"])) is None:
+                    kv_set(_challenge_key(task["id"]), _challenge_identity(task, input_data))
         if task_id and (input_data.get("discovery") or {}).get("kind") == "challenge":
             _record_assigned_lead(str(task_id))
         task_ids.append(int(task_id) if task_id else None)
@@ -1238,8 +2345,81 @@ def _operator_task_description(idea: dict[str, Any], source: dict[str, Any] | No
     return "\n".join(lines)
 
 
+def _idea_receipt(
+    conn: sqlite3.Connection, submission_id: str, digest: str, *, created: bool = False,
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT request_digest, task_id, rejection FROM idea_submissions WHERE submission_id=?",
+        (submission_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    if row["request_digest"] != digest:
+        return {
+            "ok": False, "error_code": "submission_conflict",
+            "error": "That submission ID has already been used for a different idea.",
+        }
+    receipt = {
+        "submission_id": submission_id, "task_id": row["task_id"],
+        "disposition": "created" if created else "reused",
+    }
+    if row["rejection"]:
+        return {**receipt, "ok": False, "error_code": "task_blocked", "error": row["rejection"]}
+    return {**receipt, "ok": True}
+
+
+def _idea_digest(idea: dict[str, Any], clean_url: str) -> str:
+    return hashlib.sha256(
+        json.dumps({"idea": idea, "url": clean_url}, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _enqueue_idea(
+    conn: sqlite3.Connection, key: str, digest: str, idea: dict[str, Any], source: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """The caller owns the writer so a linked operator decision commits with its task."""
+    if not conn.in_transaction:
+        raise RuntimeError("Idea submission requires a writer.")
+    label = idea["title"] or idea["text"][:80] or (source or {}).get("url") or "operator idea"
+    from forven.brain import assign_task
+
+    receipt = _idea_receipt(conn, key, digest)
+    if receipt is not None:
+        return receipt
+    task_id = assign_task(
+        agent_id=CREATION_AGENT_ID,
+        task_type=CREATION_TASK_TYPE,
+        title=f"Build a strategy from the operator's idea: {label}"[:200],
+        description=_operator_task_description(idea, source),
+        input_data={
+            "submission_id": key,
+            "origin_mode": OPERATOR_ORIGIN,
+            "operator_idea": idea,
+            "source_url": (source or {}).get("url"),
+            "source_type": (source or {}).get("source_type"),
+            "source_title": (source or {}).get("title"),
+        },
+        priority=5,
+        source="user",
+        connection=conn,
+    )
+    task = conn.execute("SELECT status, error FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+    if task is None:
+        raise RuntimeError("The task was not saved.")
+    rejection = None if task["status"] == "pending" else task["error"] or "The task was blocked."
+    conn.execute(
+        "INSERT INTO idea_submissions (submission_id, request_digest, task_id, rejection) "
+        "VALUES (?, ?, ?, ?)", (key, digest, task_id, rejection),
+    )
+    receipt = _idea_receipt(conn, key, digest, created=True)
+    if receipt is None:
+        raise RuntimeError("The submission receipt was not saved.")
+    return receipt
+
+
 def submit_idea(
     *,
+    submission_id: str | None = None,
     text: str | None = None,
     title: str | None = None,
     market_thesis: str | None = None,
@@ -1251,8 +2431,8 @@ def submit_idea(
 ) -> dict[str, Any]:
     """Queue a creation task for an operator's idea (text, fields and/or a URL).
 
-    Runs in every system mode and does not count against the daily budget: the
-    operator asked for it. The agent writes the idea record from this input.
+    Explicit ideas are independent of the automated creation quota. A caller
+    without a submission ID starts a new request each time.
     """
     idea = {
         "text": str(text or "").strip(),
@@ -1264,6 +2444,23 @@ def submit_idea(
         "notes": str(notes or "").strip(),
     }
     clean_url = str(url or "").strip()
+    key = uuid4().hex if submission_id is None else submission_id
+    if not isinstance(key, str) or not re.fullmatch(SUBMISSION_ID_PATTERN, key):
+        return {"ok": False, "error_code": "invalid_submission_id", "error": "Invalid submission ID."}
+    # Bind the normalized intent, never a downloaded article that may change on retry.
+    digest = _idea_digest(idea, clean_url)
+    if submission_id is not None or clean_url:
+        try:
+            with get_db() as conn:
+                receipt = _idea_receipt(conn, key, digest)
+        except sqlite3.Error as exc:
+            log.warning("Could not read the submission receipt (%s)", type(exc).__name__)
+            return {
+                "ok": False, "error_code": "receipt_unavailable",
+                "error": "Could not verify the submission receipt. Retry with the same request.",
+            }
+        if receipt is not None:
+            return receipt
     if not clean_url and not any(idea[key] for key in ("text", "title", "market_thesis", "mechanism")):
         return {"ok": False, "error_code": "empty_idea", "error": "Describe the idea or paste a URL."}
 
@@ -1288,29 +2485,23 @@ def submit_idea(
         if not idea["title"] and source["title"]:
             idea["title"] = source["title"]
 
-    label = idea["title"] or idea["text"][:80] or (source or {}).get("url") or "operator idea"
-    from forven.brain import assign_task
-
     try:
-        task_id = assign_task(
-            agent_id=CREATION_AGENT_ID,
-            task_type=CREATION_TASK_TYPE,
-            title=f"Build a strategy from the operator's idea: {label}"[:200],
-            description=_operator_task_description(idea, source),
-            input_data={
-                "origin_mode": OPERATOR_ORIGIN,
-                "operator_idea": idea,
-                "source_url": (source or {}).get("url"),
-                "source_type": (source or {}).get("source_type"),
-                "source_title": (source or {}).get("title"),
-            },
-            priority=5,
-            source="user",
-        )
+        # Fetch outside the lock, then serialize the second read, task and receipt.
+        with get_db_immediate() as conn:
+            return _enqueue_idea(conn, key, digest, idea, source)
     except Exception as exc:
-        log.warning("Could not queue the operator idea %r: %s", label, exc)
-        return {"ok": False, "error_code": "enqueue_failed", "error": f"Could not queue the task: {exc}"}
-    return {"ok": True, "task_id": int(task_id) if task_id else None}
+        log.warning("Could not queue the submission (%s)", type(exc).__name__)
+        # Preserve actionable queue status without echoing SQLite details,
+        # URLs, provider errors or any other arbitrary exception payload.
+        message = "Could not save the task and receipt."
+        if isinstance(exc, RuntimeError):
+            status = str(exc).strip().lower().removesuffix(".")
+            if re.fullmatch(r"(?:scheduler|worker|task queue|queue) (?:is )?(?:offline|unavailable|paused|full)", status):
+                message = f"Could not queue the idea ({status})."
+        return {
+            "ok": False, "error_code": "enqueue_failed",
+            "error": f"{message} Retry with the same request.",
+        }
 
 
 def preview_url(url: str) -> dict[str, Any]:

@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any
 
-from forven.db import get_db, get_db_immediate, kv_read_scope
+from forven.db import QUEUE_REENTRY_PREFIX, get_db, get_db_immediate, kv_read_scope, record_queue_reentry
 from forven.system_pause import MODE_MANUAL, MODE_SEMI_AUTO, get_system_mode
 
 log = logging.getLogger(__name__)
@@ -49,6 +49,20 @@ def autonomous_hypothesis_generation_allowed(mode: str | None = None) -> bool:
 
 def autonomous_runtime_allowed(mode: str | None = None) -> bool:
     return autonomous_hardening_allowed(mode)
+
+
+def brain_feedback_allowed(conn: sqlite3.Connection) -> bool:
+    """Use the worker's admission policy when projecting older gap escalations."""
+    from forven import billing_guard, system_pause
+    from forven.config import supervised_paper
+    from forven.db import agent_enabled
+
+    if supervised_paper():
+        return False
+    with kv_read_scope(connection=conn):
+        state = system_pause.get_system_pause_state()
+        return (state["system_mode"] == "auto" and not state["paused"] and not state["generation_paused"]
+                and agent_enabled(conn, "brain") and billing_guard.check_daily_cost_cap()[0])
 
 
 def initial_queue_status_for_source(source: object, *, mode: str | None = None) -> str:
@@ -130,7 +144,7 @@ def thaw_manual_mode_backlog(*, connection: sqlite3.Connection | None = None) ->
         }
         paused_rows = conn.execute(
             """
-            SELECT id, strategy_id, type
+            SELECT id, strategy_id, type, retry_at
               FROM agent_tasks
              WHERE status = ?
                AND COALESCE(source, ?) <> ?
@@ -167,10 +181,24 @@ def thaw_manual_mode_backlog(*, connection: sqlite3.Connection | None = None) ->
                 "UPDATE agent_tasks SET status = ?, error = NULL WHERE id = ?",
                 (PENDING_STATUS, int(row["id"])),
             )
+            if row["retry_at"] is None:
+                record_queue_reentry(conn, int(row["id"]))
             thawed_agent_tasks += 1
             if key is not None:
                 seen_keys.add(key)
 
+        # Time in Manual mode does not count against the pending lifetime.
+        # Stamp exactly the thawed items in the same transaction. Managed
+        # retries retain their existing deadlines.
+        conn.execute(
+            """
+            INSERT INTO kv(key, value, updated_at)
+            SELECT ? || id, 'true', ? FROM tasks
+             WHERE status = ? AND COALESCE(source, ?) <> ? AND retry_at IS NULL
+            ON CONFLICT(key) DO UPDATE SET updated_at=excluded.updated_at
+            """,
+            (QUEUE_REENTRY_PREFIX + "-", now, PAUSED_MANUAL_STATUS, SYSTEM_SOURCE, USER_SOURCE),
+        )
         brain_result = conn.execute(
             """
             UPDATE tasks

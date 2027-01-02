@@ -14,6 +14,10 @@ export const NEW_ARCHIVE: ArchiveConfig = {
 	directory: '', minimum_days: 90, backups: true, results: true, automatic: false, remove_local: false,
 };
 
+export function directBackups(config: ArchiveConfig): boolean {
+	return config.backups && config.automatic && config.remove_local;
+}
+
 export function archiveChanged(draft: ArchiveConfig, saved: ArchiveConfig | null): boolean {
 	const original = saved ?? NEW_ARCHIVE;
 	return (Object.keys(NEW_ARCHIVE) as (keyof ArchiveConfig)[]).some((key) => draft[key] !== original[key]);
@@ -71,7 +75,7 @@ export function storageConfirmation(
 	const rows: [string, string][] = [['Archive folder', config.directory]];
 	if (action === 'disconnect') return {
 		title: 'Disconnect this archive?', cta: 'Disconnect archive', rows,
-		warn: 'Automatic transfers will stop. All local and archived files will stay where they are. Keep your recovery passphrase.',
+		warn: 'Future database backups will use local storage. Check local free space. Existing copies will stay where they are. Keep your recovery passphrase.',
 	};
 	if (action === 'run' && job) {
 		rows.push(['Eligible files', formatCount(job.total_files)], ['Before compression', formatBytes(job.total_bytes)]);
@@ -84,7 +88,9 @@ export function storageConfirmation(
 		};
 	}
 	const automaticRemoval = config.automatic && config.remove_local;
-	rows.push(['Schedule', config.automatic ? 'After scheduled backups' : 'Manual only'],
+	const direct = directBackups(config);
+	rows.push(['Database backups', direct ? 'Direct to encrypted archive' : 'Local snapshot'],
+		['Schedule', config.automatic ? 'Automatic' : 'Manual only'],
 		['Eligible files', [config.backups && 'Scheduled backups', config.results && 'Completed results'].filter(Boolean).join(' · ')],
 		['Minimum age', `${formatCount(config.minimum_days)} days`],
 		['Local originals', config.remove_local ? 'Remove after verification' : 'Keep']);
@@ -94,7 +100,8 @@ export function storageConfirmation(
 		warn: [
 			connecting && 'Store your recovery passphrase separately. You will need it to restore files on another device.',
 			config.automatic && 'Scheduled transfers run without a manual preview.',
-			automaticRemoval && 'Forven will automatically remove eligible originals after verifying their encrypted copies.',
+			direct && 'Scheduled and pre-upgrade backups go directly to this drive. No local copy is made. A failed backup pauses an upgrade.',
+			automaticRemoval && config.results && 'Forven will automatically remove eligible results after verifying their encrypted copies.',
 		].filter(Boolean).join(' '),
 		danger: automaticRemoval, phrase: automaticRemoval ? 'ENABLE AUTO REMOVAL' : undefined,
 	};
@@ -134,7 +141,14 @@ export function storageFailure(action: StorageAction, error: unknown): string {
 
 export function validStatus(value: StorageStatus): boolean {
 	const config = value?.archive;
+	const backup = value?.database_backup;
 	return typeof value?.revision === 'string' && Boolean(value.revision) && typeof value.usage?.scanning === 'boolean'
+		&& (value.backup_route == null || value.backup_route === 'local'
+			|| (value.backup_route === 'direct' && !!config && directBackups(config)))
+		&& (backup == null || (value.backup_route === 'direct' && ['running', 'error', 'verified'].includes(backup.state)
+			&& ['scheduled', 'pre-migration'].includes(backup.reason) && typeof backup.message === 'string'
+			&& (backup.verified_at == null || Number.isFinite(Date.parse(backup.verified_at)))
+			&& (backup.state !== 'verified' || (!!backup.verified_at && !!backup.file))))
 		&& (config === null || (typeof config?.directory === 'string' && !!config.directory
 			&& Number.isInteger(config.minimum_days)
 			&& [config.backups, config.results, config.automatic, config.remove_local].every((v) => typeof v === 'boolean')))

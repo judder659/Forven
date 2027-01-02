@@ -3,75 +3,70 @@
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from forven.api_domains.wallets import reviewed_wallet_action, wallet_snapshot
 from forven.api_security import require_operator_access
 from forven.exchange import subaccounts
 
 router = APIRouter(tags=["wallets"], dependencies=[Depends(require_operator_access)])
 
 
-class WalletRegisterRequest(BaseModel):
+class WalletReview(BaseModel):
+    expected_wallet_scope: str | None = None
+
+
+class WalletRegisterRequest(WalletReview):
     label: str
     address: str
 
 
-class SubaccountCreateRequest(BaseModel):
+class SubaccountCreateRequest(WalletReview):
     name: str
 
 
-class WalletTransferRequest(BaseModel):
+class WalletTransferRequest(WalletReview):
     amount_usd: float = Field(gt=0)
     direction: str = "deposit"  # "deposit" (master → sub) | "withdraw" (sub → master)
 
 
-class ClassTransferRequest(BaseModel):
+class ClassTransferRequest(WalletReview):
     wallet: str | None = None  # None/"master" = master wallet; else a named-wallet label
     amount_usd: float = Field(gt=0)
     to_perp: bool = True  # True: spot → perp; False: perp → spot
 
 
 @router.get("/api/wallets")
-def list_wallets(light: bool = False):
-    return subaccounts.list_wallets(light=light)
+def list_wallets(light: bool = False) -> dict:
+    return wallet_snapshot(light=light)
 
 
 @router.post("/api/wallets/register")
-def register_wallet(body: WalletRegisterRequest):
-    try:
+def register_wallet(body: WalletRegisterRequest) -> dict:
+    with reviewed_wallet_action(body.expected_wallet_scope, registry_change=True):
         return subaccounts.register_wallet(body.label, body.address)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/api/wallets/subaccounts")
-def create_subaccount(body: SubaccountCreateRequest):
-    try:
+def create_subaccount(body: SubaccountCreateRequest) -> dict:
+    with reviewed_wallet_action(body.expected_wallet_scope, signed=True, registry_change=True):
         return subaccounts.create_subaccount(body.name)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/api/wallets/{label}/transfer")
-def transfer_wallet(label: str, body: WalletTransferRequest):
+def transfer_wallet(label: str, body: WalletTransferRequest) -> dict:
     direction = str(body.direction or "").strip().lower()
     if direction not in ("deposit", "withdraw"):
         raise HTTPException(status_code=400, detail="direction must be 'deposit' or 'withdraw'")
-    try:
+    with reviewed_wallet_action(body.expected_wallet_scope, signed=True):
         return subaccounts.transfer(label, body.amount_usd, deposit=direction == "deposit")
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/api/wallets/class-transfer")
-def class_transfer(body: ClassTransferRequest):
-    try:
+def class_transfer(body: ClassTransferRequest) -> dict:
+    with reviewed_wallet_action(body.expected_wallet_scope, signed=True):
         return subaccounts.class_transfer(body.wallet, body.amount_usd, to_perp=body.to_perp)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.delete("/api/wallets/{label}")
-def remove_wallet(label: str):
-    try:
+def remove_wallet(label: str, expected_wallet_scope: str | None = None) -> dict:
+    with reviewed_wallet_action(expected_wallet_scope, registry_change=True):
         return subaccounts.remove_wallet(label)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))

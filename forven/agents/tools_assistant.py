@@ -442,6 +442,14 @@ def _tool_get_recent_trades(
         # An untagged trade counts as live, as in forven.probation.
         rows = [r for r in rows if str(r.get("execution_type") or "live").lower().startswith(kind)]
 
+    from forven.evidence_quality import stop_issue
+    from forven.trade_payload import parse_trade_signal_data
+
+    for r in rows[:cap]:
+        if str(r.get("execution_type")).lower() in ("paper", "paper_challenger") and r.get("status") == "CLOSED":
+            if issue := stop_issue(r, parse_trade_signal_data(r.get("signal_data"))):
+                r["evidence_issue"] = issue
+
     out = [
         {
             "id": r.get("display_id") or r.get("id"),
@@ -452,8 +460,9 @@ def _tool_get_recent_trades(
             "execution_type": r.get("execution_type"),
             "entry_price": r.get("entry_price"),
             "exit_price": r.get("exit_price"),
-            "pnl_pct": r.get("pnl_pct"),
-            "pnl_usd": r.get("pnl_usd"),
+            "pnl_pct": None if r.get("evidence_issue") else r.get("pnl_pct"),
+            "pnl_usd": None if r.get("evidence_issue") else r.get("pnl_usd"),
+            **({"excluded_pending_review": r["evidence_issue"]} if r.get("evidence_issue") else {}),
             "opened_at": r.get("opened_at"),
             "closed_at": r.get("closed_at"),
         }
@@ -574,26 +583,21 @@ def _tool_get_ops_overview() -> str:
         out["scheduler_error"] = str(exc)
 
     try:
-        from forven.health_monitor import get_health_monitor
+        from forven.health_alerts import recent_alerts
 
-        monitor = get_health_monitor()
-        if monitor is not None:
-            alerts = monitor.state.get_alerts(limit=5) or []
-            out["recent_alerts"] = [a.to_dict() for a in alerts]
-        else:
-            out["recent_alerts"] = []
+        out["recent_alerts"] = recent_alerts(limit=5)
     except Exception as exc:
         out["alerts_error"] = str(exc)
 
     try:
-        from forven.control_plane.notifications import get_notifications_list
+        from forven.notifications import get_notification_stats, list_notifications
 
-        notif = get_notifications_list(limit=5, actionable=True) or {}
+        items = list_notifications(limit=5, actionable=True)
         out["notifications"] = {
-            "stats": notif.get("stats"),
+            "stats": get_notification_stats(),
             "actionable": [
                 {"title": n.get("title"), "severity": n.get("severity"), "created_at": n.get("created_at")}
-                for n in (notif.get("items") or [])[:5]
+                for n in (items or [])[:5]
             ],
         }
     except Exception as exc:
@@ -663,9 +667,10 @@ def _tool_list_hypotheses(search: str = "", limit: int = 20, **_ignored) -> str:
     permissions={"brain", "role:risk-manager", None},
 )
 def _tool_list_bots() -> str:
-    from forven.api_domains.bot_factory import api_list_bots
+    # The UI adds model checks and wallet equity. Neither belongs in this read.
+    from forven.db import list_bots
 
-    bots = api_list_bots() or []
+    bots = list_bots() or []
     out = [
         {
             "id": b.get("id"),

@@ -1,8 +1,10 @@
 import hashlib
 import json
 import logging
+import math
 import re
 import sqlite3
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -16,12 +18,15 @@ from forven.db import (
     _now, get_db, get_session_trades, kv_get, kv_read_scope, kv_set, kv_write_scope,
     live_equity_baseline_kv_key,
 )
-from forven.execution_observations import NOT_BLOCKS
+from forven.execution_observations import NOT_BLOCKS, normalize_scan_diagnostic
 from forven.market_data import fetch_market_candles
 from forven.paper_revalidation import PaperRevalidationStatus
+from forven.portfolio.scanner_reporting import results_table
 from forven.position_caps import UNAVAILABLE as CAPS_UNAVAILABLE
+from forven.price_snapshot import PRICE_MAX_AGE_SECONDS, fresh_prices
 from forven.settings_apply import _PAPER_SERVICE_TEST_BACKUP_KEY, _SETTINGS_MUTATION_LOCK
 from forven.strategies.base import normalize_trade_mode
+from forven.trade_accounting import report_totals
 from forven.trade_state import parse_trade_signal_data
 
 log = logging.getLogger("forven.api")
@@ -150,55 +155,71 @@ def close_reconciliation_warning(trade_id: str) -> str:
     return f"Close for {trade_id} is incomplete. Check the venue and wait for reconciliation before retrying."
 
 
+def _single_leg_snapshots(trades: list[dict], snapshots: dict) -> dict:
+    """A venue coin can net multiple strategies, including opposing legs.
+
+    Count every open live trade before filtering the session list, even for
+    single-strategy reads. A stale snapshot can still match one leg's size.
+    """
+    if not snapshots:
+        return {}
+    counts = Counter(
+        trading_domain._normalize_asset_key(trade.get("asset") or trade.get("symbol"))
+        for trade in trades
+        if str(trade.get("status")).upper() == "OPEN" and str(trade.get("execution_type")).lower() == "live"
+    )
+    return {key: value for key, value in snapshots.items() if counts[str(key).rsplit(":", 1)[0]] == 1}
+
+
 def _build_session_position_view(
     active_trade: dict,
     *,
     current_price: float,
     fallback_time: str,
     exchange_positions: dict | None = None,
-) -> tuple[dict | None, float]:
+) -> tuple[dict | None, float | None]:
+    is_live_trade = str(active_trade.get("execution_type") or "").strip().lower() == "live"
+    confirmed_price = trading_domain._coerce_optional_float(active_trade.get("fill_entry_price"))
     entry_price = (
         trading_domain._coerce_optional_float(active_trade.get("entry_price"))
-        or trading_domain._coerce_optional_float(active_trade.get("fill_entry_price"))
+        or confirmed_price
         or trading_domain._coerce_optional_float(active_trade.get("signal_entry_price"))
         or current_price
     )
+    if is_live_trade and confirmed_price is not None and confirmed_price > 0:
+        entry_price = confirmed_price
     size = trading_domain._coerce_optional_float(active_trade.get("size")) or 0.0
     leverage = trading_domain._coerce_optional_float(active_trade.get("leverage")) or 1.0
     direction = trading_domain._normalize_trade_direction(active_trade.get("direction"))
     active_trade_signal_data = parse_trade_signal_data(active_trade.get("signal_data"))
     signed = 1.0 if direction == "long" else -1.0
-    if entry_price > 0 and size > 0:
+    unrealized_pnl = None
+    unrealized_pnl_pct = None
+    if current_price > 0 and entry_price > 0 and size > 0:
         # PAPER-1: dollar PnL is price_move * size (the size already reflects the
         # leveraged notional); multiplying by leverage again double-counts it and
         # overstates the figure vs the realized close path (trade_state multiplier
         # 1.0). Leverage belongs only in the return-on-margin PERCENT below.
         unrealized_pnl = (current_price - entry_price) * size * signed
         unrealized_pnl_pct = ((current_price - entry_price) / entry_price) * signed * leverage * 100.0
-    else:
-        unrealized_pnl = trading_domain._coerce_optional_float(active_trade.get("pnl_usd")) or 0.0
-        unrealized_pnl_pct = _normalize_trade_percent_value(active_trade.get("pnl_pct")) or 0.0
 
-    # LIVE positions: prefer the EXCHANGE's reported unrealized PnL (and entry) so the
-    # live card reconciles to Hyperliquid (it folds in funding/fees the local estimate
-    # omits). Gated to genuine live trades and matched by asset+direction so a paper
-    # position on the same coin can never pick up a live strategy's exchange figure.
-    # Falls back to the local estimate above when no snapshot/match exists.
-    is_live_trade = str(active_trade.get("execution_type") or "").strip().lower() == "live"
-    if is_live_trade and isinstance(exchange_positions, dict) and exchange_positions:
+    # Preserve the exchange reading only for a matching standalone position.
+    # Even a sole remaining netted leg can have a different cost basis.
+    if is_live_trade and exchange_positions and not active_trade_signal_data.get("netting"):
         asset_key = trading_domain._normalize_asset_key(active_trade.get("asset"))
         match = exchange_positions.get(f"{asset_key}:{direction}") if asset_key else None
         if isinstance(match, dict):
             exch_upnl = trading_domain._coerce_optional_float(match.get("unrealized_pnl"))
             exch_entry = trading_domain._coerce_optional_float(match.get("entry_price"))
-            if exch_upnl is not None:
+            exch_size = trading_domain._coerce_optional_float(match.get("size"))
+            if (
+                exch_upnl is not None and exch_size is not None and exch_entry is not None
+                and size > 0 and entry_price > 0
+                and math.isclose(exch_size, size) and math.isclose(exch_entry, entry_price)
+            ):
                 unrealized_pnl = exch_upnl
-                basis_entry = exch_entry if (exch_entry and exch_entry > 0) else entry_price
-                if basis_entry > 0 and size > 0:
-                    # Return on margin: exchange $PnL relative to the position's margin
-                    # (notional / leverage), so the % stays consistent with the $ figure.
-                    margin = (basis_entry * size) / max(leverage, 1e-9)
-                    unrealized_pnl_pct = (exch_upnl / margin) * 100.0 if margin > 0 else unrealized_pnl_pct
+                margin = (entry_price * size) / max(leverage, 1e-9)
+                unrealized_pnl_pct = (exch_upnl / margin) * 100.0
 
     # Neither the requested quantity nor another strategy's exchange P&L
     # on this coin establishes a fill for a reserved entry.
@@ -207,7 +228,6 @@ def _build_session_position_view(
         and not active_trade_signal_data.get("exchange_stop_order_id")
     )
     pending = unprotected or (is_live_trade and trading_domain._trade_pending_open_reconcile(active_trade))
-    confirmed_price = trading_domain._coerce_optional_float(active_trade.get("fill_entry_price"))
     unconfirmed = pending and not (confirmed_price is not None and confirmed_price > 0)
     trade_id = str(active_trade.get("id") or "")
     pending_close = is_live_trade and trading_domain._trade_pending_close_reconcile(active_trade)
@@ -220,10 +240,14 @@ def _build_session_position_view(
         warning = f"Position {trade_id} needs reconciliation. Check the venue before retrying."
     if pending_close:
         warning = " ".join(part for part in (warning, close_reconciliation_warning(trade_id)) if part)
+    if is_live_trade and active_trade_signal_data.get("protective_cancel_pending_order_ids"):
+        message = f"Protective order cancellation for {trade_id} is unconfirmed. Verify open orders at the venue."
+        warning = " ".join(part for part in (warning, message) if part)
 
     return (
         {
             "id": trade_id,
+            "execution_type": str(active_trade.get("execution_type") or "").strip().lower() or None,
             "position_review": position_review(active_trade),
             "pending_open_reconcile": pending,
             "pending_close_reconcile": pending_close,
@@ -258,7 +282,7 @@ def _build_session_position_view(
             # Direction book (Approach C sub-account) a live position routes to.
             "book": str(active_trade.get("book") or "").strip() or None,
         },
-        0.0 if unconfirmed else unrealized_pnl,
+        None if unconfirmed else unrealized_pnl,
     )
 
 
@@ -274,8 +298,14 @@ def _build_net_position_view(positions: list[dict], *, current_price: float) -> 
         "gross_short_size": gross_short_size,
         "net_size": net_size,
         "current_price": current_price,
-        "unrealized_pnl": sum(float(pos.get("unrealized_pnl") or 0.0) for pos in positions),
-        "unrealized_pnl_pct": sum(float(pos.get("unrealized_pnl_pct") or 0.0) for pos in positions),
+        "unrealized_pnl": (
+            sum(pos["unrealized_pnl"] for pos in positions)
+            if all(pos.get("unrealized_pnl") is not None for pos in positions) else None
+        ),
+        "unrealized_pnl_pct": (
+            sum(pos["unrealized_pnl_pct"] for pos in positions)
+            if all(pos.get("unrealized_pnl_pct") is not None for pos in positions) else None
+        ),
         "position_count": len(positions),
     }
 
@@ -335,38 +365,43 @@ def _build_compat_paper_trade(trade_row: dict, strategy_name: str, symbol: str) 
             # it matches the realized close path; leverage stays in pnl_pct only.
             pnl = (exit_price - entry_price) * size * signed
 
-    # Real close costs, two provenances:
-    #  * kernel paper / bot rows persist exact DOLLAR costs in signal_data at close
-    #    (execution_kernel.cost_breakdown_usd) — their pnl_usd is already NET of
-    #    every cost and gross_pnl_usd is the reconstructed pure price PnL;
-    #  * live rows record fees_pct/net_pnl_pct as leverage-inclusive fractions of
-    #    margin (scanner._close_trade_db / risk fee-recovery) with a GROSS pnl_usd,
-    #    plus cost-positive funding_usd in signal_data.
-    margin = (entry_price * size / leverage) if (entry_price > 0 and size > 0 and leverage > 0) else 0.0
+    # The ledger projects the same validated receipt used on the desk.
+    # pnl/pnl_pct keep their historical raw or reconstructed price values.
+    status = trade_row.get("measurement_status", "unavailable")
+    measured = trade_row.get("net_pnl_usd") if status == "complete" else None
+    net_pnl = measured
+    net_pnl_pct = _normalize_trade_percent_value(trade_row.get("measured_return"))
+    gross_pnl = trade_row.get("gross_pnl_usd")
+    fees_paid = trade_row.get("measured_fees_usd")
+    funding_usd = trade_row.get("measured_funding_usd")
+    slippage_usd = trade_row.get("measured_slippage_usd")
     fees_pct = trading_domain._coerce_optional_float(trade_row.get("fees_pct"))
-    net_pnl_pct = _normalize_trade_percent_value(trade_row.get("net_pnl_pct"))
-    funding_usd = trading_domain._coerce_optional_float(
-        signal_data.get("funding_usd") if signal_data.get("funding_usd") is not None else signal_data.get("close_funding_usd")
-    ) or 0.0
-    sd_fee_bps = trading_domain._coerce_optional_float(signal_data.get("fee_bps"))
-    sd_entry_fee = trading_domain._coerce_optional_float(signal_data.get("entry_fee_usd"))
-    sd_exit_fee = trading_domain._coerce_optional_float(signal_data.get("exit_fee_usd"))
-    sd_total_fees = trading_domain._coerce_optional_float(signal_data.get("total_fees_usd"))
-    sd_slippage = trading_domain._coerce_optional_float(signal_data.get("slippage_usd")) or 0.0
-    sd_gross = trading_domain._coerce_optional_float(signal_data.get("gross_pnl_usd"))
-    if sd_gross is not None:
-        gross_pnl = sd_gross
-        fees_paid = sd_total_fees if sd_total_fees is not None else (sd_entry_fee or 0.0) + (sd_exit_fee or 0.0)
-        net_pnl = pnl
-        entry_fee_bps = exit_fee_bps = sd_fee_bps or 0.0
-    else:
-        gross_pnl = pnl
-        fees_paid = fees_pct * margin if (fees_pct is not None and margin > 0) else 0.0
-        # fees_pct models both legs at the same per-side rate (2 * fee_bps * leverage);
-        # back out the per-side bps so the UI can price each fill's fee off its own leg.
-        per_side_fee_bps = (fees_pct * 10000.0) / (2.0 * leverage) if (fees_pct is not None and leverage > 0) else 0.0
-        entry_fee_bps = exit_fee_bps = sd_fee_bps if sd_fee_bps is not None else per_side_fee_bps
-        net_pnl = pnl - fees_paid - funding_usd if pnl is not None else None
+    fee_bps = trading_domain._coerce_optional_float(signal_data.get("fee_bps"))
+    if fee_bps is None and fees_pct is not None and leverage > 0:
+        fee_bps = (fees_pct * 10000.0) / (2.0 * leverage)
+    entry_fee = trading_domain._coerce_optional_float(signal_data.get("entry_fee_usd"))
+    exit_fee = trading_domain._coerce_optional_float(signal_data.get("exit_fee_usd"))
+    if "measurement_status" not in trade_row:
+        # Older callers may pass a raw trade directly. Preserve the historical
+        # cost breakdown when the components exist, without certifying it.
+        gross_pnl = trading_domain._coerce_optional_float(signal_data.get("gross_pnl_usd"))
+        funding_usd = trading_domain._coerce_optional_float(
+            signal_data.get("funding_usd") if signal_data.get("funding_usd") is not None
+            else signal_data.get("close_funding_usd")
+        )
+        slippage_usd = trading_domain._coerce_optional_float(signal_data.get("slippage_usd"))
+        net_pnl_pct = _normalize_trade_percent_value(trade_row.get("net_pnl_pct"))
+        if gross_pnl is not None:
+            fees_paid = trading_domain._coerce_optional_float(signal_data.get("total_fees_usd"))
+            if fees_paid is None and entry_fee is not None and exit_fee is not None:
+                fees_paid = entry_fee + exit_fee
+            net_pnl = pnl
+        else:
+            gross_pnl = pnl
+            if fees_pct is not None and entry_price > 0 and size > 0 and leverage > 0:
+                fees_paid = fees_pct * (entry_price * size / leverage)
+            if pnl is not None and fees_paid is not None and funding_usd is not None:
+                net_pnl = pnl - fees_paid - funding_usd
 
     return {
         "id": str(trade_row.get("id") or ""),
@@ -382,14 +417,19 @@ def _build_compat_paper_trade(trade_row: dict, strategy_name: str, symbol: str) 
         "strategy_name": strategy_name,
         "gross_pnl": gross_pnl,
         "fees_paid": fees_paid,
-        "funding_pnl": -funding_usd,
+        "funding_pnl": -funding_usd if funding_usd is not None else None,
+        "return_basis": trade_row.get("return_basis"),
         "net_pnl": net_pnl,
-        "net_pnl_pct": net_pnl_pct if net_pnl_pct is not None else pnl_pct,
-        "entry_fee_bps": entry_fee_bps,
-        "exit_fee_bps": exit_fee_bps,
-        "entry_fee_usd": sd_entry_fee,
-        "exit_fee_usd": sd_exit_fee,
-        "slippage_usd": sd_slippage,
+        "net_pnl_pct": net_pnl_pct,
+        "measurement_status": status,
+        "net_pnl_usd": measured,
+        "execution_type": trade_row.get("execution_type"),
+        "partial_of": signal_data.get("partial_of"),
+        "entry_fee_bps": fee_bps,
+        "exit_fee_bps": fee_bps,
+        "entry_fee_usd": entry_fee,
+        "exit_fee_usd": exit_fee,
+        "slippage_usd": slippage_usd,
         "close_reason": close_reason,
         "close_incomplete": close_incomplete,
         # Regime at entry: the persisted column on new rows, the kernel's
@@ -404,27 +444,33 @@ def _round_metric(value: float | None, digits: int = 4) -> float | None:
     return round(float(value), digits)
 
 
+def _measured_trade_pnl(trade: dict) -> float | None:
+    amount = trade.get("net_pnl_usd")
+    if trade.get("measurement_status") != "complete" or type(amount) not in (int, float):
+        return None
+    return float(amount) if math.isfinite(amount) else None
+
+
 def _build_session_performance_metrics(closed_trades: list[dict]) -> dict:
-    pnl_values = [
-        float(pnl)
-        for trade in closed_trades
-        if (pnl := trading_domain._coerce_optional_float(trade.get("pnl"))) is not None
-    ]
+    pnl_values = [pnl for trade in closed_trades if (pnl := _measured_trade_pnl(trade)) is not None]
     pnl_pct_values = [
-        float(pnl_pct)
-        for trade in closed_trades
-        if (pnl_pct := trading_domain._coerce_optional_float(trade.get("pnl_pct"))) is not None
+        pct for trade in closed_trades
+        if _measured_trade_pnl(trade) is not None
+        and (pct := trading_domain._coerce_optional_float(trade.get("net_pnl_pct"))) is not None
     ]
     closed_count = len(closed_trades)
     wins = [value for value in pnl_values if value > 0]
     losses = [value for value in pnl_values if value < 0]
     gross_profit = sum(wins)
     gross_loss = sum(losses)
-    net_pnl = sum(pnl_values)
-    profit_factor = gross_profit / abs(gross_loss) if gross_loss < 0 else (None if gross_profit <= 0 else gross_profit)
-    win_rate_pct = (len(wins) / closed_count) * 100.0 if closed_count > 0 else 0.0
-    avg_pnl = net_pnl / len(pnl_values) if pnl_values else 0.0
-    avg_pnl_pct = sum(pnl_pct_values) / len(pnl_pct_values) if pnl_pct_values else 0.0
+    subtotal = math.fsum(pnl_values)
+    coverage = report_totals(closed_count, len(pnl_values), subtotal)
+    profit_factor = gross_profit / abs(gross_loss) if gross_loss < 0 else None
+    win_rate_pct = len(wins) / len(pnl_values) * 100.0 if pnl_values else None
+    avg_pnl = subtotal / len(pnl_values) if pnl_values else None
+    bases = {trade.get("return_basis") for trade in closed_trades}
+    basis = next(iter(bases)) if len(bases) == 1 and len(pnl_pct_values) == closed_count else None
+    avg_pnl_pct = math.fsum(pnl_pct_values) / len(pnl_pct_values) if basis else None
     last_trade_at = None
     if closed_trades:
         last_trade_at = str(closed_trades[0].get("exit_time") or closed_trades[0].get("entry_time") or "").strip() or None
@@ -436,9 +482,11 @@ def _build_session_performance_metrics(closed_trades: list[dict]) -> dict:
         "win_rate_pct": _round_metric(win_rate_pct, 4),
         "gross_profit": _round_metric(gross_profit, 4),
         "gross_loss": _round_metric(gross_loss, 4),
-        "net_pnl": _round_metric(net_pnl, 4),
+        **coverage,
+        "net_pnl": _round_metric(coverage["net_pnl_usd"], 4),
         "avg_pnl": _round_metric(avg_pnl, 4),
         "avg_pnl_pct": _round_metric(avg_pnl_pct, 4),
+        "return_basis": basis,
         "profit_factor": _round_metric(profit_factor, 4),
         "expectancy": _round_metric(avg_pnl, 4),
         "best_trade": _round_metric(max(pnl_values), 4) if pnl_values else None,
@@ -448,6 +496,7 @@ def _build_session_performance_metrics(closed_trades: list[dict]) -> dict:
 
 
 _COMPAT_SESSION_PREFIX = "compat:strategy:"
+_SESSION_HISTORY_LIMIT = 5000
 
 
 def _compat_session_suffix(timestamp: object) -> str | None:
@@ -781,22 +830,29 @@ def _collect_compat_paper_sessions(
         return []
 
     daemon_state = kv_get("daemon_state", {}) or {}
-    raw_prices = daemon_state.get("last_prices", {})
-    price_map = raw_prices if isinstance(raw_prices, dict) else {}
+    price_map = fresh_prices(daemon_state)
+    real_account = _resolve_real_account_snapshot(daemon_state)
     raw_exch_positions = daemon_state.get("exchange_positions", {})
-    exchange_positions = raw_exch_positions if isinstance(raw_exch_positions, dict) else {}
+    positions_at = trading_domain._parse_timestamp(daemon_state.get("exchange_positions_synced_at"))
+    exchange_positions = (
+        raw_exch_positions
+        if real_account["available"] and isinstance(raw_exch_positions, dict)
+        and positions_at and 0 <= (datetime.now(timezone.utc) - positions_at).total_seconds() <= PRICE_MAX_AGE_SECONDS
+        else {}
+    )
     scanner_state = kv_get("scanner_state", {}) or {}
     scanner_signals = scanner_state.get("signals", {}) if isinstance(scanner_state, dict) else {}
     scanner_diagnostics = scanner_state.get("diagnostics", {}) if isinstance(scanner_state, dict) else {}
     scanner_ts = str(scanner_state.get("last_scan") or _now()) if isinstance(scanner_state, dict) else _now()
-    recent_trades = get_session_trades(limit=5000)
+    # Summary requests need the existing larger summary population. Public
+    # session reads remain bounded independently of their display limit.
+    history_limit = min(_SUMMARY_TRADES_LIMIT, max(_SESSION_HISTORY_LIMIT, trades_cap))
+    recent_trades = get_session_trades(limit=history_limit)
+    exchange_positions = _single_leg_snapshots(recent_trades, exchange_positions)
     trades_by_key = _index_trades_by_strategy_key(recent_trades)
     signal_lookup = _scanner_payload_lookup(scanner_signals)
     diagnostic_lookup = _scanner_payload_lookup(scanner_diagnostics)
 
-    # Real Hyperliquid balance for DEPLOYED/live sessions, read once from the cached
-    # daemon snapshot (no per-session exchange round-trip — WS-starvation safe).
-    real_account = _resolve_real_account_snapshot(daemon_state)
     try:
         pipeline_config = kv_get("forven:pipeline_thresholds", {}) or {}
     except Exception:
@@ -822,6 +878,9 @@ def _collect_compat_paper_sessions(
     with kv_read_scope() as shared_conn:
         checks = state_by_strategy(shared_conn, only_strategy_id)
         for row in rows:
+            # Legacy status can still say paper after the canonical stage moved to live.
+            if not include_deployed and core._to_core_status(row["stage"] or row["status"]) == "live_graduated":
+                continue
             session = _build_compat_paper_session(
                 dict(row),
                 recent_trades=recent_trades,
@@ -900,11 +959,22 @@ def _build_compat_paper_session(
     open_trades.sort(key=lambda trade: core._to_datetime_sort_key(trade.get("opened_at")), reverse=True)
     active_trade = open_trades[0] if open_trades else None
 
-    closed_trades = [
-        trade
-        for trade in matched_trades
-        if str(trade.get("status") or "").strip().upper() == "CLOSED"
-    ]
+    # A demoted strategy's live position stays visible in open_trades.
+    # Its earlier live closes must not become simulated performance.
+    closed_trades = []
+    for trade in matched_trades:
+        if str(trade.get("status") or "").strip().upper() != "CLOSED":
+            continue
+        if not is_deployed and str(trade.get("execution_type") or "").lower() == "live":
+            continue
+        if trade.get("strategy_id") and str(trade["strategy_id"]).strip().lower() != strategy_id.lower():
+            continue
+        info = parse_trade_signal_data(trade.get("signal_data"))
+        if info.get("paper_test_simulation") or info.get("forced_test_signal"):
+            continue
+        if str(trade.get("source") or "").lower().startswith("bot:"):
+            continue
+        closed_trades.append(trade)
     closed_trades.sort(
         key=lambda trade: core._to_datetime_sort_key(trade.get("closed_at") or trade.get("opened_at")),
         reverse=True,
@@ -932,22 +1002,16 @@ def _build_compat_paper_session(
     session_trades = all_closed_trade_views[:trades_cap]
     performance = _build_session_performance_metrics(all_closed_trade_views)
 
-    total_closed_pnl = sum(
-        trading_domain._coerce_optional_float(trade.get("pnl")) or 0.0
+    # The balance card may reconstruct legacy prices. Never pass that
+    # estimate to the measured performance or summary calculations.
+    total_closed_pnl = math.fsum(
+        amount if (amount := _measured_trade_pnl(trade)) is not None else
+        (trading_domain._coerce_optional_float(trade.get("pnl")) or 0.0)
         for trade in all_closed_trade_views
-        if trading_domain._coerce_optional_float(trade.get("pnl")) is not None
     )
-    winning_trades = sum(
-        1
-        for trade in all_closed_trade_views
-        if (trading_domain._coerce_optional_float(trade.get("pnl")) or 0.0) > 0
-    )
+    winning_trades = performance["winning_trades"]
 
-    current_price = _resolve_session_current_price(price_map, symbol)
-    if current_price is None and active_trade is not None:
-        current_price = trading_domain._coerce_optional_float(active_trade.get("entry_price"))
-    if current_price is None:
-        current_price = 0.0
+    current_price = _resolve_session_current_price(price_map, symbol) or 0.0
 
     positions: list[dict] = []
     unrealized_pnl = 0.0
@@ -957,11 +1021,7 @@ def _build_compat_paper_session(
         trade_price = float(current_price)
         if trade_symbol != symbol:
             # Another coin of a container: value it at its own price, never the home coin's.
-            trade_price = (
-                _resolve_session_current_price(price_map, trade_symbol)
-                or trading_domain._coerce_optional_float(open_trade.get("entry_price"))
-                or 0.0
-            )
+            trade_price = _resolve_session_current_price(price_map, trade_symbol) or 0.0
         position_view, trade_unrealized = _build_session_position_view(
             open_trade,
             current_price=float(trade_price),
@@ -973,11 +1033,20 @@ def _build_compat_paper_session(
         position_view["symbol"] = trade_symbol
         position_view["coin"] = multi_coin.coin_key(trade_symbol)
         positions.append(position_view)
+        # A live remainder must remain identifiable to the position controls,
+        # but cannot contribute funds or exposure to the paper book.
+        if not is_deployed and position_view["execution_type"] == "live":
+            message = f"Live position {position_view['id']} remains open. Verify it at the venue."
+            position_view["warning"] = " ".join(part for part in (message, position_view["warning"]) if part)
+            continue
         unrealized_pnl += float(trade_unrealized or 0.0)
 
     position = positions[0] if len(positions) == 1 else None
     warnings = [pos["warning"] for pos in positions if pos.get("warning")]
-    confirmed_positions = [pos for pos in positions if not pos.get("entry_fill_unconfirmed")]
+    confirmed_positions = [
+        pos for pos in positions
+        if not pos.get("entry_fill_unconfirmed") and (is_deployed or pos["execution_type"] != "live")
+    ]
     # Sizes of different coins don't net against each other.
     net_position = _build_net_position_view(
         [pos for pos in confirmed_positions if pos.get("symbol") == symbol], current_price=float(current_price)
@@ -987,7 +1056,7 @@ def _build_compat_paper_session(
             (
                 {
                     "coin": multi_coin.coin_key(trade.get("symbol")),
-                    "pnl": trade.get("pnl"),
+                    "pnl": _measured_trade_pnl(trade),
                     "closed_at": trade.get("exit_time"),
                 }
                 for trade in all_closed_trade_views
@@ -1002,7 +1071,7 @@ def _build_compat_paper_session(
     position_sides = {str(pos.get("side") or "").lower() for pos in positions}
 
     signal_snapshot = _scanner_lookup_payload(strategy_row, signal_lookup)
-    diagnostic_snapshot = _scanner_lookup_payload(strategy_row, diagnostic_lookup)
+    diagnostic_snapshot = normalize_scan_diagnostic(_scanner_lookup_payload(strategy_row, diagnostic_lookup))
     diagnostic_blocked_reason = str(diagnostic_snapshot.get("blocked_reason") or "").strip()
     indicators, pending_signals, last_signal = _build_session_runtime_fields(
         signal_snapshot, scanner_ts, position_sides=position_sides
@@ -1175,6 +1244,12 @@ def _build_compat_paper_session(
             "ceiling_error": CAPS_UNAVAILABLE if is_deployed and live_ceilings is None else None,
             "total_pnl": total_pnl,
             "total_pnl_pct": total_pnl_pct,
+            "total_pnl_basis": "legacy_estimate" if performance["incomplete_count"] else "net_plus_open_mark",
+            "measurement_status": performance["measurement_status"],
+            "measured_count": performance["measured_count"],
+            "incomplete_count": performance["incomplete_count"],
+            "measured_net_pnl_usd": performance["measured_net_pnl_usd"],
+            "net_pnl_usd": performance["net_pnl_usd"],
             "total_trades": len(all_closed_trade_views),
             "winning_trades": winning_trades,
             "performance": performance,
@@ -1652,8 +1727,9 @@ def get_paper_sessions(
     include_live = bool(include_deployed or only_deployed)
     sessions = _collect_compat_paper_sessions(
         include_deployed=include_live,
-        session_limit=session_limit,
-        trades_limit=trades_limit,
+        # Apply this limit after removing paper sessions from a live-only page.
+        session_limit=None if only_deployed else session_limit,
+        trades_limit=min(trades_limit, _SESSION_HISTORY_LIMIT) if isinstance(trades_limit, int) else 500,
     )
     if not only_deployed:
         return sessions
@@ -1707,7 +1783,8 @@ def _summarize_paper_sessions(sessions: list[dict]) -> dict:
     session_rows: list[dict] = []
     total_closed = 0
     total_open = 0
-    total_realized = 0.0
+    subtotals: list[float] = []
+    total_measured = 0
     total_wins = 0
     total_close_reasons: dict[str, int] = {}
 
@@ -1717,23 +1794,29 @@ def _summarize_paper_sessions(sessions: list[dict]) -> dict:
         raw_trades = session.get("trades")
         trades = [trade for trade in raw_trades if isinstance(trade, dict)] if isinstance(raw_trades, list) else []
         raw_positions = session.get("positions")
-        open_count = len(raw_positions) if isinstance(raw_positions, list) else 0
+        open_count = sum(
+            1 for position in raw_positions
+            if isinstance(position, dict)
+            and (session.get("compat_kind") == "deployed" or position.get("execution_type") != "live")
+        ) if isinstance(raw_positions, list) else 0
 
         close_reasons: dict[str, int] = {}
-        realized = 0.0
+        amounts: list[float] = []
         wins = 0
         for trade in trades:
             reason = _normalize_close_reason(trade.get("close_reason"))
             close_reasons[reason] = close_reasons.get(reason, 0) + 1
             total_close_reasons[reason] = total_close_reasons.get(reason, 0) + 1
-            pnl = trading_domain._coerce_optional_float(trade.get("pnl"))
+            pnl = _measured_trade_pnl(trade)
             if pnl is not None:
-                realized += float(pnl)
+                amounts.append(pnl)
                 if pnl > 0:
                     wins += 1
 
         closed_count = len(trades)
-        win_rate_pct = (wins / closed_count) * 100.0 if closed_count > 0 else None
+        realized = math.fsum(amounts)
+        coverage = report_totals(closed_count, len(amounts), realized, digits=4)
+        win_rate_pct = wins / len(amounts) * 100.0 if amounts else None
         session_rows.append(
             {
                 "session_id": str(session.get("id") or ""),
@@ -1744,7 +1827,8 @@ def _summarize_paper_sessions(sessions: list[dict]) -> dict:
                 "status": str(session.get("status") or ""),
                 "closed_count": closed_count,
                 "open_count": open_count,
-                "realized_pnl_usd": _round_metric(realized, 4) if closed_count > 0 else 0.0,
+                **coverage,
+                "realized_pnl_usd": coverage["net_pnl_usd"],
                 "win_rate_pct": _round_metric(win_rate_pct, 4),
                 "close_reasons": dict(sorted(close_reasons.items(), key=lambda item: (-item[1], item[0]))),
                 "multi_coin": session.get("multi_coin"),
@@ -1754,17 +1838,20 @@ def _summarize_paper_sessions(sessions: list[dict]) -> dict:
 
         total_closed += closed_count
         total_open += open_count
-        total_realized += realized
+        subtotals.append(realized)
+        total_measured += len(amounts)
         total_wins += wins
 
-    total_win_rate = (total_wins / total_closed) * 100.0 if total_closed > 0 else None
+    total_win_rate = total_wins / total_measured * 100.0 if total_measured else None
+    coverage = report_totals(total_closed, total_measured, math.fsum(subtotals), digits=4)
     return {
         "sessions": session_rows,
         "totals": {
             "session_count": len(session_rows),
             "closed_count": total_closed,
             "open_count": total_open,
-            "realized_pnl_usd": _round_metric(total_realized, 4) if total_closed > 0 else 0.0,
+            **coverage,
+            "realized_pnl_usd": coverage["net_pnl_usd"],
             "win_rate_pct": _round_metric(total_win_rate, 4),
             "close_reasons": dict(sorted(total_close_reasons.items(), key=lambda item: (-item[1], item[0]))),
         },
@@ -1832,7 +1919,7 @@ def _session_runtime_is_blocked(session: dict) -> bool:
     diagnostics = session.get("runtime_diagnostics")
     if not isinstance(diagnostics, dict):
         return False
-    if str(diagnostics.get("blocked_reason") or "").strip():
+    if str(normalize_scan_diagnostic(diagnostics).get("blocked_reason") or "").strip():
         return True
     return str(diagnostics.get("execution_decision") or "").strip().lower() == "blocked"
 
@@ -1843,15 +1930,17 @@ def _load_persisted_signal_markers(session: dict, *, limit: int = 500) -> tuple[
         return [], [], [], False
 
     cap = _coerce_marker_limit(limit)
+    live = session.get("compat_kind") == "deployed"
 
     try:
         with get_db() as conn:
+            results = results_table(conn, live=live)
             # Newest `cap` rows, replayed oldest-first below. An ascending LIMIT
             # returned the strategy's OLDEST history once it passed `cap` rows.
             rows = conn.execute(
-                """
+                f"""
                 SELECT id, ts, signal_type, matched, executed, price, match_reason, block_reason, metrics_json
-                FROM scanner_signal_results
+                FROM {results}
                 WHERE strategy_id = ?
                 ORDER BY ts DESC, id DESC
                 LIMIT ?
@@ -1879,8 +1968,10 @@ def _load_persisted_signal_markers(session: dict, *, limit: int = 500) -> tuple[
         direction = _signal_marker_direction(signal_type, metrics)
         executed = bool(row["executed"])
         matched = bool(row["matched"])
+        # Negative IDs in the live projection are final size refusals.
+        refusal = live and row["id"] < 0 and not executed
 
-        if matched and signal_type in {"entry", "exit"} and price is not None:
+        if matched and not refusal and signal_type in {"entry", "exit"} and price is not None:
             key = (signal_type, direction)
             if key in active_keys:
                 continue
@@ -1904,7 +1995,7 @@ def _load_persisted_signal_markers(session: dict, *, limit: int = 500) -> tuple[
         # A plain evaluation ("no_signal") or a pre-outcome placeholder is not a
         # refusal; only rows that name a real block reason become blocked markers.
         block_reason = str(row["block_reason"] or "").strip()
-        if not matched and price is not None and block_reason not in NOT_BLOCKS:
+        if (not matched or refusal) and price is not None and block_reason not in NOT_BLOCKS:
             blocked.append(
                 {
                     "timestamp": timestamp,
@@ -2099,7 +2190,7 @@ def get_paper_session_markers(
         pnl = trading_domain._coerce_optional_float(trade.get("pnl"))
         pnl_pct = trading_domain._coerce_optional_float(trade.get("pnl_pct"))
         direction = str(trade.get("side") or "long").strip().lower()
-        if entry_ts and entry_price is not None:
+        if entry_ts and entry_price is not None and trade.get("partial_of") is None:
             entries.append(
                 {
                     "timestamp": entry_ts,
@@ -2119,6 +2210,8 @@ def get_paper_session_markers(
                     "trade_id": trade_id,
                     "pnl": pnl,
                     "pnl_pct": pnl_pct,
+                    "net_pnl_usd": _measured_trade_pnl(trade),
+                    "measurement_status": trade.get("measurement_status", "unavailable"),
                     "is_open": False,
                     "direction": direction,
                     "marker_kind": "trade",
@@ -2697,7 +2790,7 @@ def _apply_paper_test_settings(conn: sqlite3.Connection, enabled: bool) -> dict:
 
     core._normalize_paper_flags(settings)
     settings["updated_at"] = _now()
-    core._save_settings_payload(settings)
+    core._save_settings_payload(settings, preserve_network=True)
     return settings
 
 

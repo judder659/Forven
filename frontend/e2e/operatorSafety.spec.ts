@@ -112,7 +112,7 @@ for (const width of [390, 1440]) {
 			await expect(dialog).toHaveCount(0);
 			await expect(button).toBeFocused();
 			expect(submits).toBe(0);
-			await page.getByTitle('Pause new entries and request exits for live positions in all wallets').click();
+			await button.click();
 			await expect(dialog).toContainText(/paper positions/i);
 			await dialog.getByRole('button', { name: /pause.*close/i }).click();
 			await expect.poll(() => submits).toBe(1);
@@ -179,6 +179,7 @@ test('changing a position cap requires exact cents, a second review and the orig
 		return r.fulfill({ json: { ok: true, strategy_id: 'S100', ceiling: body.ceiling_usd === null ? null : body } });
 	});
 	await page.goto('/risk?scope=live');
+	await page.getByRole('navigation', { name: 'Risk sections' }).getByText('Positions & Caps').click();
 	await page.getByRole('button', { name: 'Edit', exact: true }).click();
 	const dialog = page.getByRole('dialog', { name: 'Set a position cap' });
 	const input = dialog.getByLabel('Maximum position per asset (USD)');
@@ -201,4 +202,40 @@ test('changing a position cap requires exact cents, a second review and the orig
 	await expect(remove).toContainText(/may increase/i);
 	await remove.getByRole('button', { name: 'Cancel' }).click();
 	expect(changes).toHaveLength(1);
+});
+
+test('settings uses the same confirmed automation mode as the header', async ({ page }) => {
+	const options = { failed: true };
+	await shell(page, options);
+	const changes: unknown[] = [];
+	await page.route('**/api/system/mode', async route => {
+		if (route.request().method() === 'POST') {
+			changes.push(route.request().postDataJSON());
+			await route.fulfill({ status: 409, json: { detail: 'Autonomy changed. Review the current mode before switching.' } });
+		} else {
+			await route.fulfill({ json: { system_mode: 'manual', system_mode_at: '2026-01-01' } });
+		}
+	});
+	await page.goto('/settings#automation/automation-mode');
+	const card = page.getByTestId('system-mode-card');
+	const auto = card.getByRole('button', { name: /^Auto\b/i });
+	await expect(card).toBeVisible();
+	await expect(page.getByTestId('shell-stale')).toBeVisible();
+	await expect(auto).toBeDisabled();
+	await expect(card.getByText('Active', { exact: true })).toHaveCount(0);
+	options.failed = false;
+	await page.getByTestId('shell-stale').getByRole('button', { name: 'Retry' }).click();
+	await expect(card.getByRole('button', { name: /^Manual\b/i })).toHaveAttribute('aria-pressed', 'true');
+	await expect(card).toContainText(/stop checks/i);
+	await auto.click();
+	const dialog = page.getByRole('dialog', { name: 'Switch to Auto mode' });
+	await expect(dialog).toBeVisible();
+	await dialog.getByRole('button', { name: 'Cancel' }).click();
+	expect(changes).toEqual([]);
+	await auto.click();
+	await dialog.getByRole('button', { name: 'Switch to Auto' }).click();
+	await expect(dialog.getByRole('alert')).toContainText('Autonomy changed');
+	expect(changes).toEqual([{ mode: 'auto', reviewed: { system_mode: 'manual', system_mode_at: '2026-01-01' } }]);
+	await dialog.getByRole('button', { name: 'Done' }).click();
+	await expect(card.getByRole('button', { name: /^Manual\b/i })).toHaveAttribute('aria-pressed', 'true');
 });

@@ -23,16 +23,26 @@
 
 	$: body = item.body?.trim() === item.summary?.trim() ? null : item.body;
 	$: strategy = entryStrategy(item);
+	$: costStrategy = ['live_cost_held', 'probation_cost_held'].includes(item.event_type)
+		&& isStrategyId(item.metadata?.strategy_id) ? item.metadata.strategy_id : null;
 	// Mounted only on expansion. A settings check cannot clear a trading restriction.
 	$: check = strategy ? getExecutionCheck(strategy) : null;
 	$: newlyOver = item.event_type === 'execution_quality' && Array.isArray(item.metadata?.new)
 		? item.metadata.new.filter(isStrategyId) : [];
 </script>
 
-{#if body || item.delivery_error || strategy || newlyOver.length}
+{#if body || item.delivery_error || strategy || costStrategy || newlyOver.length || item.event_type === 'live_engine_review'}
 	<div class="mt-3 ml-5 border-l border-sc-line pl-4 space-y-2 text-[12px] text-sc-ink2">
 		{#if body}
 			<div class="whitespace-pre-wrap break-words">{body}</div>
+		{/if}
+		{#if item.event_type === 'live_engine_review'}
+			<a class="underline hover:text-sc-ink" href="/pipeline#live-engine-review">Review live engine replays in Operations</a>
+		{/if}
+		{#if costStrategy}
+			<a class="underline hover:text-sc-ink" href={`/lab/strategy/${encodeURIComponent(costStrategy)}#probation`}>
+				Review netted costs for {costStrategy}
+			</a>
 		{/if}
 		{#if strategy && check}
 			<a class="underline hover:text-sc-ink" href={`/lab/strategy/${encodeURIComponent(strategy)}#probation`}>

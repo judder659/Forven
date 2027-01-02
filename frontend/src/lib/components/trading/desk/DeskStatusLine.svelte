@@ -10,6 +10,7 @@
 	export let policy: boolean | null = null;
 	export let accountBlocked = false;
 	export let mode: DeskMode;
+	export let readOnly = false;
 	export let dashboard: ForvenDashboardResponse | null = null;
 	export let jobs: SchedulerJobSummary[] = [];
 	export let wsConnected = false;
@@ -38,7 +39,7 @@
 		<span class="inline-flex items-center gap-2">
 			<i class={dot(allowed === null ? 'idle' : allowed ? 'ok' : 'fail')}></i>
 			<b class="font-medium text-sc-ink">{allowed === null ? 'Status unavailable' : allowed ? 'Account checks passed' : 'Trading blocked'}</b>
-			{#if allowed === false}<span>{dashboard?.trading_allowed === false && dashboard.trading_reason || blocking.filter(g => g.clear === false).map(g => g.name).join(', ') || 'Check Risk for details'}</span>{/if}
+			{#if allowed === false}<span>{dashboard?.trading_allowed === false && dashboard.trading_reason || (readOnly ? 'Read only' : '') || blocking.filter(g => g.clear === false).map(g => g.name).join(', ') || 'Check Risk for details'}</span>{/if}
 		</span>
 		<span class="relative">
 			<button type="button" class="rounded-full border border-sc-line2 px-2.5 py-px text-[12px] text-sc-ink2 hover:border-sc-ink4 hover:text-sc-ink" aria-expanded={gatesOpen} on:click|stopPropagation={() => (gatesOpen = !gatesOpen)}>

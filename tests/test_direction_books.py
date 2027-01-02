@@ -228,6 +228,7 @@ class TestUnresolvableRouteAlerting:
         # into a pass that could have ghost-closed it).
         assert "T-UNRES-1" in (result.get("unresolvable_route_trade_ids") or [])
         assert result.get("unresolvable_route_reresolved_count") == 0
+        assert result["synced"] is False
         with get_db() as conn:
             row = conn.execute("SELECT status FROM trades WHERE id = 'T-UNRES-1'").fetchone()
         assert dict(row)["status"] == "OPEN"

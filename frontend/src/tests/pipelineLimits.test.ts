@@ -169,3 +169,13 @@ it('keeps stricter unsaved edits, disabled copying and the selected strict door'
 		probation: { slow_confirm_trades: 5, slow_confirm_days: 30 },
 	});
 });
+
+it('distinguishes the pool admission count from the retired probation ladder', async () => {
+	show(settings());
+	await tick();
+	read.mockResolvedValue({ shared_pool_active: true, admission_count: 37, in_paper: 10, in_probation: 0, waiting: 0 });
+	button('Preview current counts').click();
+	await vi.waitFor(() => expect(target.textContent).toContain('live admission register has 37 strategies'));
+	expect(target.textContent).not.toContain('Probation has');
+	expect(get(dirtyFields).size).toBe(0);
+});

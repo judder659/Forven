@@ -181,6 +181,37 @@ def test_mark_trade_failed_clears_unfilled_phantom(forven_db):
     assert _position_count("M-PHANTOM-1") == 0
 
 
+@pytest.mark.parametrize("outcome", ["no_write", "filled", "release_failed"])
+def test_mark_failed_requires_durable_confirmation(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    tid = "M-RACE-1"
+    _insert_open_trade(tid)
+    _insert_position(tid)
+    fail = scanner_mod._fail_unfilled_open_trade
+
+    def on_attempt(trade_id: str, reason: str) -> None:
+        if outcome == "filled":
+            with get_db() as conn:
+                conn.execute("UPDATE trades SET fill_entry_price=100 WHERE id=?", (trade_id,))
+            fail(trade_id, reason)
+
+    def release_failed(trade_id: str) -> None:
+        raise RuntimeError("release failed")
+
+    if outcome == "release_failed":
+        monkeypatch.setattr(scanner_mod, "release", release_failed)
+    else:
+        monkeypatch.setattr(scanner_mod, "_fail_unfilled_open_trade", on_attempt)
+    res = trading_domain.mark_trade_failed(tid, _ReasonBody())
+    assert not res["ok"]
+    assert _position_count(tid) == 1
+    if outcome == "release_failed":
+        assert "still reserved" in res["error"] and _trade_row(tid)["status"] == "FAILED"
+    else:
+        assert "reconcile" in res["error"] and _trade_row(tid)["status"] == "OPEN"
+
+
 def test_mark_trade_failed_refuses_filled_position(forven_db):
     _insert_open_trade("M-REAL-1")
     with get_db() as conn:
@@ -368,7 +399,7 @@ def test_reconcile_exchange_positions_flags_duplicate_sqlite_trades(forven_db, m
     monkeypatch.setattr(
         risk_mod,
         "_repair_position_protection",
-        lambda position, matched_trade, open_orders, price_map, testnet: (
+        lambda position, matched_trade, open_orders, price_map, testnet, expected_wallet=None: (
             {
                 "fully_protected": True,
                 "partially_protected": False,

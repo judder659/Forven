@@ -76,6 +76,11 @@ def data_jobs_summary():
     return data_ops.data_jobs_summary()
 
 
+@router.post("/api/data/jobs/clear-failed")
+def clear_failed_data_jobs(routine: bool | None = None):
+    return data_ops.clear_failed_data_jobs(routine=routine)
+
+
 @router.get("/api/data/jobs/{job_id}")
 def get_data_job(job_id: str):
     return data_ops.get_data_job(job_id)

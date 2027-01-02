@@ -57,3 +57,13 @@ trading sessions and risk controls remain in their dedicated views.
 
 Local account data, strategy databases, credentials, runtime artifacts and operator
 review reports are not part of the application source distribution.
+
+## Execution and research references
+
+- [Hyperliquid reporting receipts](EXCHANGE_RECEIPTS.md) covers historical backfills, the optional capture timer and reconciliation limits.
+- [Research missions and agent redesign](agent-research-implementation-plan.md) sets out the five phases, dependencies, operator demonstrations and rollout decisions.
+- [Discoveries pilot](agent-research/phase-3-pilot.md) covers comparing studies, [historical imports](agent-research/historical-import.md), flags, [version history and prior evidence](agent-research/prior-evidence.md) across roster changes.
+- [Paper portfolio walkthrough and Phase 3 verification](agent-research/phase-3-verification.md) covers measuring repeated gaps, creating a draft and checking a fresh week. [Agent guidance](agent-research/guidance.md) remains off.
+- [Phase 4 research pilot](agent-research/phase-4-pilot.md) walks through a bounded Assisted decision, the offline runner, Autonomous paper follow-up and stop controls.
+- [Phase 4 shadow coordination](agent-research/phase-4-shadow.md) covers local data blockers, persistent queue checks and optional five-minute replay on a disposable paper profile.
+- [Phase 0 audit](audits/phase-0/README.md), [development readiness](phase-0-implementation-plan.md) and [release readiness](agent-research/release-readiness.md) distinguish the evidence needed for an isolated paper pilot from qualification for distribution.

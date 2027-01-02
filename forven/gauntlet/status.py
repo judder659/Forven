@@ -5,7 +5,7 @@ import logging
 from typing import Any
 
 from forven.gauntlet.models import ROBUSTNESS_STEP_KEYS, STEP_TERMINAL_STATUSES
-from forven.gauntlet.settings import build_settings_snapshot, normalize_required_tests
+from forven.gauntlet.settings import required_steps, workflow_required_tests
 from forven.gauntlet.store import get_latest_workflow_for_strategy, get_workflow_detail
 from forven.transition_evidence import (
     VALIDATION_PENDING_STATUSES, is_errored_validation_row, result_object, validation_artifacts, validation_job_status,
@@ -254,30 +254,38 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
     if not strategy:
         return {"ok": False, "error": "strategy_not_found", "strategy_id": clean_strategy_id}
 
+    from forven.policy import assessment_config, load_pipeline_config
+
+    try:
+        current_policy = load_pipeline_config()
+        if not current_policy:
+            raise ValueError("policy unavailable")
+    except Exception:
+        log.warning("Cannot verify current paper policy for %s", clean_strategy_id, exc_info=True)
+        current_policy = {}
+    with assessment_config(current_policy):
+        return _assemble_status(clean_strategy_id, strategy, current_policy, dry_run=dry_run)
+
+
+def _assemble_status(
+    clean_strategy_id: str, strategy: dict[str, Any], current_policy: dict, *, dry_run: bool,
+) -> dict[str, Any]:
+    policy_available = bool(current_policy)
     workflow = get_latest_workflow_for_strategy(clean_strategy_id)
     detail = get_workflow_detail(workflow["id"], include_history=False) if workflow else {"workflow": None, "steps": []}
     workflow_row = detail.get("workflow")
     steps = [_step_payload(step) for step in detail.get("steps", [])]
     step_by_key = {str(step.get("step_key")): step for step in steps}
     current_params_hash = params_fingerprint(strategy.get("params"))
-    # Read current policy once for the score and its labels. The original workflow
-    # settings can predate an operator's edits. A missing floor does not imply a pass.
-    try:
-        from forven.policy import load_pipeline_config
-
-        current_policy = load_pipeline_config() or {}
-    except Exception:
-        current_policy = {}
-
     latest_results = _latest_robustness_results(clean_strategy_id, current_params_hash, policy=current_policy)
 
     settings_snapshot = _parse_json(workflow_row.get("settings_snapshot_json"), {}) if workflow_row else {}
     if not isinstance(settings_snapshot, dict) or not settings_snapshot:
-        settings_snapshot = build_settings_snapshot()
+        settings_snapshot = current_policy
     gauntlet_cfg = settings_snapshot.get("gauntlet") if isinstance(settings_snapshot.get("gauntlet"), dict) else {}
-    required_tests = normalize_required_tests(gauntlet_cfg.get("required_tests"))
-    if not required_tests:
-        required_tests = list(ROBUSTNESS_STEP_KEYS)
+    required_tests = required_steps(gauntlet_cfg)
+    if normalize_stage(strategy.get("stage")) in {"quick_screen", "gauntlet"}:
+        required_tests = workflow_required_tests(settings_snapshot, current_policy)
 
     tests: dict[str, dict[str, Any]] = {}
     passed_tests: set[str] = set()
@@ -373,11 +381,11 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
         # live-composite regression tests would silently stop exercising anything).
         from forven.robustness.engine import compute_composite_robustness_score
 
-        computed = compute_composite_robustness_score(strategy_id)
+        computed = compute_composite_robustness_score(clean_strategy_id)
         if computed is not None:
             composite = float(computed["score"])
     except Exception as exc:
-        log.debug("live composite computation failed for %s: %s", strategy_id, exc)
+        log.debug("live composite computation failed for %s: %s", clean_strategy_id, exc)
     if composite is None:
         # Only the historical ratio fields use a fraction. Modern points
         # (including a measured zero or one) already use a 0–100 scale.
@@ -411,12 +419,28 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
     try:
         from forven.gauntlet.deflated_sharpe import compute_strategy_dsr
 
-        deflated_sharpe = compute_strategy_dsr(clean_strategy_id, dry_run=dry_run, pipeline_config=current_policy)
+        if policy_available:
+            deflated_sharpe = compute_strategy_dsr(clean_strategy_id, dry_run=dry_run, pipeline_config=current_policy)
+        else:
+            from forven.brain import stage_is_param_locked
+
+            # A locked score was measured at promotion. Its value is still
+            # knowable without a current floor. Never rescore an unlocked row.
+            deflated_sharpe = None
+            if stage_is_param_locked(strategy.get("stage") or strategy.get("status")):
+                saved = compute_strategy_dsr(clean_strategy_id, dry_run=True, pipeline_config={})
+                if saved and saved.get("frozen_stamp") is True:
+                    deflated_sharpe = saved
     except Exception:
         deflated_sharpe = None
 
     ready_for_paper = False
     promotion_reason: str | None = None
+    checks = None
+    if not policy_available:
+        from forven.gauntlet import paper_evidence
+
+        checks = paper_evidence.evaluate(clean_strategy_id, {}, None, None, failure="policy_unavailable")
     pending_paper_approval_id = None
     review_retry = None
     recovery = None
@@ -431,20 +455,28 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
             recovery = operator_recovery(conn, clean_strategy_id)
     if normalize_stage(strategy.get("stage")) == "gauntlet":
         pending_paper_approval_id = strategy.get("pending_paper_approval_id")
-        try:
-            from forven.policy import evaluate_promotion
-
-            ready_for_paper, promotion_reason = evaluate_promotion(
-                clean_strategy_id,
-                "gauntlet",
-                "paper",
-                record_rejection=False,
-                dry_run=dry_run or operator_hold or pending_paper_approval_id is not None,
-            )
-        except Exception as exc:
+        if not policy_available:
             from forven.policy import GateRejection
 
-            promotion_reason = GateRejection(f"Promotion gate unavailable: {exc}", reason_code="verification_failure")
+            promotion_reason = GateRejection(
+                "Cannot read the current paper policy. Check settings and retry.", reason_code="verification_failure",
+            )
+        else:
+            try:
+                from forven.policy import evaluate_promotion
+
+                ready_for_paper, promotion_reason = evaluate_promotion(
+                    clean_strategy_id,
+                    "gauntlet",
+                    "paper",
+                    record_rejection=False,
+                    dry_run=dry_run or operator_hold or pending_paper_approval_id is not None,
+                )
+            except Exception as exc:
+                from forven.policy import GateRejection
+
+                promotion_reason = GateRejection(f"Promotion gate unavailable: {exc}", reason_code="verification_failure")
+            checks = getattr(promotion_reason, "paper_evidence", None)
         if pending_paper_approval_id is not None:
             from forven.policy import GateRejection
 
@@ -482,6 +514,10 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
                     "The workflow is checking the promotion gate.", reason_code="validation_in_flight",
                 )
 
+    if checks is None:
+        from forven.policy import paper_evidence_status
+
+        checks = paper_evidence_status(clean_strategy_id, current_policy)
     return sanitize_non_finite({
         "ok": True,
         "strategy_id": clean_strategy_id,
@@ -495,6 +531,9 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
         "min_robustness_score": min_robustness,
         "deflated_sharpe": deflated_sharpe,
         "deflated_sharpe_policy": _confidence_policy(current_policy),
+        "cost_coverage": checks.cost,
+        "portfolio_fit": checks.portfolio,
+        "paper_evidence": checks.receipt,
         "steps": steps,
         "tests": tests,
         "tests_completed": completed_tests,
@@ -506,7 +545,7 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
         "pending_paper_approval_id": pending_paper_approval_id,
         "paper_review_retry": review_retry,
         "operator_recovery": recovery,
-        "promotion_reason": promotion_reason,
+        "promotion_reason": str(promotion_reason) if promotion_reason is not None else None,
         "promotion_reason_code": getattr(promotion_reason, "reason_code", None),
         "validation_steps": list(getattr(promotion_reason, "validation_steps", ())),
     })

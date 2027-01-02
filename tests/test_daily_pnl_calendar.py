@@ -27,6 +27,9 @@ def _insert_trade(
     fees_pct: float | None = None,
     signal_data: dict | None = None,
 ) -> None:
+    # The grouping fixtures use measured, zero-cost paper fills.
+    if execution_type.startswith("paper") and fees_pct is None and signal_data is None:
+        fees_pct, signal_data = 0, {"funding_usd": 0}
     with get_db() as conn:
         conn.execute(
             """
@@ -140,6 +143,18 @@ def test_read_daily_pnl_respects_filters_and_net_costs(forven_db) -> None:
     assert drill["trades"][0]["id"] == "L1"
     assert drill["trades"][0]["net_pnl_usd"] == 85.0
     assert drill["trades"][0]["close_reason"] == "take_profit"
+
+
+def test_daily_pnl_trade_detail_prefers_executed_prices_on_both_legs(forven_db: object) -> None:
+    for trade in ("filled", "legacy"):
+        _insert_trade(trade, closed_at="2026-12-10T11:30:00+00:00")
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET exit_price=107, fill_entry_price=NULL WHERE id IN ('legacy','filled')")
+        conn.execute("UPDATE trades SET fill_entry_price=101, fill_exit_price=106 WHERE id='filled'")
+    rows = read_daily_pnl_trades("2026-12-10", execution_type="paper")["trades"]
+    assert {row["id"]: (row["entry_price"], row["exit_price"]) for row in rows} == {
+        "filled": (101.0, 106.0), "legacy": (100.0, 107.0),
+    }
 
 
 def test_read_daily_pnl_rejects_invalid_dates(forven_db) -> None:

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import AgentIcon from '$lib/components/agents/AgentIcon.svelte';
 	// Get data: a guided flow. What (a market, the research universe, a file) →
 	// the market's venue, timeframes, history and perp add-ons with a live
 	// estimate → review → start. Downloads run as jobs; you can leave the page.
@@ -43,6 +44,7 @@
 		buildDownloadItems,
 		DOWNLOAD_STREAMS,
 		historyText,
+		matchesEstimate,
 		parseGetDataQuery,
 		validateMarketDraft,
 		type GetDataPrefill,
@@ -51,7 +53,7 @@
 	} from '$lib/components/data-manager/wizard';
 	import { clock, createRequestGuard, jobsSummary, loading, settle, type Loadable } from '$lib/stores/dataManager';
 
-	const TIMEFRAMES = ['1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w'];
+	const TIMEFRAMES = ['1m', '5m', '15m', '30m', '1h', '2h', '4h', '6h', '8h', '12h', '1d', '1w'];
 	/** Deribit publishes implied volatility (DVOL) for these bases only. */
 	const IV_BASES = ['BTC', 'ETH'];
 	type Step = 'what' | 'market' | 'universe' | 'review' | 'started';
@@ -89,8 +91,9 @@
 	async function followStarted() {
 		const open = started.filter((job) => !LANDED.has(job.status));
 		if (!open.length) return;
-		const fresh = new Map((await Promise.all(open.map((job) => getJob(job.id).catch(() => job)))).map((job) => [job.id, job]));
-		started = started.map((job) => fresh.get(job.id) ?? job);
+		const { signal, current } = startedGuard.next();
+		const fresh = new Map((await Promise.all(open.map((job) => getJob(job.id, signal).catch(() => job)))).map((job) => [job.id, job]));
+		if (current()) started = started.map((job) => fresh.get(job.id) ?? job);
 	}
 	// Universe
 	let plan: Loadable<UniversePlanDiff> | null = null;
@@ -100,6 +103,10 @@
 	const searchGuard = createRequestGuard();
 	const targetGuard = createRequestGuard();
 	const estimateGuard = createRequestGuard();
+	const startedGuard = createRequestGuard();
+	let mounted = false;
+	let revision = 0;
+	let currentSearch: string | undefined;
 
 	// Deep links (the readiness "fix" buttons, a symbol with nothing stored)
 	// open the market step with the choice filled in.
@@ -107,10 +114,32 @@
 		// Warm the exchanges' market lists (the first listing check after a restart
 		// or an hour loads six of them, ~10 s) while the user is still choosing.
 		void getAcquireTargets('BTC-USDT').catch(() => undefined);
-		prefill = parseGetDataQuery($page.url.searchParams);
+		mounted = true;
+	});
+	$: if (mounted && currentSearch !== $page.url.search) {
+		currentSearch = $page.url.search;
+		openMarketLink(new URLSearchParams(currentSearch));
+	}
+
+	function openMarketLink(params: URLSearchParams) {
+		clearTimeout(searchTimer);
+		searchGuard.cancel();
+		targetGuard.cancel();
+		starting = seeding = false;
+		reset();
+		query = '';
+		candidate = candidates = targets = null;
+		venue = 'canonical';
+		timeframes = ['1h'];
+		historyMode = 'all';
+		recentAmount = 3;
+		recentUnit = 'years';
+		rangeStart = rangeEnd = '';
+		streams = ['funding', 'oi'];
+		prefill = parseGetDataQuery(params);
 		if (!prefill) return;
 		query = prefill.symbol;
-		if (prefill.timeframes.length) timeframes = prefill.timeframes;
+		if (prefill.timeframes.length) timeframes = prefill.timeframes.filter((tf) => TIMEFRAMES.includes(tf));
 		if (prefill.streams) streams = prefill.streams;
 		const h = prefill.history;
 		if (h?.mode === 'all') historyMode = 'all';
@@ -125,13 +154,15 @@
 		}
 		void goMarket();
 		void search(true);
-	});
+	}
 	onDestroy(() => {
+		revision += 1;
 		clearTimeout(searchTimer);
 		clearTimeout(estimateTimer);
 		searchGuard.cancel();
 		targetGuard.cancel();
 		estimateGuard.cancel();
+		startedGuard.cancel();
 	});
 
 	async function goMarket() {
@@ -140,12 +171,19 @@
 		searchInput?.focus();
 	}
 	async function goUniverse() {
+		const requested = revision;
 		step = 'universe';
 		plan = loading();
-		plan = await settle(getUniversePlanDiff());
+		const next = await settle(getUniversePlanDiff());
+		if (revision === requested && step === 'universe') plan = next;
 	}
 
 	function onQuery() {
+		searchGuard.cancel();
+		targetGuard.cancel();
+		candidate = null;
+		candidates = null;
+		targets = null;
 		clearTimeout(searchTimer);
 		searchTimer = setTimeout(() => search(false), 220);
 	}
@@ -173,9 +211,10 @@
 		if (!current()) return;
 		targets = result;
 		const listed = result.data?.filter((t) => t.listed) ?? [];
-		const linked = prefill?.symbol === next.symbol && prefill.venue ? listed.find((t) => t.venue === prefill?.venue) : undefined;
-		venue = linked?.venue ?? listed.find((t) => t.canonical)?.venue ?? listed[0]?.venue ?? 'canonical';
-		timeframes = timeframes.length ? timeframes : ['1h'];
+		const requested = prefill?.symbol === next.symbol ? prefill.venue : null;
+		venue = requested
+			? listed.find((t) => t.venue === requested)?.venue ?? ''
+			: listed.find((t) => t.canonical)?.venue ?? listed[0]?.venue ?? '';
 	}
 
 	$: target = targets?.data?.find((t) => t.venue === venue) ?? null;
@@ -190,15 +229,21 @@
 	) as HistoryChoice;
 	$: base = candidate?.base ?? candidate?.symbol.split('-')[0] ?? '';
 	$: addons = DOWNLOAD_STREAMS.filter((s) => s !== 'iv' || IV_BASES.includes(base));
+	$: allowsAddons = target?.market === 'perp' && target.destination === 'canonical';
+	$: linked = prefill?.symbol === candidate?.symbol ? prefill : null;
+	$: unavailableStreams = linked && target
+		? ($page.url.searchParams.get('streams') ?? '').split(',').map(s => s.trim())
+			.filter(s => s && (!allowsAddons || !addons.includes(s as DataStream)))
+		: [];
 	$: draft = {
 		symbol: candidate?.symbol ?? '',
 		venue,
 		timeframes,
 		history,
-		streams: target?.market === 'perp' ? streams.filter((s) => addons.includes(s)) : [],
+		streams: allowsAddons ? streams.filter((s) => addons.includes(s)) : [],
 	} satisfies MarketDraft;
-	$: errors = validateMarketDraft(draft, target, $clock);
-	$: items = errors.length ? [] : buildDownloadItems(draft, $clock);
+	$: errors = validateMarketDraft(draft, target);
+	$: items = errors.length ? [] : buildDownloadItems(draft);
 	$: storedFor = (tf: string) => candidate?.stored.find((s) => s.stream === 'ohlcv' && s.timeframe === tf && s.venue === venue);
 
 	// Estimate whenever the choice is complete.
@@ -207,14 +252,19 @@
 	$: if (step === 'market' && estimateKey !== estimatedKey) {
 		estimatedKey = estimateKey;
 		clearTimeout(estimateTimer);
-		if (!items.length) estimate = null;
-		else estimateTimer = setTimeout(runEstimate, 400);
+		estimateGuard.cancel();
+		estimate = null;
+		if (items.length) estimateTimer = setTimeout(runEstimate, 400);
 	}
 	async function runEstimate() {
 		const { signal, current } = estimateGuard.next();
-		estimate = estimate?.data ? { ...estimate, status: 'ready' } : loading();
-		const next = await settle(estimateDownloads(items, signal), estimate);
-		if (current()) estimate = next;
+		const requested = items;
+		estimate = loading();
+		const next = await settle(estimateDownloads(requested, signal));
+		if (!current()) return;
+		estimate = next.data && !matchesEstimate(requested, next.data)
+			? { ...next, data: null, status: 'error', error: 'The returned downloads differ from your choices. Request a new estimate.' }
+			: next;
 	}
 
 	function toggleTf(tf: string) {
@@ -225,10 +275,13 @@
 	}
 
 	async function start() {
+		if (step !== 'review' || !canStart || starting) return;
+		const submitted = revision;
 		starting = true;
 		const result = await runAction('Starting downloads', () => startDownloads(items), {
 			success: (r) => `Started ${plural(r.jobs.length, 'download')}. Progress is in Jobs.`,
 		});
+		if (submitted !== revision) return;
 		starting = false;
 		if (result) {
 			started = result.jobs;
@@ -237,10 +290,13 @@
 	}
 
 	async function seed() {
+		if (step !== 'universe' || seeding) return;
+		const submitted = revision;
 		seeding = true;
 		const result = await runAction('Starting the universe seed', () => seedUniverse(), {
 			success: (r) => (r.status === 'already_running' ? 'The universe seed is already running.' : 'Started the universe seed. Progress is in Jobs.'),
 		});
+		if (submitted !== revision) return;
 		seeding = false;
 		if (result) {
 			started = [result.job];
@@ -249,6 +305,11 @@
 	}
 
 	function reset() {
+		if (starting || seeding) return;
+		revision += 1;
+		clearTimeout(estimateTimer);
+		estimateGuard.cancel();
+		startedGuard.cancel();
 		step = 'what';
 		started = [];
 		estimate = null;
@@ -258,14 +319,14 @@
 	$: e = estimate?.data ?? null;
 	$: blocked = e?.estimates.filter((x) => x.blocked) ?? [];
 	$: warnings = e ? [...new Set([...e.warnings, ...e.estimates.flatMap((x) => x.warnings)])] : [];
-	$: canStart = !errors.length && !!e && blocked.length < items.length;
+	$: canStart = !errors.length && !!e && estimateKey === estimatedKey && !blocked.length && matchesEstimate(items, e);
 	const stepClass = (on: boolean, done: boolean) => `flex items-center gap-1.5 ${on ? 'text-sc-ink' : done ? 'text-sc-ink2' : 'text-sc-ink4'}`;
 </script>
 
 <svelte:head><title>Data · Get data | Forven</title></svelte:head>
 
-<div class="mx-auto max-w-5xl space-y-3 p-4 pb-24">
-	<div class="flex items-center justify-between gap-3">
+<div class="data-flow space-y-4" data-testid="data-get">
+	<div class="flex flex-wrap items-center justify-between gap-3">
 		<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Get data</h1>
 		<ol class="flex items-center gap-3 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em]" aria-label="Steps">
 			<li class={stepClass(step === 'what', step !== 'what')}><span class="font-mono">1</span> What</li>
@@ -277,17 +338,20 @@
 	</div>
 
 	{#if step === 'what'}
-		<div class="grid gap-2 md:grid-cols-3">
+		<div class="acquisition grid gap-4 md:grid-cols-3">
 			<button type="button" on:click={goMarket} class="rounded-md border border-sc-line bg-sc-panel p-4 text-left transition-colors hover:border-sc-ink">
-				<div class="text-[13px] font-bold text-sc-ink">A market</div>
+				<span class="source-icon"><AgentIcon name="tasks" size={20} /></span>
+				<div class="text-base font-semibold text-sc-ink">A market</div>
 				<p class="mt-1 text-[11px] leading-relaxed text-sc-ink2">One symbol, the timeframes and history you need, plus funding, open interest and basis for perps. Shows the size and time before anything starts.</p>
 			</button>
 			<button type="button" on:click={goUniverse} class="rounded-md border border-sc-line bg-sc-panel p-4 text-left transition-colors hover:border-sc-ink">
-				<div class="text-[13px] font-bold text-sc-ink">A research universe</div>
+				<span class="source-icon"><AgentIcon name="discoveries" size={20} /></span>
+				<div class="text-base font-semibold text-sc-ink">A research universe</div>
 				<p class="mt-1 text-[11px] leading-relaxed text-sc-ink2">The most liquid perps, kept current for research. See what the plan includes, what is missing, and bring it up to plan.</p>
 			</button>
 			<a href="{DM}/import" class="rounded-md border border-sc-line bg-sc-panel p-4 text-left transition-colors hover:border-sc-ink">
-				<div class="text-[13px] font-bold text-sc-ink">A file</div>
+				<span class="source-icon"><AgentIcon name="plus" size={20} /></span>
+				<div class="text-base font-semibold text-sc-ink">A file</div>
 				<p class="mt-1 text-[11px] leading-relaxed text-sc-ink2">Import candles from a CSV. You check the columns, time zone and timeframe, and see how it overlaps what is stored, before anything is written.</p>
 			</a>
 		</div>
@@ -296,7 +360,7 @@
 		<section class="rounded-md border border-sc-line bg-sc-panel" aria-labelledby="dm-universe">
 			<header class="flex items-center gap-2 border-b border-sc-line px-3 py-1.5">
 				<h2 id="dm-universe" class="text-[14px] font-semibold text-sc-ink">Research universe</h2>
-				<button type="button" on:click={reset} class="ml-auto text-[12px] text-sc-ink3 hover:text-sc-ink">← Back</button>
+				<button type="button" on:click={reset} disabled={seeding} class="ml-auto text-[12px] text-sc-ink3 hover:text-sc-ink disabled:opacity-40">← Back</button>
 			</header>
 			{#if plan}
 				<SectionState state={plan} what="The universe plan" endpoint="GET /api/data/universe/plan-diff" rows={4} on:retry={goUniverse}>
@@ -384,6 +448,9 @@
 					<!-- 2 Venue -->
 					<section class="rounded-md border border-sc-line bg-sc-panel" aria-labelledby="dm-get-venue">
 						<header class="border-b border-sc-line px-3 py-1.5"><h2 id="dm-get-venue" class="text-[14px] font-semibold text-sc-ink">Where from</h2></header>
+						{#if linked?.venue && !venue && targets?.status === 'ready'}
+							<p class="px-3 pt-2 text-[11px] text-amber-400" role="status">{linked.venue} is unavailable for this market. Choose a venue to continue.</p>
+						{/if}
 						{#if targets?.status === 'loading'}
 							<p class="px-3 pt-2 text-[11px] text-sc-ink3">Checking which exchanges list {candidate?.display_symbol ?? 'it'}… the first check in an hour loads each exchange's market list and can take a few seconds.</p>
 						{/if}
@@ -416,6 +483,9 @@
 						<div class="space-y-3 px-3 py-2.5">
 							<div>
 								<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Timeframes</div>
+								{#if linked?.timeframes.length && !timeframes.length && !TIMEFRAMES.includes(linked.timeframes[0])}
+									<p role="status" class="text-[11px] text-amber-400">The requested interval {linked.timeframes[0]} is unavailable. Choose a supported interval.</p>
+								{/if}
 								<div class="mt-1 flex flex-wrap gap-1" role="group" aria-label="Timeframes">
 									{#each TIMEFRAMES as tf}
 										{@const stored = storedFor(tf)}
@@ -453,7 +523,10 @@
 									{/if}
 								</div>
 							</fieldset>
-							{#if target?.market === 'perp'}
+							{#if unavailableStreams.length}
+								<p role="status" class="text-[11px] text-amber-400">This download excludes {unavailableStreams.join(', ')}. Only supported add-ons on research perpetual markets can be collected here.</p>
+							{/if}
+							{#if allowsAddons}
 								<div>
 									<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Perp add-ons</div>
 									<div class="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-[12px] text-sc-ink">
@@ -479,7 +552,8 @@
 						{:else if !estimate}
 							<p class="text-sc-ink3">Estimating…</p>
 						{:else if estimate.status === 'ready' && e}
-							<p class="text-sc-ink2">{candidate?.display_symbol} · {historyText(history)}</p>
+							<p class="text-sc-ink2">{candidate?.display_symbol} · {venue} · {historyText(history)}</p>
+							<p class="text-sc-ink2">{draft.streams.length ? 'Candles + ' + draft.streams.map(s => streamLabel(s)).join(', ') : 'Candles only'}</p>
 							<table class="w-full text-[10px]">
 								<thead><tr class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3"><th class="py-0.5 text-left font-normal">TF</th><th class="py-0.5 text-left font-normal">Stored</th><th class="py-0.5 text-right font-normal">New bars</th><th class="py-0.5 text-right font-normal">Size</th><th class="py-0.5 text-right font-normal">Time</th></tr></thead>
 								<tbody>
@@ -499,6 +573,7 @@
 								<div class="flex justify-between"><span class="text-sc-ink2">Total</span><span class="font-mono text-sc-ink">{formatBytes(e.total_bytes)} · about {formatDuration(e.total_seconds)}</span></div>
 								<div class="flex justify-between text-[10px]"><span class="text-sc-ink3">Disk free</span><span class="font-mono {e.total_bytes > e.disk_free_bytes * 0.5 ? 'text-amber-400' : 'text-sc-ink2'}">{formatBytes(e.disk_free_bytes)}</span></div>
 							</div>
+							{#if blocked.length}<p role="status" class="text-amber-400">Remove the blocked timeframes or change the venue to continue.</p>{/if}
 							{#each warnings as warning}<p class="text-amber-400">{warning}</p>{/each}
 							{#if target && target.destination === 'venue'}
 								<p class="text-[10px] text-sky-300/80">Stored as a separate {exchangeLabel(target.exchange)} series; the research series is not touched.</p>
@@ -512,9 +587,9 @@
 							<button type="button" class="terminal-button-primary w-full text-[12px]" disabled={!canStart} on:click={() => (step = 'review')}>Review →</button>
 						{:else}
 							<div class="flex gap-2">
-								<button type="button" class="terminal-button text-[12px]" on:click={() => (step = 'market')}>← Change</button>
+								<button type="button" class="terminal-button text-[12px]" disabled={starting} on:click={() => (step = 'market')}>← Change</button>
 								<button type="button" class="terminal-button-primary flex-1 text-[12px]" disabled={!canStart || starting} on:click={start}>
-									{starting ? 'Starting…' : `Start ${plural(items.length - blocked.length, 'download')}`}</button>
+									{starting ? 'Starting…' : `Start ${plural(items.length, 'download')}`}</button>
 							</div>
 							<p class="text-[10px] text-sc-ink3">Downloads run in the background as jobs. You can leave this page; the Jobs drawer shows progress.</p>
 						{/if}

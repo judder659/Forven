@@ -1,10 +1,36 @@
 # Requires PowerShell 5.1+
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+$startupTime = [DateTime]::UtcNow
 
 $script:RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 . (Join-Path $script:RepoRoot "scripts/launcher-services.ps1")
 if (-not (Test-LauncherServiceEnabled -Root $script:RepoRoot)) { exit 0 }
+
+# Desktop stop/restart verifies the checkout in the supervisor's process
+# command line. Older shortcuts used -File .\start_all.ps1. Hand off only
+# this direct invocation, before any locks or services, with its full path.
+if ($MyInvocation.InvocationName -ne '.' -and -not $MyInvocation.ScriptName -and -not $MyInvocation.Line) {
+    $commandLine = [Environment]::GetCommandLineArgs()
+    for ($i = 1; $i -lt $commandLine.Length - 1; $i++) {
+        if ($commandLine[$i] -ne '-File') { continue }
+        $entry = $commandLine[$i + 1]
+        if (-not [IO.Path]::IsPathRooted($entry) -and
+            $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($entry) -eq $PSCommandPath) {
+            $shell = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+            $commandLine[$i + 1] = $PSCommandPath
+            $forward = $commandLine[1..($commandLine.Length - 1)]
+            # The original shell has already loaded the user's profile.
+            if ($commandLine[1..$i] -notcontains '-NoProfile') { $forward = @('-NoProfile') + $forward }
+            # PowerShell 7 profiles can otherwise turn a child exit code into 1.
+            $PSNativeCommandUseErrorActionPreference = $false
+            & $shell @forward
+            exit $LASTEXITCODE
+        }
+        break
+    }
+}
+
 $script:WatchdogOwnerLockStream = $null
 $script:WatchdogOwnerName = $null
 $script:WatchdogOwnerAcquiredAt = $null
@@ -176,8 +202,14 @@ function Test-ModuleAvailable {
 }
 
 function Wait-ForHttp {
-    param([string]$Url,[string]$Label,[int]$Attempts = 90)
-    for ($i = 1; $i -le $Attempts; $i++) {
+    param([string]$Url,[string]$Label,[int]$TimeoutSeconds = 90,[object]$Process)
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $nextProgress = 30
+    while ($clock.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
+        if ($null -ne $Process -and $Process.HasExited) {
+            Write-WarnMessage "$Label exited during startup. Check the service log."
+            return $false
+        }
         try {
             $requestArgs = @{
                 Uri        = $Url
@@ -189,9 +221,16 @@ function Wait-ForHttp {
                 $requestArgs["UseBasicParsing"] = $true
             }
             $r = Invoke-WebRequest @requestArgs
-            Write-Info "$Label is healthy ($Url) status=$($r.StatusCode)"
+            Write-Info "$Label is responding ($Url) status=$($r.StatusCode)"
             return $true
-        } catch { Start-Sleep -Seconds 1 }
+        } catch {
+            $elapsed = [int]$clock.Elapsed.TotalSeconds
+            if ($Label -eq "Backend" -and $TimeoutSeconds -gt 90 -and $elapsed -ge $nextProgress) {
+                Write-Info "Waiting for backend startup (${elapsed}s elapsed). Check the backend log for database preparation progress."
+                $nextProgress = $elapsed + 30
+            }
+            Start-Sleep -Seconds 1
+        }
     }
     return $false
 }
@@ -332,14 +371,15 @@ function Install-BackendDeps {
 }
 
 function Ensure-FrontendDeps {
-    param([string]$Npm)
+    param([string]$Npm,[string]$Python)
     $frontend = Join-Path $script:RepoRoot "frontend"
     if (-not (Test-Path $frontend)) { Throw-StartAllError "Frontend directory missing: $frontend" }
     if (-not (Test-Path (Join-Path $frontend "node_modules"))) {
         Push-Location $frontend
-        try { Invoke-Checked -FilePath $Npm -CommandArgs @("install") }
+        try { Invoke-Checked -FilePath $Npm -CommandArgs @("ci","--engine-strict","--no-audit","--no-fund") }
         finally { Pop-Location }
     }
+    Invoke-Checked -FilePath $Python -CommandArgs @("-m","forven.frontend_deps","verify")
 }
 
 function Start-LoggedProcess {
@@ -636,6 +676,7 @@ function Write-StartupSummary {
 }
 
 function Start-BackendService {
+    param([int]$StartupTimeout = 90)
     Stop-PortListeners -Port $backendPort | Out-Null
     Write-Info "Starting backend on ${backendHost}:$backendPort ..."
     # LOOP-1: launch via the module entry so the serve loop is a SelectorEventLoop
@@ -644,7 +685,7 @@ function Start-BackendService {
     # same precedence as $backendHost above).
     $proc = Start-LoggedProcess -FilePath $python -CommandArgs @("-m","forven.api","--port",$backendPort.ToString()) `
         -WorkingDirectory $script:RepoRoot -StdOutPath $backendLog -StdErrPath $backendErr
-    if (-not (Wait-ForHttp -Url $backendHealth -Label "Backend")) {
+    if (-not (Wait-ForHttp -Url $backendHealth -Label "Backend" -TimeoutSeconds $StartupTimeout -Process $proc)) {
         Stop-StartedProcessIfRunning -Process $proc
         Throw-StartAllError "Backend failed health check. See $backendErr."
     }
@@ -655,6 +696,7 @@ function Start-BackendService {
 }
 
 function Start-FrontendService {
+    param([switch]$VerifyProxy)
     Stop-PortListeners -Port $frontendPort | Out-Null
     Write-Info "Starting frontend on port $frontendPort ..."
     # Preserve optimized chunks across ordinary restarts so existing browser tabs
@@ -666,9 +708,13 @@ function Start-FrontendService {
     $vite = Join-Path $script:RepoRoot 'frontend/node_modules/vite/bin/vite.js'
     $proc = Start-LoggedProcess -FilePath $node -CommandArgs @(('"'+$vite+'"'),"dev","--config","vite.config.ts","--host",$frontendHost,"--port",$frontendPort.ToString(),"--strictPort") `
         -WorkingDirectory (Join-Path $script:RepoRoot "frontend") -StdOutPath $frontendLog -StdErrPath $frontendErr
-    if (-not (Wait-ForHttp -Url $frontendRoot -Label "Frontend")) {
+    if (-not (Wait-ForHttp -Url $frontendRoot -Label "Frontend" -Process $proc)) {
         Stop-StartedProcessIfRunning -Process $proc
         Throw-StartAllError "Frontend failed health check. See $frontendErr."
+    }
+    if ($VerifyProxy -and -not (Wait-ForHttp -Url $frontendHealth -Label "Frontend API proxy" -Process $proc)) {
+        Stop-StartedProcessIfRunning -Process $proc
+        Throw-StartAllError "Frontend cannot reach the backend through its API proxy. See $frontendErr."
     }
     $listeners = @(Get-ListeningProcessIds -Port $frontendPort)
     if (-not $listeners.Count) { Throw-StartAllError "The frontend listener disappeared during startup. Check the service log." }
@@ -687,12 +733,13 @@ function Ensure-BackendService {
     }
 
     $action = if ($listenerPids.Count -gt 0) { "restarted" } else { "started" }
-    $proc = Start-BackendService
+    $proc = Start-BackendService -StartupTimeout $script:ForvenStartupGraceSeconds
     Add-StartupSummary -Service "backend" -Action $action -Details "pid=$($proc.Id)"
     return $proc
 }
 
 function Ensure-FrontendService {
+    param([switch]$VerifyProxy)
     $listenerPids = @(Get-ListeningProcessIds -Port $frontendPort)
     Assert-LauncherProcessIds -Root $script:RepoRoot -Roles @('frontend') -ProcessIds $listenerPids
     $healthy = Test-HttpHealthy -Url $frontendRoot
@@ -703,7 +750,7 @@ function Ensure-FrontendService {
     }
 
     $action = if ($listenerPids.Count -gt 0) { "restarted" } else { "started" }
-    $proc = Start-FrontendService
+    $proc = Start-FrontendService -VerifyProxy:$VerifyProxy
     Add-StartupSummary -Service "frontend" -Action $action -Details "pid=$($proc.Id)"
     return $proc
 }
@@ -916,8 +963,19 @@ $daemonErr = Join-Path $logRoot "forven_daemon.err.log"
 
 $env:PYTHONPATH = if ([string]::IsNullOrWhiteSpace($env:PYTHONPATH)) { $script:RepoRoot } else { "$script:RepoRoot;$($env:PYTHONPATH)" }
 
-$npm = Get-NpmCommand
 $python = [string](Ensure-Venv | Select-Object -Last 1)
+$restartSentinel = Join-Path $localTemp 'restart.request'
+$startupRestartRequest = $null
+if (Test-Path -LiteralPath $restartSentinel -PathType Leaf) {
+    try {
+        $epoch = [DateTime]::new(1970, 1, 1)
+        $startupNanoseconds = ($startupTime.Ticks - $epoch.Ticks) * 100L
+        $observedRequest = & $python -m forven.launcher_restart observe $restartSentinel $startupNanoseconds
+        if ($LASTEXITCODE -eq 0) { $startupRestartRequest = [string]$observedRequest }
+    } catch {
+        Write-WarnMessage "Could not inspect the restart request from before startup: $($_.Exception.Message)"
+    }
+}
 # Dependency completeness is driven by pyproject (the single source of truth) via
 # the preflight module, NOT a hand-maintained import probe that silently drifts:
 # the old 4-module check missed every lazily-imported dep (feedparser, trafilatura,
@@ -937,8 +995,12 @@ $backendHost = $env:FORVEN_BIND_HOST
 $frontendHost = $backendHost
 $backendHealth = "http://${probeHost}:$backendPort/api/health"
 $frontendRoot = "http://${probeHost}:$frontendPort/"
+$frontendHealth = "http://${probeHost}:$frontendPort/api/health"
 Assert-LauncherApiConfiguration -Python $python
-Ensure-FrontendDeps -Npm $npm
+if (Test-LauncherServiceEnabled -Root $script:RepoRoot -Service frontend) {
+    $npm = Get-NpmCommand
+    Ensure-FrontendDeps -Npm $npm -Python $python
+}
 
 $backendProc = $null
 $frontendProc = $null
@@ -1024,6 +1086,7 @@ try {
 
     # Claim the supervisor first. A second launcher that only reports an
     # existing owner must not migrate the database underneath that service.
+    Write-Info "Preparing the database before starting services. A pre-upgrade backup can take several minutes."
     Initialize-LauncherDatabase -Python $python
     Invoke-Checked -FilePath $python -CommandArgs @("-c","from forven.bot import seed_default_agents; seed_default_agents()")
 
@@ -1033,8 +1096,18 @@ try {
     $labWorkerProc = Ensure-LabWorkerService
     $botProc = Ensure-BotService
     $daemonProc = Ensure-DaemonService
-    $frontendProc = if (Test-LauncherServiceEnabled -Root $script:RepoRoot -Service frontend) { Ensure-FrontendService } else { $null }
+    $frontendProc = if (Test-LauncherServiceEnabled -Root $script:RepoRoot -Service frontend) {
+        Ensure-FrontendService -VerifyProxy:($null -ne $backendProc)
+    } else { $null }
 
+    if ($startupRestartRequest -and $null -ne $backendProc) {
+        try {
+            & $python -m forven.launcher_restart complete $restartSentinel $startupRestartRequest
+            if ($LASTEXITCODE -ne 0) { throw "Check the launcher log for the request status." }
+        } catch {
+            Write-WarnMessage "Could not reconcile the restart request from before startup: $($_.Exception.Message)"
+        }
+    }
     Write-Info "Ready:"
     Write-Info "  Frontend: http://${probeHost}:$frontendPort"
     Write-Info "  Backend:  http://${probeHost}:$backendPort"
@@ -1175,7 +1248,6 @@ try {
         # checkout and drops this sentinel. Bounce the backend so it reloads the
         # pulled code, then clear the sentinel. (The frontend is served by Vite,
         # which hot-reloads source changes on its own.)
-        $restartSentinel = Join-Path $script:RepoRoot ".tmp\restart.request"
         if ((Test-Path $restartSentinel) -and (Test-LauncherServiceEnabled -Root $script:RepoRoot -Service backend)) {
             try {
                 Remove-Item -Force $restartSentinel -ErrorAction Stop
@@ -1207,14 +1279,15 @@ try {
                 Write-Info "Restarting backend with verified dependencies..."
                 Stop-StartedProcessIfRunning -Process $backendProc
                 Stop-PortListeners -Port $backendPort | Out-Null
+                Write-Info "Preparing the database before starting the replacement backend."
                 Initialize-LauncherDatabase -Python $python
-                $backendProc = Start-BackendService
+                $backendProc = Start-BackendService -StartupTimeout $script:ForvenStartupGraceSeconds
                 $script:ServiceState["backend"].lastRestart = [DateTime]::Now
                 $script:ServiceState["backend"].unhealthyChecks = 0
                 if ($null -ne $backendProc) {
                     Write-Info "Backend restarted (self-update) as PID $($backendProc.Id)"
                 } else {
-                    Write-Info "Backend healthy after self-update restart."
+                    Write-Info "Backend responding after self-update restart."
                 }
             } catch {
                 Write-WarnMessage "Self-update restart failed: $($_.Exception.Message)"
@@ -1254,13 +1327,17 @@ try {
                     }
                     Write-WarnMessage "Backend unhealthy ($backendReason) - restarting..."
                     try {
+                        & $python -m forven.preflight
+                        if ($LASTEXITCODE -ne 0) {
+                            throw "Python dependencies require maintenance. See docs/UPGRADE.md."
+                        }
                         $backendProc = Start-BackendService
                         $script:ServiceState["backend"].lastRestart = [DateTime]::Now
                         $script:ServiceState["backend"].unhealthyChecks = 0
                         if ($null -ne $backendProc) {
                             Write-Info "Backend restarted as PID $($backendProc.Id)"
                         } else {
-                            Write-Info "Backend service is healthy after restart request."
+                            Write-Info "Backend service is responding after restart request."
                         }
                     } catch {
                         Write-WarnMessage "Backend restart failed: $($_.Exception.Message)"

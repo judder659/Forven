@@ -186,6 +186,95 @@ def test_live_stage_is_standing_not_blocked(forven_db):
     assert s["next_transition"]["trigger"]
 
 
+def test_graduation_reason_does_not_repeat_the_breadth_label() -> None:
+    from forven.pipeline_explain import _graduation_blockers
+
+    detail = "Breadth test pending: the rule changed since it ran"
+    check = {"key": "breadth", "label": "Breadth test", "detail": detail}
+    blocker, = _graduation_blockers({"graduation": {"failing": [check]}})
+    assert blocker["reason"] == detail
+    assert blocker["code"] == "breadth_check"
+
+
+def test_pool_account_hold_does_not_restore_historical_probation(forven_db: Path) -> None:
+    from forven import probation
+    from forven.db import kv_set
+    from forven.portfolio import pool_access
+
+    with get_db() as conn:
+        _insert_strategy(conn, "s-live", "live_graduated")
+        conn.execute("INSERT INTO strategy_probation (strategy_id, state, size_pct) VALUES ('s-live', 'active', 25)")
+    kv_set("forven:settings", {"live_allocator": "pool"})
+    kv_set(pool_access.APPROVALS, {"s-live": {"kind": "retained", "scope": "old", "proof": "receipt", "size_pct": 100}})
+
+    for card in (explain_strategy("s-live")["strategy"], explain_pipeline()["strategies"][0]):
+        assert card["pipeline_stage"] == "live_graduated"
+        assert "probation" not in card["evidence"]
+        assert "account_unverified" in card["evidence"]["live_entry_block"]
+        assert [b["code"] for b in card["blockers"]] == ["live_entries_blocked"]
+        assert card["comparisons"] == []
+        assert card["next_action"]["key"] == "review_probation"
+        assert not card["promotable"]
+    fleet = explain_pipeline(stage="probation")
+    assert fleet["strategies"] == []
+    occupancy = fleet["gates"]["paper_pool"]
+    assert occupancy["shared_pool_active"] is True
+    assert occupancy["in_probation"] == 0 and occupancy["admission_count"] == 1
+    assert probation.stage_badges() == {}
+    assert probation.get_record("s-live")["size_pct"] == 25
+
+
+@pytest.mark.parametrize("state", ["paused", "demoting"])
+def test_pool_holds_keep_their_state_without_an_unverified_size(forven_db: Path, state: str) -> None:
+    from forven import probation
+    from forven.db import kv_set
+
+    kv_set("forven:settings", {"live_allocator": "pool"})
+    with get_db() as conn:
+        _insert_strategy(conn, "s-live", "live_graduated")
+        conn.execute("INSERT INTO strategy_probation (strategy_id, state, size_pct) VALUES ('s-live', ?, 25)", (state,))
+    card = explain_pipeline(stage="probation")["strategies"][0]
+    assert card["evidence"]["live_entry_block"]
+    assert card["evidence"]["probation"] == {"state": state, "size_pct": None, "shared_pool_active": True}
+    assert probation.stage_badges()["s-live"] == {"state": state, "size_pct": None}
+    assert not card["promotable"]
+
+
+def test_pool_trial_reports_recorded_cycles_without_legacy_graduation(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven import probation
+    from forven.db import kv_set
+    from forven.portfolio import pool_access
+
+    kv_set("forven:settings", {"live_allocator": "pool"})
+    kv_set("daemon_state", {"exchange_account": {
+        "network": "testnet", "account_scope": "example", "exposure_verified": True,
+    }})
+    with get_db() as conn:
+        _insert_strategy(conn, "s-live", "live_graduated")
+        conn.execute("INSERT INTO strategy_probation (strategy_id, state, size_pct) VALUES ('s-live', 'active', 25)")
+        scope = pool_access.account(conn)
+    at = _iso_days_ago(3)
+    kv_set(pool_access.APPROVALS, {"s-live": {
+        "kind": "trial", "scope": scope, "proof": "receipt", "stage_at": at, "size_pct": 50,
+    }})
+    kv_set(pool_access.TRIALS, {"s-live": {
+        "state": "pending_trial", "entered_at": at, "tier_pct": 50, "completed_cycles": 1, "required_cycles": 3,
+    }})
+    monkeypatch.setattr(probation, "entry_permission", lambda *args, **kwargs: (None, 0.5, None))
+    card = explain_pipeline(stage="probation")["strategies"][0]
+    assert card["pipeline_stage"] == "probation"
+    trial = card["evidence"]["probation"]
+    assert trial["size_pct"] == 50
+    assert (trial["completed_cycles"], trial["required_cycles"]) == (1, 3)
+    assert "graduation" not in trial
+    assert card["promotable"] is False
+    assert card["comparisons"] == []
+    assert "first live" in card["next_transition"]["trigger"].lower()
+    assert probation.stage_badges()["s-live"]["size_pct"] == 50
+
+
 def test_fleet_explain_covers_active_stages_and_skips_terminal(forven_db):
     with get_db() as conn:
         _insert_strategy(conn, "s-1", "quick_screen")
@@ -312,12 +401,11 @@ def test_dry_run_reaches_the_dsr_gate_inside_the_gauntlet_evaluator(forven_db, m
     )
     assert seen == [True], f"dry_run did not reach the gauntlet gate: {seen}"
 
-    # Leg 2 (source): and the gate must hand it to compute_strategy_dsr. Asserted
-    # on the source because the DSR block sits behind the full gauntlet gate —
-    # every prior check has to pass to reach it, so a fixture light enough to be
-    # readable never gets there and the assertion silently proves nothing. That
-    # exact failure is what let this second write survive the first fix.
-    src = inspect.getsource(real_gate)
+    # Check both links in the handoff. test_paper_evidence.py also executes the
+    # branches with a verified confirmation and observes the actual calls.
+    assert "_grade_paper_confirmation(" in inspect.getsource(real_gate)
+    assert "dry_run=dry_run" in inspect.getsource(real_gate)
+    src = inspect.getsource(policy_mod._grade_paper_confirmation)
     assert "compute_strategy_dsr(strategy_id, with_reason=True, dry_run=dry_run)" in src, (
         "the gauntlet gate's DSR call dropped dry_run — it writes "
         "strategies.deflated_sharpe, so a status read would mutate again"

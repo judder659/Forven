@@ -71,7 +71,7 @@ export function orderLimits(risk: ForvenRiskStatus | null) {
 	const openRiskLimit = budget?.total_open_risk_limit_usd;
 	const positive = (value: unknown): value is number =>
 		typeof value === 'number' && Number.isFinite(value) && value > 0;
-	if (!positive(perTradeRiskPct) || !positive(orderNotionalPct) || !positive(openRiskLimit)
+	if (budget?.available === false || !positive(perTradeRiskPct) || !positive(orderNotionalPct) || !positive(openRiskLimit)
 		|| !positive(risk?.limits?.daily_loss_limit) || !positive(risk?.limits?.max_drawdown)
 		|| typeof openRiskUsed !== 'number' || !Number.isFinite(openRiskUsed) || openRiskUsed < 0
 		|| budget?.equity_available !== true) return undefined;

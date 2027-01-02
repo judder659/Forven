@@ -11,20 +11,6 @@ from pathlib import Path
 # variant used briefly during the rename.
 _LEGACY_HOME_NAMES = (".juddex", ".judex")
 
-# DB files were renamed during the Juddex -> Forven rename. When merging from a
-# legacy home we map the old filename to its canonical name so the migrated
-# data is actually picked up by the app.
-_LEGACY_FILE_RENAMES = {
-    "juddex.db": "forven.db",
-    "juddex.db-journal": "forven.db-journal",
-    "juddex.db-wal": "forven.db-wal",
-    "juddex.db-shm": "forven.db-shm",
-    "juddex_lab.db": "forven_lab.db",
-    "juddex_lab.db-journal": "forven_lab.db-journal",
-    "juddex_lab.db-wal": "forven_lab.db-wal",
-    "juddex_lab.db-shm": "forven_lab.db-shm",
-}
-
 
 def _legacy_homes() -> list[Path]:
     home = Path.home()
@@ -32,85 +18,46 @@ def _legacy_homes() -> list[Path]:
 
 
 # Core paths
+def configured_home(value: str) -> Path:
+    """Use the same directory for the database, packaged data, settings and logs."""
+    requested = Path(value).expanduser()
+    return Path.home() / ".forven" if requested in _legacy_homes() else requested
+
+
 def _resolve_forven_home() -> Path:
     """Resolve the canonical Forven home path."""
-    env_home = os.environ.get("FORVEN_HOME")
     default_home = Path.home() / ".forven"
-    legacy_homes = _legacy_homes()
+    env_home = os.environ.get("FORVEN_HOME")
+    requested_home = configured_home(env_home) if env_home else default_home
 
-    def _merge_all_legacy(canonical: Path) -> None:
-        for legacy_home in legacy_homes:
-            if not legacy_home.exists():
-                continue
-            if not canonical.exists():
-                _migrate_legacy_home_if_needed(legacy_home, canonical)
-            else:
-                _merge_legacy_tree(legacy_home, canonical)
+    from forven.migration.juddex_to_forven import check_legacy_keys, merge_legacy_files, restore_legacy_databases
 
-    if env_home:
-        requested_home = Path(env_home).expanduser()
-        if requested_home in legacy_homes:
-            # Keep legacy writes/reads backward-compatible, but migrate into
-            # the canonical `.forven` home so the app settles on one canonical home.
-            _merge_all_legacy(default_home)
-            return default_home
+    # An earlier CLI could move the old folder without renaming juddex.db.
+    # Recover local filenames first. Only the default may import another home.
+    restore_legacy_databases(requested_home, requested_home)
+    if requested_home != default_home:
         return requested_home
-
-    # Always keep the canonical home as ~/.forven, but merge legacy home
-    # contents on first run so older state/data is preserved.
-    _merge_all_legacy(default_home)
-
-    return default_home
-
-
-def _migrate_legacy_home_if_needed(legacy_home: Path, canonical_home: Path):
-    """Migrate old state from a legacy home into `~/.forven` when missing."""
-    try:
-        if not legacy_home.exists():
-            return
-        canonical_home = Path(canonical_home)
-        # Always go through the merge path so filename renames (e.g.
-        # juddex.db -> forven.db) are applied even on a fresh canonical home.
-        canonical_home.mkdir(parents=True, exist_ok=True)
-        _merge_legacy_tree(legacy_home, canonical_home)
-
-        # If we found legacy state, keep a tiny marker so support tooling can
-        # tell that migration was applied. No behavior currently depends on this
-        # file, but it helps for troubleshooting.
-        marker = canonical_home / ".merged_legacy_marker"
-        marker.write_text(f"merged-from-legacy: {legacy_home.name}\n")
-    except Exception:
-        # Migration is best-effort; never fail process startup because of this.
-        pass
-
-
-def _merge_legacy_tree(source_root: Path, destination_root: Path):
-    """Merge source directory into destination, preferring existing destination files.
-
-    Applies `_LEGACY_FILE_RENAMES` at the top level so pre-rename DB files land
-    under their canonical Forven names.
-    """
-    if not source_root.exists():
-        return
-
-    destination_root.mkdir(parents=True, exist_ok=True)
-
-    for source_path in sorted(source_root.iterdir()):
-        dest_name = _LEGACY_FILE_RENAMES.get(source_path.name, source_path.name)
-        destination_path = destination_root / dest_name
-        if source_path.is_dir():
-            if not destination_path.exists():
-                shutil.copytree(source_path, destination_path)
-            else:
-                _merge_legacy_tree(source_path, destination_path)
+    main = default_home / "forven.db"
+    for source in _legacy_homes():
+        # A complete existing profile owns its own settings and encryption
+        # keys. Do not resurrect retired files on each subsequent startup.
+        if main.exists() and main.stat().st_size:
+            break
+        if not source.is_dir() or source.is_symlink():
             continue
-
-        if not destination_path.exists():
-            try:
-                destination_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source_path, destination_path)
-            except Exception:
-                pass
+        if main.exists():
+            if any(db.is_file() and db.stat().st_size for db in (source / "forven.db", source / "juddex.db")):
+                raise RuntimeError(
+                    f"forven.db is empty but {source.name} contains data. Back up both profiles and restore the correct database."
+                )
+            continue
+        fresh = not default_home.exists()
+        check_legacy_keys(source, default_home)
+        merge_legacy_files(source, default_home)
+        restore_legacy_databases(source, default_home)
+        if fresh:
+            (default_home / ".merged_legacy_marker").write_text(f"merged-from-legacy: {source.name}\n")
+    return default_home
 
 
 FORVEN_HOME = _resolve_forven_home()
@@ -123,7 +70,11 @@ FORVEN_LAB_DB = FORVEN_HOME / "forven_lab.db"
 AUTH_FILE = FORVEN_HOME / "auth.json"
 CONFIG_FILE = FORVEN_HOME / "config.json"
 WORKSPACE_DIR = FORVEN_HOME / "workspace"
-LEGACY_WORKSPACE_DIR = LEGACY_FORVEN_HOME / "workspace"
+# Only the default profile owns the old workspace. A custom home must never
+# read a longer role from it, mirror writes to it or clear it during a reset.
+LEGACY_WORKSPACE_DIR = (
+    LEGACY_FORVEN_HOME / "workspace" if FORVEN_HOME == Path.home() / ".forven" else WORKSPACE_DIR
+)
 
 # OpenClaw paths (for migration)
 OPENCLAW_HOME = Path.home() / ".openclaw"
@@ -210,7 +161,7 @@ def get_execution_mode() -> str:
     """Get execution mode: 'paper' or 'live'.
 
     Paper mode records trades in SQLite only.
-    Live mode also sends orders to HyperLiquid via the execution-trader agent.
+    In live mode the execution kernel handles HyperLiquid orders.
 
     In beta builds this function ALWAYS returns 'paper' regardless of config
     or env, to keep testers off live trading no matter what got written to
@@ -257,12 +208,10 @@ def propr_enabled() -> bool:
     Deliberately NOT in the settings manifest or the Settings UI — like the
     FORVEN_ALLOW_MAINNET guard, an operator must already know this exists to
     turn it on: set FORVEN_PROPR_ENABLED=1 in the environment, or hand-write
-    "propr_enabled": true into config.json. The flag controls VISIBILITY only
-    (the Propr nav page + /api/propr routes); OPENING a Propr position
-    additionally requires FORVEN_ALLOW_PROPR_LIVE=1 (see forven.exchange.propr —
-    Propr has no testnet, every entry is real challenge-account money). Closes,
-    protective legs and cancels need only this flag: refusing an exit strands a
-    live position rather than protecting it (PROPR-PERM-2).
+    "propr_enabled": true into config.json. This enables the Propr page,
+    operator routes and mirror job. For each new entry the exchange adapter
+    requires a freshly verified paper account or explicit live permission.
+    Exits, protective orders and cancellations use a separate reduce-only lane.
 
     Beta builds are unconditionally OFF, same reasoning as the paper lock in
     get_execution_mode: a packaged-build tester must not be able to reach a
@@ -401,7 +350,7 @@ def get_regime_gate_mode() -> str:
 
 
 def _parse_regime_csv(raw: object) -> set[str] | None:
-    from forven.regime import normalize_regime_label
+    from forven.regime_labels import normalize_regime_label
 
     if raw is None:
         return None
@@ -545,7 +494,7 @@ def ensure_state_dir_bootstrapped() -> None:
     source = Path(default_env)
     if not source.is_file():
         return
-    home = Path(home_env)
+    home = configured_home(home_env)
     home.mkdir(parents=True, exist_ok=True)
     target = home / ".env"
     if target.exists():
@@ -579,7 +528,7 @@ def ensure_seed_data_bootstrapped() -> int:
 
     from forven.sample_data import seed_if_absent
 
-    target_root = Path(home_env) / "data" / "ohlcv"
+    target_root = configured_home(home_env) / "data" / "ohlcv"
     override = os.environ.get("FORVEN_DATA_DIR", "").strip()
     if override and Path(override).expanduser().resolve() != target_root.resolve():
         # An explicit external library must never be populated on startup.

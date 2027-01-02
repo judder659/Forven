@@ -660,12 +660,20 @@ def mirror_env(forven_db, monkeypatch):
     def fake_market_order(asset, side, size, **kwargs):
         calls["orders"].append({"asset": asset, "side": side, "size": size, **kwargs})
         oid = f"oid-e{len(calls['orders'])}"
-        return {"entry_order_id": oid, "stop_order_id": "oid-s",
+        stop_oid = f"oid-s{len(calls['orders'])}"
+        return {"entry_order_id": oid, "stop_order_id": stop_oid,
                 "entry_price": 50_005.0, "filled_size": size,
-                "order_ids": {"entry": oid, "stop": "oid-s"}}
+                "order_ids": {"entry": oid, "stop": stop_oid}}
 
     def read_order(oid: str) -> dict | None:
         for n, order in enumerate(calls["orders"], 1):
+            if oid == f"oid-s{n}":
+                return {
+                    "orderId": oid, "accountId": "mirror-account", "base": order["asset"],
+                    "side": "sell" if order["side"] == "buy" else "buy", "status": "open",
+                    "reduceOnly": True, "type": "stop_market", "quantity": order["size"],
+                    "cumulativeQuantity": 0,
+                }
             if oid == f"oid-e{n}":
                 return {
                     "orderId": oid, "accountId": "mirror-account", "base": order["asset"],
@@ -677,7 +685,7 @@ def mirror_env(forven_db, monkeypatch):
 
     def fake_close(asset, size, side, **kwargs):
         calls["closes"].append({"asset": asset, "size": size, "side": side})
-        return {"exit_price": 51_000.0, "order_id": "oid-c"}
+        return {"exit_price": 51_000.0, "order_id": "oid-c", "filled_size": size}
 
     monkeypatch.setattr(propr, "market_order", fake_market_order)
     monkeypatch.setattr(propr, "get_order", read_order)
@@ -789,7 +797,7 @@ def test_mirror_recovers_known_partial_after_restart_then_reduces_only_that_fill
     assert calls["closes"] == []
     monkeypatch.setattr(propr, "get_order", lambda oid: {
         **(read(oid) or {}), "status": "cancelled", "cumulativeQuantity": "0.02",
-    })
+    } if oid.startswith("oid-e") else read(oid))
     assert pm.mirror_tick()["closed"] == 1
     current = pm.get_state()["delayed"]
     assert current["entry_price"] == 50_005 and current["status"] == "closed"

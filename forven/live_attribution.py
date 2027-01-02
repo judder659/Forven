@@ -37,7 +37,7 @@ from forven.transition_evidence import (
     result_object,
 )
 
-SUMMARY_SCHEMA_VERSION = 2
+SUMMARY_SCHEMA_VERSION = 3
 SUMMARY_KV_KEY = "forven:live_attribution:summary"
 DEFAULT_DAYS = 90
 MIN_DAYS = 1
@@ -213,7 +213,7 @@ def _admission_history(conn: sqlite3.Connection, sid: str) -> list[tuple[datetim
             admission_id = None
         elif before != after:
             admission_id = event_id
-            history.append((stamp, original))
+            history.append((stamp, {**original, "_admission_id": admission_id} if original else original))
         else:
             approved = (
                 admission_id is not None and type(details.get("admission")) is int
@@ -222,12 +222,15 @@ def _admission_history(conn: sqlite3.Connection, sid: str) -> list[tuple[datetim
                 and details.get("research") == "false" and isinstance(proof, dict)
                 and proof.get("scope") == "existing_live_execution"
             )
-            history.append((stamp, proof if approved else {}))
+            history.append((stamp, {**proof, "_admission_id": admission_id} if approved else {}))
     return history
 
 
 def _attach_confirmations(conn: sqlite3.Connection, complete: Sequence[dict[str, Any]]) -> None:
     """Use each entry's own visible confirmation, never a later run for the same strategy."""
+    for trade in complete:
+        trade["baseline_gap"] = ("missing_contract" if not trade["contract"] else
+                                 "missing_size" if trade["comparison_return"] is None else "missing_result")
     if not _has_table(conn, "backtest_results"):
         return
     groups: dict[tuple[str, str, str, str], list[dict]] = defaultdict(list)
@@ -261,19 +264,38 @@ def _attach_confirmations(conn: sqlite3.Connection, complete: Sequence[dict[str,
                   AND {VISIBLE_BASELINE_SQL}""",
             (sid, rid, timeframe),
         ).fetchone()
-        if not row or normalize_symbol(row[2]).symbol != market:
+        if not row:
+            continue
+        if normalize_symbol(row[2]).symbol != market:
+            for trade in trades:
+                trade["baseline_gap"] = "market_mismatch"
             continue
         metrics, config, created = result_object(row[0]), result_object(row[1]), _parse_ts(row[3])
         if (not metrics or config is None or not created or is_nonresult_validation_row(metrics, config)
                 or is_stale_engine_artifact(config) or check_metrics_integrity(metrics)):
+            for trade in trades:
+                trade["baseline_gap"] = "stale_engine" if config and is_stale_engine_artifact(config) else "invalid_result"
             continue
         avg = _extract_avg_trade_pct(metrics)
         for trade in trades:
             opened = trade["opened_at"]
             if created > opened:
+                trade["baseline_gap"] = "post_entry_result"
                 continue
+            trade["baseline_gap"] = "missing_admission_proof"
             history = histories[sid]
             proof = next((p for at, p in reversed(history) if at <= opened), {} if history else None)
+            binding = trade.get("binding", {})
+            if "admission_event_id" in binding:
+                if (not proof or not binding.get("admission_event_id")
+                        or proof.get("_admission_id") != binding["admission_event_id"]):
+                    continue
+                contract = config.get("execution_contract") or {}
+                if (not isinstance(contract, dict) or any(binding.get(field) != contract.get(key)
+                        for field,key in (("validation_asset","asset"),("validation_engine","engine_version"),
+                                          ("validation_params_hash","params_hash")))):
+                    trade["baseline_gap"] = "contract_mismatch"
+                    continue
             if proof is not None:
                 if (proof.get("verified") is not True or proof.get("result_id") != rid
                         or proof.get("scope") not in (None, "existing_live_execution")
@@ -281,7 +303,12 @@ def _attach_confirmations(conn: sqlite3.Connection, complete: Sequence[dict[str,
                         or proof["contract"] != config.get("execution_contract")):
                     continue
             if not row[4] and (proof or {}).get("scope") != "existing_live_execution":
+                trade["baseline_gap"] = "unconfirmed_result"
                 continue
+            if avg is None:
+                trade["baseline_gap"] = "missing_expectation"
+                continue
+            trade.pop("baseline_gap", None)
             trade["baseline"] = avg
 
 
@@ -417,6 +444,11 @@ def _attribute_costs(trade: dict, sd: dict, *, live: bool, now: datetime) -> dic
         return {"exclusion": "invalid_trade_times"}
     if any(sd.get(key) for key in UNRESOLVED_COST_FLAGS):
         return {"exclusion": "unresolved_execution"}
+    if not live:
+        from forven.evidence_quality import stop_issue
+        problem = stop_issue(trade, sd)
+        if problem:
+            return {"exclusion": problem}
     if sd.get("funding_complete", live) is not True:
         return {"exclusion": "incomplete_funding"}
     net = _finite_float(trade["net_pnl_pct"])
@@ -491,7 +523,7 @@ def _load_closed_trades(
             f"""SELECT t.id,
                        COALESCE(t.strategy_id, t.strategy) AS strategy_id,
                        t.asset, t.symbol, t.timeframe, t.opened_at, t.closed_at,
-                       t.fill_entry_price, t.fill_exit_price, t.size, t.leverage, t.direction,
+                       t.entry_price, t.exit_price, t.fill_entry_price, t.fill_exit_price, t.size, t.leverage, t.direction,
                        t.net_pnl_pct,
                        t.pnl_usd,
                        t.fees_pct,
@@ -539,6 +571,8 @@ def _load_closed_trades(
                 "stage": str(raw.get("strategy_stage") or ""),
                 "complete": "exclusion" not in costs,
                 "contract": _trade_contract(raw, sd),
+                "binding": {k: sd[k] for k in ("admission_event_id", "validation_asset", "validation_engine",
+                                               "validation_params_hash") if k in sd},
                 "opened_at": _parse_ts(raw["opened_at"]),
                 **costs,
                 "entry_lag_bps": _finite_float(raw.get("entry_lag_bps")),
@@ -800,6 +834,9 @@ def build_attribution_report_from_conn(
         "generated_at": now_dt.isoformat(),
         "since": since_iso,
         "overall": _summarize_overall(complete_live, incomplete_live),
+        "baseline_coverage": dict(Counter(
+            row.get("exclusion") or row.get("baseline_gap") or "matched" for row in live_rows
+        )),
         "paper_matched": {
             **_summarize_overall(complete_paper, incomplete_paper),
             "unmatched_count": len(paper_rows) - len(matched),
@@ -838,20 +875,16 @@ def build_attribution_report(
         )
 
 
-def refresh_daily_summary(
-    *,
-    days: int = DEFAULT_DAYS,
-    now: datetime | None = None,
-) -> dict[str, Any]:
-    """Compute and persist a compact attribution summary under ``SUMMARY_KV_KEY``."""
-    report = build_attribution_report(days=days, now=now)
+def compact_summary(report: dict[str, Any]) -> dict[str, Any]:
+    """Use one bounded representation for scheduled and offline feedback."""
     by_strategy_items = list(report["by_strategy"].items())[:_SUMMARY_MAX_STRATEGIES]
-    summary: dict[str, Any] = {
+    return {
         "schema_version": report["schema_version"],
         "window_days": report["window_days"],
         "generated_at": report["generated_at"],
         "since": report["since"],
         "overall": report["overall"],
+        "baseline_coverage": report["baseline_coverage"],
         "paper_matched": report["paper_matched"],
         "by_close_reason": report["by_close_reason"],
         "by_regime": report["by_regime"],
@@ -859,5 +892,26 @@ def refresh_daily_summary(
         "overlap_pairs": report["overlap_pairs"][:_SUMMARY_MAX_OVERLAP_PAIRS],
         "by_strategy": dict(by_strategy_items),
     }
+
+
+def refresh_daily_summary(
+    *,
+    days: int = DEFAULT_DAYS,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Compute and persist a compact attribution summary under ``SUMMARY_KV_KEY``."""
+    report = build_attribution_report(days=days, now=now)
+    summary = compact_summary(report)
     kv_set(SUMMARY_KV_KEY, summary)
+    try:
+        from forven import paper_panel
+        from forven.portfolio.read_model import read
+
+        at = _parse_ts(report["generated_at"])
+        with read() as conn:
+            bars = paper_panel.load(conn, at)
+        kv_set(paper_panel.KEY, paper_panel.evaluate(bars, at))
+    except Exception:
+        import logging
+        logging.getLogger(__name__).warning("Paper study refresh unavailable", exc_info=True)
     return summary

@@ -1588,9 +1588,9 @@ Crypto exchanges typically charge 0.1% (10 bps) per trade, meaning a round-trip 
 		term: 'Auto Scheduler Cadence Control',
 		shortDescription: 'Automatically sync scheduler intervals from throughput settings.',
 		category: 'optimization',
-		fullDescription: 'When enabled, ideation, coding, testing, paper graduation, scanner signal, and scanner execution jobs are re-timed using the interval settings below. Manual edits to those managed jobs are overwritten on settings save or scheduler tick.',
+		fullDescription: 'Throughput settings control the intervals for strategy creation, testing, paper graduation, scanner signals and scanner execution. You can still turn these jobs on or off in Agents. To edit their intervals under Schedules, turn off “Apply these intervals to running jobs” here first.',
 		interpretations: [
-			{ range: 'enabled', label: 'Recommended', color: 'green', description: 'Single source of truth for cadence tuning.' },
+			{ range: 'enabled', label: 'Recommended', color: 'green', description: 'Edit these five intervals in Throughput.' },
 			{ range: 'disabled', label: 'Manual', color: 'yellow', description: 'Edit individual scheduler jobs directly.' }
 		]
 	},

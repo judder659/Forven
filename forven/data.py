@@ -7,14 +7,18 @@ import io
 import json
 import logging
 import os
+import tempfile
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 import pandas as pd
 from forven.columnar import frame_to_arrow
+from forven.dataeng.download_pages import CheckpointError, DownloadPages
 from forven.symbol_mapping import detect_asset_class
 
 try:
@@ -593,7 +597,9 @@ def _utc_bound(value: object | None) -> pd.Timestamp | None:
     return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
 
 
-def _read_parquet_window(path: Path, start: pd.Timestamp | None, end: pd.Timestamp | None) -> pd.DataFrame:
+def _read_parquet_window(
+    path: Path, start: pd.Timestamp | None, end: pd.Timestamp | None, *, with_membership: bool = False,
+) -> pd.DataFrame:
     """One lake file, row groups outside [start, end] skipped by a pyarrow
     filter when the timestamp column supports it (callers mask exactly)."""
     if not _using_pyarrow():
@@ -603,12 +609,20 @@ def _read_parquet_window(path: Path, start: pd.Timestamp | None, end: pd.Timesta
         filters.append(("timestamp", ">=", start))
     if end is not None:
         filters.append(("timestamp", "<=", end))
+    table = None
     if filters:
         try:
-            return pq.read_table(path, filters=filters).to_pandas()
+            table = pq.read_table(path, filters=filters)
         except (pa.ArrowInvalid, pa.ArrowNotImplementedError, pa.ArrowTypeError, TypeError, ValueError):
             pass  # a legacy file whose timestamp column cannot be compared: read whole
-    return pq.read_table(path).to_pandas()
+    if table is None:
+        table = pq.read_table(path)
+    frame = table.to_pandas()
+    if with_membership:
+        from forven.dataeng.revisions import decode_membership
+
+        return decode_membership(frame, table.schema.metadata or {})
+    return frame
 
 
 def _mask_window(frame: pd.DataFrame, start: pd.Timestamp | None, end: pd.Timestamp | None) -> pd.DataFrame:
@@ -628,34 +642,55 @@ def read_lake_frame(
     *,
     start: object | None = None,
     end: object | None = None,
+    with_membership: bool = False,
 ) -> pd.DataFrame | None:
     """Raw cold+tail merged read of a stored series (normalized; tail wins on
     duplicate timestamps), optionally limited to bars in [start, end]
     (inclusive, naive = UTC). No data-engine delegation, no as_of — this is the
     storage primitive both the legacy read path and the DataHub build on.
     Returns None when neither file exists; raises on a corrupt file."""
-    return read_lake_files(parquet_path(symbol, timeframe), tail_path(symbol, timeframe), start=start, end=end)
+    return read_lake_files(
+        parquet_path(symbol, timeframe), tail_path(symbol, timeframe),
+        start=start, end=end, with_membership=with_membership,
+    )
 
 
 def read_lake_files(
     cold: Path, tail: Path, *, start: object | None = None, end: object | None = None,
+    with_membership: bool = False,
 ) -> pd.DataFrame | None:
     """Use the same merge rules for an explicitly selected lake directory."""
     start_ts, end_ts = _utc_bound(start), _utc_bound(end)
     frames: list[pd.DataFrame] = []
-    if cold.exists():
-        frames.append(_read_parquet_window(cold, start_ts, end_ts))
-    if tail.exists():
-        frames.append(_read_parquet_window(tail, start_ts, end_ts))
+    for path in (cold, tail):
+        if path.exists():
+            frames.append(_read_parquet_window(path, start_ts, end_ts, with_membership=with_membership))
     if not frames:
         return None
     # concat order [cold, tail] + keep-last dedup in _normalize_ohlcv_frame
     # makes tail rows win over a (crash-window) duplicate in cold.
-    non_empty = [frame for frame in frames if not frame.empty]
-    if not non_empty:
-        return _normalize_ohlcv_frame(frames[0])
+    non_empty = [frame for frame in frames if not frame.empty] or [frames[0]]
     merged = non_empty[0] if len(non_empty) == 1 else pd.concat(non_empty, ignore_index=True)
-    return _mask_window(_normalize_ohlcv_frame(merged), start_ts, end_ts)
+    result = _mask_window(_normalize_ohlcv_frame(merged, with_membership=with_membership), start_ts, end_ts)
+    if with_membership:
+        result.attrs["history_floor_ns"] = max(frame.attrs.get("history_floor_ns", 0) for frame in frames)
+    return result
+
+
+@contextmanager
+def _staged_parquet(path: Path, table: pa.Table) -> Iterator[Path]:
+    """Keep a private, flushed staging file beside the destination until publication."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, filename = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    staged = Path(filename)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            pq.write_table(table, handle, compression="zstd")
+            handle.flush()
+            os.fsync(handle.fileno())
+        yield staged
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def _write_lake_parquet(
@@ -667,13 +702,21 @@ def _write_lake_parquet(
     source: str,
     market: str | None = None,
     extra_meta: dict[bytes, bytes] | None = None,
+    record_revisions: bool = False,
+    prior: pd.DataFrame | None = None,
+    append: bool = False,
 ) -> None:
     """Atomic parquet write with forven metadata + fsync-then-rename."""
     if not _using_pyarrow():
         _require_pyarrow_for_lake()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = Path(str(path) + ".tmp")
-    table = frame_to_arrow(frame)
+    from forven.dataeng.revisions import record_membership
+    from forven.storage_archive.store import sync_directory
+
+    observed_at = _now_iso()
+    stamped, history_meta = record_membership(
+        frame, prior, observed_at, append=append, record_revisions=record_revisions,
+    )
+    table = frame_to_arrow(stamped)
     meta = dict(table.schema.metadata or {})
     meta.update(
         {
@@ -681,21 +724,21 @@ def _write_lake_parquet(
             b"forven_market": str(market or market_for_source(source)).encode("utf-8"),
             b"forven_symbol": symbol_to_fs(symbol).encode("utf-8"),
             b"forven_timeframe": str(timeframe).encode("utf-8"),
-            b"forven_updated_at": _now_iso().encode("utf-8"),
+            b"forven_updated_at": observed_at.encode("utf-8"),
         }
     )
     meta.update(extra_meta or {})
+    meta.update(history_meta)
     table = table.replace_schema_metadata(meta)
-    pq.write_table(table, tmp, compression="zstd")
-    try:
-        fd = os.open(str(tmp), os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    except OSError:
-        pass
-    _replace_with_retry(tmp, path)
+    with _staged_parquet(path, table) as staged:
+        if record_revisions:
+            from forven.dataeng.revisions import preserve_restatements
+
+            with preserve_restatements(symbol, timeframe, frame, prior=prior, staged=staged, observed_at=observed_at):
+                _replace_with_retry(staged, path)
+        else:
+            _replace_with_retry(staged, path)
+        sync_directory(path.parent)
 
 
 def _append_bars_locked(
@@ -713,10 +756,20 @@ def _append_bars_locked(
     or any new row overlaps stored data (an overlap can be a RESTATEMENT whose
     prior value must be captured by the revision log on the full path).
     """
+    from forven.dataeng.revisions import revision_write_lock
+
+    # Full replacements also hold this lock through tail removal. Ingestion
+    # can run in a different process from the worker replacing the cold file.
+    with revision_write_lock(symbol, timeframe):
+        return _publish_tail(symbol, timeframe, new_frame, source)
+
+
+def _publish_tail(symbol: str, timeframe: str, new_frame: pd.DataFrame, source: str) -> int | None:
     cold = parquet_path(symbol, timeframe)
     if not cold.exists():
         return None
     _enforce_series_venue(symbol, timeframe, source)
+    _require_ohlcv_volume(new_frame)
     frame = _normalize_ohlcv_frame(new_frame)
     frame = _reject_invalid_ohlc(frame, symbol, timeframe)
     frame = _drop_unclosed_bars(frame, _timeframe_to_ms(timeframe), int(time.time() * 1000))
@@ -729,7 +782,7 @@ def _append_bars_locked(
     last_ms = cold_last
     tail_frame: pd.DataFrame | None = None
     if tail.exists():
-        tail_frame = pq.read_table(tail).to_pandas()
+        tail_frame = _read_parquet_window(tail, None, None, with_membership=True)
         _, _, tail_last = _footer_bounds(tail)
         if tail_last is not None:
             last_ms = max(last_ms or 0, tail_last) or tail_last
@@ -744,7 +797,9 @@ def _append_bars_locked(
         combined = _normalize_ohlcv_frame(pd.concat([tail_frame, frame], ignore_index=True))
     else:
         combined = frame
-    _write_lake_parquet(combined, tail, symbol=symbol, timeframe=timeframe, source=source)
+    _write_lake_parquet(
+        combined, tail, symbol=symbol, timeframe=timeframe, source=source, prior=tail_frame, append=True,
+    )
     _invalidate_catalog_cache()
 
     if len(combined) >= TAIL_COMPACT_ROWS:
@@ -775,7 +830,9 @@ def _compact_series_locked(symbol: str, timeframe: str, *, source: str | None = 
 
 def compact_series(symbol: str, timeframe: str) -> bool:
     """Fold a series' tail sidecar into its cold file (no-op without a tail)."""
-    with _get_dataset_lock(symbol, timeframe):
+    from forven.dataeng.revisions import revision_write_lock
+
+    with _get_dataset_lock(symbol, timeframe), revision_write_lock(symbol, timeframe):
         return _compact_series_locked(symbol, timeframe)
 
 
@@ -802,7 +859,7 @@ def _get_dataset_lock(symbol: str, timeframe: str) -> threading.Lock:
         return lock
 
 
-def _normalize_ohlcv_frame(df: pd.DataFrame) -> pd.DataFrame:
+def _normalize_ohlcv_frame(df: pd.DataFrame, *, with_membership: bool = False) -> pd.DataFrame:
     required = ["timestamp", "open", "high", "low", "close", "volume"]
     if df is None:
         return pd.DataFrame(columns=required)
@@ -818,6 +875,10 @@ def _normalize_ohlcv_frame(df: pd.DataFrame) -> pd.DataFrame:
     for col in ("open", "high", "low", "close", "volume"):
         frame[col] = pd.to_numeric(frame[col], errors="coerce")
     frame = frame.dropna(subset=["timestamp", "open", "high", "low", "close", "volume"])
+    if with_membership:
+        from forven.dataeng.revisions import FIRST_SEEN
+
+        required.append(FIRST_SEEN)
     frame = frame[required]
     frame = frame.drop_duplicates(subset=["timestamp"], keep="last")
     frame = frame.sort_values("timestamp")
@@ -875,13 +936,14 @@ def load_parquet(
                     )
             _require_pyarrow_for_lake()
         return None
-    frame = read_lake_frame(symbol, timeframe, start=start, end=end)
+    if as_of is None:
+        frame = read_lake_frame(symbol, timeframe, start=start, end=end)
+    else:
+        from forven.dataeng.revisions import read_pinned_candles
+
+        frame = read_pinned_candles(symbol, timeframe, as_of, start=start, end=end)
     if frame is None:
         return None
-    if as_of is not None:
-        from forven.dataeng.revisions import reconstruct_as_of
-
-        frame = reconstruct_as_of(frame, symbol, timeframe, as_of)
     if columns is not None:
         wanted = ["timestamp", *[str(c) for c in columns if str(c) != "timestamp" and str(c) in frame.columns]]
         frame = frame[wanted].reset_index(drop=True)
@@ -942,7 +1004,8 @@ def _guard_series_shrink(symbol: str, timeframe: str, out: pd.DataFrame) -> pd.D
     """
     first_ms, last_ms = _stored_series_bounds(symbol, timeframe)
     if first_ms is None or last_ms is None:
-        return None  # nothing stored yet (or an empty stored series) — nothing to lose
+        # An explicitly emptied series still carries its reconstruction floor.
+        return read_lake_frame(symbol, timeframe, with_membership=True)
     if out is None or out.empty:
         raise LakeShrinkRefused(
             f"Refusing to replace stored {symbol} {timeframe} series with an EMPTY frame"
@@ -971,7 +1034,7 @@ def _guard_series_shrink(symbol: str, timeframe: str, out: pd.DataFrame) -> pd.D
     # Identical bounds and even a growing row count can hide lost interior
     # bars. Check against the same cold + tail frame needed for restatements,
     # keeping the normal append path independent of this full-series check.
-    prior = read_lake_frame(symbol, timeframe)
+    prior = read_lake_frame(symbol, timeframe, with_membership=True)
     if prior is None or prior.empty:
         raise LakeShrinkRefused(
             f"Cannot verify stored {symbol} {timeframe} bars. Check the dataset before replacing it."
@@ -1094,6 +1157,12 @@ def _range_stamps(
     return meta
 
 
+def _require_ohlcv_volume(frame: pd.DataFrame) -> None:
+    """An absent field cannot establish a measured zero on a new OHLCV write."""
+    if frame is not None and not frame.empty and "volume" not in frame.columns:
+        raise ValueError("OHLCV writes require a volume column")
+
+
 def save_parquet(
     df: pd.DataFrame,
     symbol: str,
@@ -1105,47 +1174,31 @@ def save_parquet(
     patched_ranges: list[tuple[int, int]] | None = None,
 ) -> None:
     path = parquet_path(symbol, timeframe)
-    _enforce_series_venue(symbol, timeframe, source)
+    _require_ohlcv_volume(df)
 
     out = _normalize_ohlcv_frame(df)
     out = _reject_invalid_ohlc(out, symbol, timeframe)
-    prior = None if allow_shrink else _guard_series_shrink(symbol, timeframe, out)
-    # Point-in-time (T1.6): before this frame overwrites the lake file, append the
-    # prior values of any restated bars to the append-only revision log. Additive
-    # and best-effort — it only ever writes the separate revisions/ parquet and must
-    # never break the lake write.
-    _capture_ohlcv_revisions(symbol, timeframe, out, prior=prior)
-    del prior
-    # Atomic tmp -> fsync -> rename, carrying the synthetic/patched bar ranges
-    # already stamped on this series forward.
-    _write_lake_parquet(
-        out, path, symbol=symbol, timeframe=timeframe, source=source,
-        extra_meta=_range_stamps(path, synthetic_ranges, patched_ranges),
-    )
-    # A full save is REPLACEMENT semantics: the dataset is now exactly `out`.
-    # Clear the tail sidecar — every merge-path caller loads via load_parquet
-    # (cold+tail) first, so its rows are folded into the frame just written.
-    # Crash window (cold replaced, tail not yet removed) is harmless: reads
-    # dedup keep-last and the next save/compaction clears it.
-    try:
-        _tail = tail_path(symbol, timeframe)
-        if _tail.exists():
-            _tail.unlink()
-    except OSError as exc:
-        log.warning("Could not clear tail sidecar for %s %s after save: %s", symbol, timeframe, exc)
+    from forven.dataeng.revisions import revision_write_lock
+
+    # Serialize the prior read through publication, including direct saves
+    # outside the ingestion loop. Capture the old cold + tail history once.
+    with revision_write_lock(symbol, timeframe):
+        _enforce_series_venue(symbol, timeframe, source)
+        prior = (
+            read_lake_frame(symbol, timeframe, with_membership=True)
+            if allow_shrink else _guard_series_shrink(symbol, timeframe, out)
+        )
+        _write_lake_parquet(
+            out, path, symbol=symbol, timeframe=timeframe, source=source,
+            extra_meta=_range_stamps(path, synthetic_ranges, patched_ranges),
+            record_revisions=True, prior=prior,
+        )
+        # Only the published cold file supersedes the tail.
+        try:
+            tail_path(symbol, timeframe).unlink(missing_ok=True)
+        except OSError as exc:
+            log.warning("Could not clear tail sidecar for %s %s after save: %s", symbol, timeframe, exc)
     _invalidate_catalog_cache()
-
-
-def _capture_ohlcv_revisions(
-    symbol: str, timeframe: str, new_frame: pd.DataFrame, *, prior: pd.DataFrame | None
-) -> None:
-    """Best-effort point-in-time revision capture (T1.6). Never raises into the write."""
-    try:
-        from forven.dataeng.revisions import capture_restatements
-
-        capture_restatements(symbol, timeframe, new_frame, prior=prior)
-    except Exception as exc:
-        log.warning("Revision capture skipped for %s/%s: %s", symbol, timeframe, exc)
 
 
 def dataset_last_timestamp_ms(symbol: str, timeframe: str) -> int | None:
@@ -1836,30 +1889,51 @@ def _fetch_range(
     end_ms: int,
     limit_per_call: int = CHUNK_LIMIT,
     progress_callback = None,
+    *,
+    pages: DownloadPages | None = None,
+    exchange_id: str = "",
 ) -> pd.DataFrame:
     timeframe_ms = _timeframe_to_ms(timeframe)
     cursor_ms = max(0, int(start_ms))
-    bound_ms = max(cursor_ms, int(end_ms))
+    bound_ms = int(end_ms)
     chunks: list[pd.DataFrame] = []
     seen_last_ts: set[int] = set()
 
     while cursor_ms <= bound_ms:
-        rows = _fetch_ohlcv_once(exchange, ccxt_symbol, timeframe, cursor_ms, limit_per_call)
-        if not rows:
-            break
-        chunk = _rows_to_frame(rows)
+        # Follow the actual page chain. A progress count alone cannot tell us
+        # the next cursor across venue caps, gaps or a torn checkpoint.
+        path = pages.path(exchange_id, ccxt_symbol, timeframe, cursor_ms) if pages else None
+        chunk = pages.read(path) if pages and path else None
+        restored = chunk is not None
+        requested_at = int(time.time() * 1000) if pages and not restored else None
+        if chunk is None:
+            rows = _fetch_ohlcv_once(exchange, ccxt_symbol, timeframe, cursor_ms, limit_per_call)
+            if not rows:
+                break
+            chunk = _rows_to_frame(rows)
+            batch = len(rows)
+        else:
+            batch = len(chunk)
         if chunk.empty:
             break
 
         last_ts_ms = _to_ms(chunk["timestamp"].iloc[-1])
         if last_ts_ms in seen_last_ts:
             break
+        # Refetch the last page if it contained a forming candle. A restart
+        # after that candle closes must never turn its partial price into history.
+        if pages and path and requested_at is not None and last_ts_ms + timeframe_ms <= requested_at:
+            pages.save(path, chunk)
         seen_last_ts.add(last_ts_ms)
+        # CCXT requests a count from the cursor. Keep its original end for
+        # paging and checkpoint replay, but trim rows past this window.
+        if last_ts_ms > bound_ms:
+            chunk = chunk[chunk["timestamp"] <= pd.Timestamp(bound_ms, unit="ms", tz="UTC")]
         chunks.append(chunk)
 
         next_cursor_ms = last_ts_ms + timeframe_ms
         if progress_callback is not None:
-            progress_callback(next_cursor_ms, bound_ms, len(rows))
+            progress_callback(next_cursor_ms, bound_ms, len(chunk))
         if next_cursor_ms > bound_ms:
             break
         # Stop early only when a short page has already reached the tail of the
@@ -1868,12 +1942,12 @@ def _fetch_range(
         # (e.g. Coinbase's 300-bar cap) or a mid-range exchange gap return fewer
         # than `limit_per_call` rows while `next_cursor_ms` is still well before
         # `bound_ms` and must keep paging.
-        if len(rows) < limit_per_call and next_cursor_ms + 2 * timeframe_ms >= bound_ms:
+        if batch < limit_per_call and next_cursor_ms + 2 * timeframe_ms >= bound_ms:
             break
         cursor_ms = next_cursor_ms
 
         rate_limit = float(getattr(exchange, "rateLimit", 0) or 0)
-        if rate_limit > 0:
+        if not restored and rate_limit > 0:
             time.sleep(rate_limit / 1000.0)
 
     if not chunks:
@@ -1972,19 +2046,22 @@ def load_venue_frame(
     as_of: object | None = None,
 ) -> pd.DataFrame | None:
     """Normalized read of a venue series (None when absent), optionally limited
-    to bars in [start, end]. Venue series keep no revision log, so ``as_of``
-    only drops bars stamped after it."""
+    to bars in [start, end]. Venue series track additions but have no correction
+    log. Pins before an unrecoverable change are refused."""
     path = venue_parquet_path(source, market, symbol, timeframe)
     if not path.exists():
         return None
     start_ts, end_ts = _utc_bound(start), _utc_bound(end)
-    frame = _mask_window(_normalize_ohlcv_frame(_read_parquet_window(path, start_ts, end_ts)), start_ts, end_ts)
+    raw = _read_parquet_window(path, start_ts, end_ts, with_membership=as_of is not None)
+    frame = _mask_window(_normalize_ohlcv_frame(raw, with_membership=as_of is not None), start_ts, end_ts)
     if as_of is not None:
+        from forven.dataeng.revisions import visible_at
+
         try:
             pin = _utc_bound(as_of)
         except (TypeError, ValueError) as exc:
             raise AsOfReconstructionError(f"as_of is not a timestamp: {as_of!r}") from exc
-        frame = frame[frame["timestamp"] <= pin].reset_index(drop=True)
+        frame = visible_at(frame, pin)
     return frame
 
 
@@ -2028,7 +2105,10 @@ def _save_venue_frame_locked(
     incoming = _normalize_ohlcv_frame(df)
     if incoming.empty:
         return 0  # nothing new: never rewrite an unchanged file
-    existing = load_venue_frame(source, market, symbol, timeframe)
+    existing = (
+        _normalize_ohlcv_frame(_read_parquet_window(path, None, None, with_membership=True), with_membership=True)
+        if path.exists() else None
+    )
     merged = merge_and_dedup(existing, incoming)
     merged = _reject_invalid_ohlc(merged, symbol, timeframe)
     merged = _drop_unclosed_bars(merged, _timeframe_to_ms(timeframe), int(time.time() * 1000))
@@ -2036,7 +2116,7 @@ def _save_venue_frame_locked(
         return 0
     _write_lake_parquet(
         merged, path, symbol=symbol, timeframe=timeframe, source=source, market=market,
-        extra_meta=_range_stamps(path, synthetic_ranges, patched_ranges),
+        extra_meta=_range_stamps(path, synthetic_ranges, patched_ranges), prior=existing,
     )
     return max(0, len(merged) - (len(existing) if existing is not None else 0))
 
@@ -2190,8 +2270,9 @@ def _footer_dataset_record(
     }
 
 
-def _estimate_limit_window_start(limit: int, timeframe: str) -> int:
-    now_ms = int(time.time() * 1000)
+def _estimate_limit_window_start(limit: int, timeframe: str, now_ms: int | None = None) -> int:
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
     bars = max(int(limit), 1)
     tf_ms = _timeframe_to_ms(timeframe)
     # Small headroom in case of exchange gaps and clock skew.
@@ -2462,6 +2543,13 @@ def _fetch_ohlcv_polygon(
         except Exception:
             pass
 
+    # Polygon queries use whole dates. Trim the response to the requested
+    # timestamps before publishing an intraday range.
+    if since_ms is not None:
+        fetched = fetched[fetched["timestamp"] >= pd.Timestamp(since_ms, unit="ms", tz="UTC")]
+    if until_ms is not None:
+        fetched = fetched[fetched["timestamp"] <= pd.Timestamp(until_ms, unit="ms", tz="UTC")]
+
     if progress_callback and not fetched.empty:
         progress_callback(0, 0, len(fetched))
 
@@ -2497,6 +2585,8 @@ def fetch_ohlcv_chunked(
     until_ms: int | None = None,
     all_available: bool = False,
     progress_callback = None,
+    *,
+    pages: DownloadPages | None = None,
 ) -> dict[str, Any]:
     # Route to Polygon for polygon exchange
     if exchange_id == "polygon":
@@ -2635,6 +2725,14 @@ def fetch_ohlcv_chunked(
         )
 
     page_limit = _venue_ohlcv_page_limit(exchange_id)
+
+    def _candle_window(start: int, end: int) -> pd.DataFrame:
+        return _fetch_range(
+            exchange, ccxt_symbol, timeframe, start, end,
+            limit_per_call=page_limit, progress_callback=progress_callback,
+            pages=pages, exchange_id=exchange_id,
+        )
+
     try:
         if use_trades:
             if all_available and snapshot is not None and not snapshot.empty:
@@ -2656,46 +2754,23 @@ def fetch_ohlcv_chunked(
                 earliest = _to_ms(snapshot["timestamp"].iloc[0])
                 latest = _to_ms(snapshot["timestamp"].iloc[-1])
                 if latest + tf_ms <= end_ms_to_use:
-                    fetched_blocks.append(
-                        _fetch_range(
-                            exchange, ccxt_symbol, timeframe, latest + tf_ms, end_ms_to_use,
-                            limit_per_call=page_limit, progress_callback=progress_callback,
-                        )
-                    )
+                    fetched_blocks.append(_candle_window(latest + tf_ms, end_ms_to_use))
                 if earliest - tf_ms > 0:
-                    fetched_blocks.append(
-                        _fetch_range(
-                            exchange, ccxt_symbol, timeframe, 0, earliest - tf_ms,
-                            limit_per_call=page_limit, progress_callback=progress_callback,
-                        )
-                    )
+                    fetched_blocks.append(_candle_window(0, earliest - tf_ms))
             else:
-                fetched_blocks.append(
-                    _fetch_range(
-                        exchange, ccxt_symbol, timeframe, 0, end_ms_to_use,
-                        limit_per_call=page_limit, progress_callback=progress_callback,
-                    )
-                )
+                fetched_blocks.append(_candle_window(0, end_ms_to_use))
         elif since_ms is not None:
-            fetched_blocks.append(
-                _fetch_range(
-                    exchange, ccxt_symbol, timeframe, int(since_ms), end_ms_to_use,
-                    limit_per_call=page_limit, progress_callback=progress_callback,
-                )
-            )
+            fetched_blocks.append(_candle_window(int(since_ms), end_ms_to_use))
         else:
             effective_limit = max(1, int(limit or 1000))
             if effective_limit <= page_limit:
                 rows = _fetch_ohlcv_once(exchange, ccxt_symbol, timeframe, None, effective_limit)
                 fetched_blocks.append(_rows_to_frame(rows))
             else:
-                start_ms = _estimate_limit_window_start(effective_limit, timeframe)
-                fetched_blocks.append(
-                    _fetch_range(
-                        exchange, ccxt_symbol, timeframe, start_ms, end_ms_to_use,
-                        limit_per_call=page_limit, progress_callback=progress_callback,
-                    )
-                )
+                start_ms = _estimate_limit_window_start(effective_limit, timeframe, pages.started_ms if pages else now_ms)
+                fetched_blocks.append(_candle_window(start_ms, end_ms_to_use))
+    except CheckpointError:
+        raise
     except Exception as exc:
         # A venue error (network/HTTP/exchange) counts against the breaker so a
         # dead venue fails fast after 3 strikes instead of paying the full

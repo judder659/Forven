@@ -57,7 +57,13 @@ export function buildFindings(input: FindingsInput): Finding[] {
 	const heldBaseline: Baseline | null = held?.baseline ?? null;
 	const wfBaseline: Baseline | null = input.walkForward?.baseline ?? null;
 
-	if (held?.state === 'review') {
+	if (held?.state === 'configuration_hold') {
+		out.push({
+			key: 'held-configuration', tone: 'caution', title: 'Check the held-back period in Research settings.',
+			body: held.guidance, short: 'verify the research cutoff', rule: 'valid protected period',
+			target: { tab: 'robustness', anchor: 'rb-holdout' },
+		});
+	} else if (held?.state === 'review') {
 		out.push({
 			key: 'held-review', tone: 'caution', title: 'Held-back result needs review.',
 			body: held.guidance, short: 'review the sealed result', rule: 'verified held-back evidence',
@@ -202,6 +208,22 @@ export function buildFindings(input: FindingsInput): Finding[] {
 		);
 	}
 
+	// Count only the named robustness tests on the current parameters. A
+	// sealed sample is a separate requirement and must never be inferred.
+	const checks = input.stressRows.filter(row => row.testKey);
+	const measured = checks.filter(row => !row.stale && ['PASS', 'PASS*', 'FAIL'].includes(row.verdict));
+	const pendingHeld = !held?.verdict && !['off', 'exempt', 'review', 'configuration_hold'].includes(held?.state ?? '');
+	if (checks.length && (measured.length < checks.length || pendingHeld)) {
+		const coverage = `${measured.length} of ${checks.length} checks have current results`;
+		const hold = `held-back test · ${held?.label.toLowerCase() ?? 'unavailable'}`;
+		out.push({
+			key: 'coverage', tone: 'caution', title: 'Incomplete evidence.',
+			body: `${capitalize(coverage)}. ${pendingHeld ? capitalize(hold) + '. ' + (held?.guidance ?? '') : ''}`.trim(),
+			short: measured.length < checks.length ? coverage : hold,
+			rule: 'current results for required tests', target: { tab: 'robustness', anchor: 'stress-matrix' },
+		});
+	}
+
 	// 9. How far probation is: matched paper trades at the backtest's pace.
 	if (input.stage === 'paper' && input.gate && input.gate.remainingTrades > 0) {
 		const days = isNum(input.paperNeed.days) && input.paperNeed.days > 0 ? ` over at least ${input.paperNeed.days} days` : '';
@@ -244,7 +266,7 @@ export function summarizeVerdict(findings: Finding[]): Verdict {
 	const lead = positives[0]?.short;
 	const worries = cautions.slice(0, 2).map((f) => f.short);
 	if (!cautions.length) {
-		return { tone: 'ok', label: 'Strong backtest', headline: `${capitalize(lead ?? 'every check passed')}; every check passed.` };
+		return { tone: 'ok', label: 'Strong backtest', headline: `${capitalize(lead ?? 'positive results')}.` };
 	}
 	const headline = lead ? `${capitalize(lead)}, but ${joinClauses(worries)}.` : `${capitalize(joinClauses(worries))}.`;
 	return { tone: 'caution', label: 'Mixed backtest', headline };

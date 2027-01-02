@@ -16,7 +16,6 @@ from forven.exchange import hyperliquid as hl
 from forven.exchange import liquidity
 from forven.exchange import risk
 from forven.exchange.risk import (
-    MAINNET_MAX_CONCURRENT_POSITIONS,
     _MAINNET_LIMITS,
     _PORTFOLIO_BUDGET_DEFAULTS,
     _TESTNET_LIMITS,
@@ -51,15 +50,27 @@ def test_invalid_overrides_keep_the_profile_default(forven_db, on_testnet, bad):
     limits = _get_risk_limits()
     assert limits["max_risk_per_trade"] == _TESTNET_LIMITS["max_risk_per_trade"]
     assert limits["daily_loss_limit"] == _TESTNET_LIMITS["daily_loss_limit"]
-    # Drawdown keeps its existing [1%, 30%] clamp for finite values.
-    assert 0.01 <= limits["max_drawdown"] <= 0.30
+    # Invalid readings retain the network profile. Finite nonpositive
+    # drawdowns still use the existing 1% floor.
+    assert limits["max_drawdown"] == (0.01 if bad in (-5, 0) else 0.25)
 
 
-def test_testnet_overrides_have_absolute_ceilings(forven_db, on_testnet):
-    kv_set("forven:settings", {"max_risk_per_trade_pct": 80, "max_daily_loss_pct": 95})
-    limits = _get_risk_limits()
-    assert limits["max_risk_per_trade"] == pytest.approx(0.10)
-    assert limits["daily_loss_limit"] == pytest.approx(0.50)
+def test_testnet_overrides_have_absolute_ceilings(
+    forven_db: object, on_testnet: None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    saved = {"max_risk_per_trade_pct": 80, "max_daily_loss_pct": 95, "max_drawdown_pct": 95}
+    kv_set("forven:settings", saved)
+    monkeypatch.setattr(risk, "_clamp_warnings", {})
+    for _ in range(3):
+        limits = _get_risk_limits()
+        assert limits["max_risk_per_trade"] == pytest.approx(0.10)
+        assert limits["daily_loss_limit"] == pytest.approx(0.08)
+        assert limits["max_drawdown"] == pytest.approx(0.25)
+    warnings = [r.message for r in caplog.records if "drawdown" in r.message or "daily_loss" in r.message]
+    assert len(warnings) == 2
+    assert any("testnet ceiling 0.2500" in message for message in warnings)
+    assert any("testnet ceiling 0.0800" in message for message in warnings)
+    assert kv_get("forven:settings") == saved
 
 
 def test_seeded_testnet_values_still_apply(forven_db, on_testnet):
@@ -106,7 +117,8 @@ def test_mainnet_locks_the_budget_and_caps(forven_db, on_mainnet):
     assert settings["live_portfolio_budget_enabled"] is True
     for key, default in _PORTFOLIO_BUDGET_DEFAULTS.items():
         assert settings[key] <= default, key
-    assert settings["max_concurrent_positions"] == MAINNET_MAX_CONCURRENT_POSITIONS
+    # max_concurrent_positions is governed by the operator + portfolio risk budget (no hardcoded 10-slot clamp).
+    assert settings["max_concurrent_positions"] == _loose_settings()["max_concurrent_positions"]
     # The stored settings themselves are untouched.
     assert kv_get("forven:settings", {})["live_portfolio_budget_enabled"] is False
 
@@ -174,8 +186,9 @@ def test_mainnet_leverage_above_cap_is_refused(forven_db, on_mainnet, fake_venue
     result = hl.set_leverage("BTC", 5, testnet=False)
     assert "exceeds the mainnet cap of 3x" in result["error"]
     assert fake_venue.calls == []
-    assert hl.set_leverage("BTC", 3, testnet=False) == {"status": "ok"}
-    assert fake_venue.calls[-1][0] == 3
+    # The cap is a veto, never authority to change a mainnet coin directly.
+    assert "registered entry" in hl.set_leverage("BTC", 3, testnet=False)["error"]
+    assert fake_venue.calls == []
 
 
 def test_operator_can_only_lower_the_leverage_cap(forven_db, on_mainnet, fake_venue):

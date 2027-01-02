@@ -64,6 +64,47 @@ afterEach(() => {
 });
 
 describe('archive policy boundaries', () => {
+	it('distinguishes the last good remote file from a failed backup without probing the drive', async () => {
+		const active = { ...archive, automatic: true, remove_local: true };
+		await open({
+			...status(active), backup_route: 'direct',
+			usage: { ...usage, required_bytes: 1024 },
+			database_backup: {
+				state: 'error', reason: 'pre-migration', started_at: '2026-01-02T02:30:00Z',
+				finished_at: '2026-01-02T02:30:03Z', message: 'Reconnect the original drive.',
+				verified_at: '2026-01-01T02:30:03Z', file: 'forven-scheduled-example.fva', bytes: 5000, stored_bytes: 1024,
+			},
+		});
+		expect(screen.getByText('Direct to archive')).toBeTruthy();
+		const panel = within(screen.getByRole('region', { name: 'Database backup status' }));
+		expect(panel.getByRole('alert').textContent).toContain('Reconnect the original drive.');
+		expect(panel.getByText('Failed')).toBeTruthy();
+		expect(panel.getByText(/Last verified/)).toBeTruthy();
+		expect(panel.getByText('forven-scheduled-example.fva')).toBeTruthy();
+		expect(screen.getByText(/Local reserve for the database write log/)).toBeTruthy();
+		expect(screen.queryByText(/stays local as a verified/)).toBeNull();
+		expect(api.testArchiveFolder).not.toHaveBeenCalled();
+	});
+
+	it('does not present a configured drive as a verified backup', async () => {
+		await open({ ...status({ ...archive, automatic: true, remove_local: true }), backup_route: 'direct', database_backup: null });
+		expect(screen.getByText('Awaiting first backup')).toBeTruthy();
+		expect(screen.getByText(/No verified direct backup recorded/)).toBeTruthy();
+		expect(screen.queryByText('Verified')).toBeNull();
+	});
+
+	it('keeps direct backup status separate from the transfer worker', async () => {
+		await open({ ...status({ ...archive, automatic: true, remove_local: true }, preview), backup_route: 'direct',
+			database_backup: {
+				state: 'running', reason: 'scheduled', started_at: '2026-01-02T02:30:00Z', finished_at: null,
+				message: 'Verifying encrypted copy.', verified_at: null, file: null, bytes: null, stored_bytes: null,
+			},
+		});
+		expect(screen.getByText(/Verifying encrypted copy/)).toBeTruthy();
+		expect(button('Review transfer').disabled).toBe(true);
+		expect(api.runArchive).not.toHaveBeenCalled();
+	});
+
 	it('requires an absolute mounted or mapped folder and validated age and file selection', () => {
 		for (const path of ['/', 'C:/', '/drive/../data', 'folder', 'https://site/archive', '\\\\host\\share', '//host/share', '/archive\n', '  /mnt', 'D:relative']) {
 			expect(folderIssue(path)).toBeTruthy();

@@ -22,8 +22,8 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 DYNAMIC = ("/tasks/123", "/bot-factory/bot-12", "/lab/strategy/S00001", "/integrations/mcp/sample",
-           "/data/series/BTC-USDT/1h?venue=demo")
-UNKNOWN = ("/api/missing", "/_app/missing.js", "/unknown")
+           "/data/series/BTC-USDT/1h?venue=demo", "/brain/decisions/7", "/brain/tasks/32")
+UNKNOWN = ("/api/missing", "/_app/missing.js", "/unknown", "/brain/tasks/0", "/brain/unknown/7")
 
 
 def require(condition: bool, reason: str) -> None:
@@ -80,6 +80,22 @@ async def probe(build: Path, profile: Path, phase: str) -> None:
                 allowed = {"scheduler heartbeat missing", "api task-worker heartbeat stale"}
                 require(set(health["issues"]) <= allowed, "Unexpected runtime health issues")
 
+            # Exercise the installed portfolio router and every offline model.
+            # A browser or rehearsal must never give this fresh profile authority.
+            snapshot = await client.get("/api/portfolio/snapshot")
+            snapshot.raise_for_status()
+            book = snapshot.json()
+            require(book["mode"] == "observe" and book["managed"] is False
+                    and book["available"] is False and book["budget"]["remaining_usd"] is None,
+                    "Unverified portfolio gained entry capacity")
+            rehearsal = await client.post("/api/portfolio/rehearsals", json={"example": "safety"})
+            rehearsal.raise_for_status()
+            report = rehearsal.json()
+            require(report["activation_allowed"] is False and report["provenance"] == "synthetic"
+                    and report["recovery"]["duplicate_counted"] is False
+                    and report["target"]["fresh_approval_required"] is True,
+                    "Portfolio rehearsal safety checks failed")
+
             # A bounded set of simultaneous asset requests also exercises the
             # static mount under a browser-like burst during first launch.
             slots = asyncio.Semaphore(16)
@@ -116,6 +132,10 @@ async def probe(build: Path, profile: Path, phase: str) -> None:
     with closing(sqlite3.connect(FORVEN_DB.as_uri() + "?mode=ro", uri=True)) as db:
         require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "SQLite integrity check failed")
         require(not db.execute("PRAGMA foreign_key_check").fetchall(), "Broken reference")
+        for table in ("portfolio_owners", "portfolio_reservations", "portfolio_strict_intents",
+                      "portfolio_decisions", "portfolio_runs"):
+            require(not db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone(),
+                    f"Offline rehearsal escaped into {table}")
         if phase == "restart":
             require(db.execute("SELECT value FROM kv WHERE key='release_probe'").fetchone() == (json.dumps("kept"),),
                     "Lost database change")
@@ -123,7 +143,8 @@ async def probe(build: Path, profile: Path, phase: str) -> None:
         with closing(sqlite3.connect(FORVEN_DB)) as db, db:
             db.execute("INSERT INTO kv(key, value) VALUES ('release_probe', ?)", (json.dumps("kept"),))
     print(json.dumps({"phase": phase, "version": expected, "files": len(files), "pages": pages,
-                      "dynamic": len(DYNAMIC), "rejected": len(UNKNOWN), "health": health["status"]}), flush=True)
+                      "dynamic": len(DYNAMIC), "rejected": len(UNKNOWN), "health": health["status"],
+                      "issues": health["issues"], "portfolio_report": report["report_id"]}), flush=True)
 
 
 def main() -> None:

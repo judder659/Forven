@@ -64,9 +64,12 @@
 		// Restoring one field to its original value clears its dirty flag,
 		// but still overrides a newly selected preset.
 		return pipelineEntries.some((entry) => {
-			if (!(entry.id in $pendingValues)) return false;
+			if (entry.type === 'requirement') return false;
+			const pending = entry.id in $pendingValues;
+			if (!pending && !(PRESET_ID in $pendingValues)) return false;
 			const expected = readByPath(bundle, entry.backendPath);
-			return expected !== undefined && !sameValue($pendingValues[entry.id], expected);
+			const actual = pending ? $pendingValues[entry.id] : $originalValues[entry.id];
+			return expected !== undefined && !sameValue(actual, expected);
 		});
 	});
 	$effect(() => {

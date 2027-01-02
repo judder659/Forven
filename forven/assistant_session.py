@@ -101,28 +101,9 @@ def get_assistant_status(thread_id: str | None = None) -> dict:
 
 def _build_assistant_tools(allow_actions: bool) -> list[dict]:
     """Anthropic-shaped tool defs for the assistant, gated by the chat tiers."""
-    from forven.agents.tool_definitions import (
-        CHAT_AUTO_READONLY_TOOL_NAMES,
-        CHAT_ASSISTANT_TOOL_NAMES,
-        _ensure_tools_imported,
-    )
+    from forven.agents.tool_definitions import brain_chat_tools
 
-    _ensure_tools_imported()
-    from forven.agents.tool_registry import _REGISTRY
-
-    # When actions are off (Ask mode), strictly limit to read-only grounding +
-    # browser navigation so the assistant cannot create, backtest, enqueue, or
-    # propose mutations.
-    allowed = CHAT_ASSISTANT_TOOL_NAMES if allow_actions else CHAT_AUTO_READONLY_TOOL_NAMES
-    out: list[dict] = []
-    for tool in _REGISTRY.values():
-        if tool.name in allowed:
-            out.append({
-                "name": tool.name,
-                "description": tool.description,
-                "input_schema": tool.input_schema,
-            })
-    return out
+    return brain_chat_tools(actions=allow_actions, streaming=True)
 
 
 def _is_confirm_tool(name: str) -> bool:
@@ -142,7 +123,7 @@ def _retry_after_seconds(exc: Exception) -> float | None:
         return None
 
 
-async def _invoke_llm_stream(llm_messages: list[dict], system: str, tools: list[dict]):
+async def _invoke_llm_stream(llm_messages: list[dict], system: str, tools: list[dict]) -> AsyncIterator[tuple[str, object]]:
     """Stream one model turn.
 
     Yields ``("text", <delta>)`` as tokens arrive, then exactly one
@@ -153,6 +134,7 @@ async def _invoke_llm_stream(llm_messages: list[dict], system: str, tools: list[
     mid-stream failure surfaces as a final ``error``. If the provider never
     starts, degrades to a one-shot text-only answer so chat stays responsive.
     """
+    from forven.agent_billing import BillingHold, agent_text, provider_attempt, settle_response
     from forven.agents.providers import get_provider
     from forven.ai import _is_rate_limit_exception, is_transient_provider_exception
     from forven.auth.store import get_token
@@ -173,32 +155,35 @@ async def _invoke_llm_stream(llm_messages: list[dict], system: str, tools: list[
     for attempt in range(len(_RETRY_BACKOFFS) + 1):
         produced = False
         try:
-            async for ev in impl.stream(model, provider_messages, system, tools, token):
-                etype = ev.get("type")
-                if etype == "text":
-                    text = ev.get("text", "")
-                    if text:
-                        produced = True
-                        yield ("text", text)
-                elif etype == "done":
-                    resp = ev.get("response")
-                    try:
-                        cost = estimate_cost_usd(provider, model, getattr(resp, "usage", {}) or {}) or None
-                    except Exception:
-                        cost = None
-                    yield ("final", {
-                        "content": getattr(resp, "text", "") or "",
-                        "tool_calls": [
-                            {"id": tc.id, "name": tc.name, "input": tc.input}
-                            for tc in (getattr(resp, "tool_calls", None) or [])
-                        ],
-                        "cost_usd": cost,
-                        "model": f"{provider}/{model}",
-                    })
-            return
+            with provider_attempt(provider, model, task_id=0, agent_id="brain", token=token) as call:
+                async for ev in impl.stream(model, provider_messages, system, tools, token):
+                    etype = ev.get("type")
+                    if etype == "text":
+                        text = ev.get("text", "")
+                        if text:
+                            produced = True
+                            yield ("text", text)
+                    elif etype == "done":
+                        resp = ev.get("response")
+                        settle_response(call, getattr(resp, "usage", None))
+                        try:
+                            cost = estimate_cost_usd(provider, model, getattr(resp, "usage", {}) or {}) or None
+                        except Exception:
+                            cost = None
+                        yield ("final", {
+                            "content": getattr(resp, "text", "") or "",
+                            "tool_calls": [
+                                {"id": tc.id, "name": tc.name, "input": tc.input}
+                                for tc in (getattr(resp, "tool_calls", None) or [])
+                            ],
+                            "cost_usd": cost,
+                            "model": f"{provider}/{model}",
+                        })
+                        return
+                raise RuntimeError("Model stream ended before a final receipt.")
         except Exception as exc:
             last_exc = exc
-            if produced:
+            if produced or isinstance(exc, BillingHold):
                 # Already streamed text this attempt — don't retry (would dup) or
                 # fall back; surface the interruption.
                 yield ("final", {"content": "", "tool_calls": [], "cost_usd": None,
@@ -217,15 +202,13 @@ async def _invoke_llm_stream(llm_messages: list[dict], system: str, tools: list[
     # Never started — degrade to a one-shot text-only answer.
     log.warning("assistant stream failed (%s/%s): %s — falling back to text-only",
                 provider, model, last_exc)
-    from forven.ai import call_ai
-
     text_messages = [
         {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
         for m in body
         if m.get("role") in {"user", "assistant"} and m.get("content")
     ]
     try:
-        text = await call_ai(provider=provider, model=model, messages=text_messages, system=system or None)
+        text = await agent_text(provider, model, messages=text_messages, system=system or None)
     except Exception as fallback_exc:
         yield ("final", {"content": "", "tool_calls": [], "cost_usd": None,
                          "model": f"{provider}/{model}", "error": str(fallback_exc)})

@@ -1,24 +1,10 @@
-"""Switch on the deflated-Sharpe gate and the research holdout once, at startup.
+"""Apply the historical readiness migration once at startup.
 
-The live-capital readiness review (2026-10-01) found both overfitting guards off
-by default: the gauntlet->paper gate never rejected on the Deflated Sharpe Ratio,
-and research saw every bar the gauntlet then tested it on. The defaults are now
-on, but a default alone reaches few installs: the pipeline config is stored
-fully materialized (``policy.load_pipeline_config`` heals KV to the merged
-dict), so an existing install keeps an explicit ``deflated_sharpe_gate_enabled:
-False`` forever.
-
-``apply_readiness_checks()`` runs from the API bootstrap. The first time, it
-turns both guards on in the stored settings and records that it did, so an
-operator who switches either off afterwards keeps it off. Every time, it stamps
-the holdout's ``established_at`` when the holdout is on without one: strategies
-created before that moment saw the held-back data and are exempt, and with no
-stamp ``research_holdout.is_contaminated`` exempts every strategy, which would
-leave the holdout sealing research while testing nothing.
-
-Neither guard re-judges a strategy already in paper or live: the DSR gate runs
-only on the gauntlet->paper hop, and the holdout exempts strategies created
-before it was established.
+On profiles missing the migration marker, a stored disabled deflated-Sharpe
+gate is switched on. An absent switch retains the current policy default.
+The migration also enables and dates the research holdout. Settings saved
+after migration survive subsequent restarts. Strategies created before the
+holdout was established remain exempt.
 
 ``apply_dsr_scope_migration()`` (2026-10-15) stores the deflated-Sharpe scope
 keys once, only where a stored config lacks them, so an operator's explicit
@@ -58,8 +44,7 @@ SETTINGS_STORAGE_KEY = "forven:settings"
 
 
 def _enable_dsr_gate(pipeline_config: Any) -> bool:
-    """Flip a stored ``deflated_sharpe_gate_enabled: False`` on (mutates). No stored
-    key means the code default (on) already applies."""
+    """Enable an existing switch once. Leave missing values to the policy default."""
     if not isinstance(pipeline_config, dict):
         return False
     rob = pipeline_config.get("robustness_thresholds")
@@ -118,12 +103,16 @@ def _update_holdout(settings: dict[str, Any], *, enable: bool) -> dict[str, Any]
     Returns what changed: ``{"enabled": bool, "established_at": str | None}``.
     """
     changed: dict[str, Any] = {"enabled": False, "established_at": None}
-    research = settings.get("research_settings")
+    research = settings.get("research_settings", {})
     if not isinstance(research, dict):
-        research = {}
-    block = research.get("research_holdout")
+        return changed
+    block = research.get("research_holdout", {})
     if not isinstance(block, dict):
-        block = {}
+        # Only seed an absent policy. Replacing an unreadable saved block
+        # could change the sealed period and its family ledger.
+        return changed
+    if "enabled" in block and block["enabled"] not in (True, False):
+        return changed
     effective = bool(block.get("enabled", HOLDOUT_DEFAULTS["enabled"]))
 
     if enable and not effective:
@@ -162,9 +151,10 @@ def apply_readiness_checks(
             summary["dsr_enabled"] = True
 
     settings = kv_get(SETTINGS_STORAGE_KEY, {})
-    if not isinstance(settings, dict):
-        settings = {}
-    summary["holdout"] = _update_holdout(settings, enable=first_run)
+    summary["holdout"] = (
+        _update_holdout(settings, enable=first_run) if isinstance(settings, dict)
+        else {"enabled": False, "established_at": None}
+    )
     if summary["holdout"]["enabled"] or summary["holdout"]["established_at"]:
         kv_set(SETTINGS_STORAGE_KEY, settings)
 

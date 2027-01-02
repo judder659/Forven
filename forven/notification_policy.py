@@ -127,6 +127,9 @@ def resolve_notification_policy(
         "send_to_discord": False,
     }
 
+    if event_type == "live_engine_review":
+        # Only the local operator panel can review and confirm this group.
+        return {**policy, "cooldown_seconds": 86400}
     if event_type == "approval_required":
         policy.update(
             delivery_mode="discord_immediate",
@@ -197,8 +200,8 @@ def resolve_notification_policy(
             send_to_discord=bool(prefs.get("trade_blocked_to_discord", True)),
             cooldown_seconds=3600,
         )
-    elif event_type == "probation_cost_held":
-        # The probation netted-cost sweep runs hourly; held trades persist
+    elif event_type in {"probation_cost_held", "live_cost_held"}:
+        # The netted-cost sweep runs hourly; held trades persist
         # until reviewed or fixed, so coalesce repeats to once per 24h per
         # strategy/trade-set/reason key.
         policy.update(

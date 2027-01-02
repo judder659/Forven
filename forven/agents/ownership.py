@@ -14,6 +14,7 @@ import logging
 from forven.db import get_db
 from forven.roster import (
     STAGE_OWNER_GUARD as _STAGE_TO_OWNER_GUARD,
+    is_experiment_review,
     normalize_agent_id as _normalize_agent_id,
     normalize_stage_key as _normalize_stage_guard,
 )
@@ -54,6 +55,8 @@ def _check_task_owner(
     """Verify that the current strategy owner matches the worker owner."""
     normalized_agent = _normalize_agent_id(agent_id)
     normalized_task_type = str(task_type or "").strip().lower()
+    if is_experiment_review(normalized_agent, normalized_task_type):
+        return None, False
 
     # strategy-developer codes containers at any stage; ownership is irrelevant.
     # A creation task's own strategy passes to the pipeline while the task may

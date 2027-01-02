@@ -8,23 +8,26 @@
 	 * When a `fallback_to` is present it's stated explicitly. Links to the Health
 	 * tab. Polls ~30s, mirroring AgentProviderBanner.
 	 */
-	import { onDestroy, onMount } from 'svelte';
+	import { onMount } from 'svelte';
 	import { goto } from '$app/navigation';
-	import { getProviderHealth, type ProviderRuntimeHealth } from '$lib/api';
+	import { getAgentProviderHealth, type ProviderRuntimeHealth } from '$lib/api';
+	import { createRealtimeRefresh } from '$lib/utils/realtime';
 
 	let runtime: ProviderRuntimeHealth[] = [];
 	export let showWarning = false;
 	export let expanded = true;
 	let dismissed = false;
-	let pollTimer: ReturnType<typeof setInterval> | null = null;
-
 	const POLL_MS = 30_000;
 	const SESSION_KEY = 'forven.connection_health_banner.dismissed';
 
 	async function refresh() {
 		try {
-			const res = await getProviderHealth();
-			runtime = res.runtime ?? [];
+			const res = await getAgentProviderHealth();
+			// A partial response cannot clear an existing provider warning.
+			if (Array.isArray(res?.runtime) && res.runtime.every(row =>
+				row && typeof row.provider === 'string' && typeof row.state === 'string')) {
+				runtime = res.runtime;
+			}
 		} catch {
 			// Best-effort hint; leave the prior state on error.
 		}
@@ -70,7 +73,7 @@
 	}
 
 	function openHealth() {
-		goto('/agents?tab=health');
+		goto('/agents?tab=providers');
 	}
 
 	onMount(() => {
@@ -79,15 +82,11 @@
 		} catch {
 			dismissed = false;
 		}
-		void refresh();
-		pollTimer = setInterval(() => void refresh(), POLL_MS);
-	});
-
-	onDestroy(() => {
-		if (pollTimer !== null) {
-			clearInterval(pollTimer);
-			pollTimer = null;
-		}
+		const updates = createRealtimeRefresh(refresh, {
+			fallbackMs: POLL_MS, pollWhenWsOfflineOnly: false, wsEvents: [],
+		});
+		updates.start();
+		return updates.stop;
 	});
 </script>
 

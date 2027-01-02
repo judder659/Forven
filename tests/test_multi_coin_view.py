@@ -39,7 +39,7 @@ def _insert_trade(conn, sid: str, i: int, asset: str, *, status: str, pnl_usd: f
         "pnl_usd, execution_type, opened_at, closed_at, signal_data) "
         "VALUES (?, ?, ?, ?, 'long', ?, ?, ?, ?, 1, ?, 'paper', ?, ?, ?)",
         (f"t-{sid}-{i}", sid, sid, asset, status, entry, entry if status == "CLOSED" else None, size, pnl_usd,
-         opened, closed, json.dumps({"container_weight": 0.5})),
+         opened, closed, json.dumps({"container_weight": 0.5, "pnl_is_equity_fraction": True})),
     )
 
 
@@ -103,7 +103,9 @@ def test_paper_session_names_each_coin_and_prices_legs_on_their_own_coin(forven_
         _insert_trade(conn, "S-MCP", 2, "UNI", status="CLOSED", pnl_usd=6.0)
         _insert_trade(conn, "S-MCP", 3, "UNI", status="OPEN", entry=5.0, size=10.0)
     _freeze("S-MCP", ["ETH", "UNI"])
-    kv_set("daemon_state", {"last_prices": {"ETH/USDT": 2500.0, "UNI/USDT": 6.0}})
+    kv_set("daemon_state", {
+        "last_tick_ts": datetime.now(timezone.utc).timestamp(), "last_prices": {"ETH/USDT": 2500.0, "UNI/USDT": 6.0},
+    })
 
     session = next(s for s in paper_domain._collect_compat_paper_sessions() if s["strategy_id"] == "S-MCP")
     assert sorted(t["symbol"] for t in session["trades"]) == ["ETH/USDT", "UNI/USDT"]
@@ -152,7 +154,9 @@ def test_manual_close_of_a_leg_is_priced_on_its_own_coin(forven_db):
         _insert_paper_strategy(conn, "S-MCX")
         _insert_trade(conn, "S-MCX", 1, "UNI", status="OPEN", entry=5.0, size=10.0)
     _freeze("S-MCX", ["ETH", "UNI"])
-    kv_set("daemon_state", {"last_prices": {"ETH/USDT": 2500.0, "UNI/USDT": 6.0}})
+    kv_set("daemon_state", {
+        "last_tick_ts": datetime.now(timezone.utc).timestamp(), "last_prices": {"ETH/USDT": 2500.0, "UNI/USDT": 6.0},
+    })
     session_id = next(s["id"] for s in paper_domain._collect_compat_paper_sessions() if s["strategy_id"] == "S-MCX")
 
     session, trade = paper_control._resolve_open_trade(session_id)
@@ -243,3 +247,14 @@ def test_scanner_records_each_added_coin_from_when_it_was_added(forven_db):
     coins, since = scanner._paper_container("S-SC", {"asset": "BTC"})
     assert coins == ["BTC", "SOL", "ADA"]
     assert since == {"BTC": FROZEN_AT, "SOL": FROZEN_AT, "ADA": "2026-10-20T16:00:00+00:00"}
+
+
+def test_incomplete_coin_results_expose_only_the_measured_subtotal() -> None:
+    rows = multi_coin.coin_breakdown(
+        [{"coin": "BTC", "pnl": -.25}, {"coin": "BTC", "pnl": None}, {"coin": "ETH", "pnl": 0}],
+        [], ["BTC", "ETH"], "BTC",
+    )
+    btc, eth = rows
+    assert btc["closed_count"] == 2 and btc["measured_count"] == 1 and btc["incomplete_count"] == 1
+    assert btc["measured_net_pnl_usd"] == -.25 and btc["realized_pnl_usd"] is None
+    assert eth["measurement_status"] == "complete" and eth["realized_pnl_usd"] == 0

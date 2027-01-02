@@ -27,6 +27,8 @@ import {
 import { backupKey } from './failover';
 
 export const BRAIN_ID = 'brain';
+export const SKEPTIC_ID = '@skeptic';
+export const DEFAULT_SKEPTIC_KEY = 'openai:gpt-6.2-sol';
 export const AUX_KINDS: BrainAuxiliaryTaskKind[] = ['recall', 'skill_extraction', 'approval'];
 
 export const AUX_META: Record<BrainAuxiliaryTaskKind, { label: string; help: string }> = {
@@ -114,6 +116,13 @@ export function draftFromServer(
 	for (const row of rows) {
 		const agent = byId.get(row.id);
 		draftAgents[row.id] = { key: toKey(agent?.model, agent?.model_id), fallbacks: chainToKeys(chains[`agent:${row.id}`]) };
+	}
+	if (!byId.has(SKEPTIC_ID)) {
+		rows.push({ id: SKEPTIC_ID, name: 'Skeptic' });
+		draftAgents[SKEPTIC_ID] = {
+			key: toKey(policy?.skeptic?.provider, policy?.skeptic?.model_id) || DEFAULT_SKEPTIC_KEY,
+			fallbacks: chainToKeys(chains[`agent:${SKEPTIC_ID}`]),
+		};
 	}
 	const aux = {} as Record<BrainAuxiliaryTaskKind, Slot>;
 	for (const kind of AUX_KINDS) {
@@ -283,6 +292,7 @@ export async function saveRouting(
 	if (Object.keys(auxPayload).length > 0) await updateBrainAuxiliary(auxPayload);
 
 	for (const agent of agents) {
+		if (agent.id === SKEPTIC_ID) continue;
 		const next = draft.agents[agent.id]?.key ?? '';
 		if (next === (base.agents[agent.id]?.key ?? '')) continue;
 		const entry = fromKey(next);
@@ -309,6 +319,29 @@ export async function saveRouting(
 	for (const kind of AUX_KINDS) saveChain(`aux:${kind}`, base.aux[kind], draft.aux[kind]);
 	const brainKey = draft.agents[BRAIN_ID]?.key ?? '';
 	const primaryChanged = Boolean(brainKey && brainKey !== base.agents[BRAIN_ID]?.key);
-	if (!primaryChanged && Object.keys(fallback_chains).length === 0) return policy;
-	return updateForvenModelPolicy(primaryChanged ? withDerivedPrimary({ fallback_chains }, brainKey, policy) : { fallback_chains });
+	const skepticKey = draft.agents[SKEPTIC_ID]?.key ?? '';
+	const skepticChanged = Boolean(skepticKey && skepticKey !== base.agents[SKEPTIC_ID]?.key);
+	const skepticEntry = skepticChanged ? fromKey(skepticKey) : null;
+	if (!primaryChanged && !skepticEntry && Object.keys(fallback_chains).length === 0) return policy;
+	const policyPayload: ForvenModelPolicyUpdatePayload = {
+		...(Object.keys(fallback_chains).length > 0 ? { fallback_chains } : {}),
+		...(skepticEntry ? { skeptic: skepticEntry } : {}),
+	};
+	return updateForvenModelPolicy(primaryChanged ? withDerivedPrimary(policyPayload, brainKey, policy) : policyPayload);
+}
+
+/** Group secondary assignments only. A disconnected primary still needs its own model choice. */
+export function secondaryRoutes(draft: RoutingDraft, provider: string): Slot[] {
+	return [...Object.values(draft.agents), ...Object.values(draft.aux)]
+		.filter(slot => slot.fallbacks.some(key => providerOfKey(key) === provider));
+}
+
+export function withoutSecondaryProvider(draft: RoutingDraft, provider: string): RoutingDraft {
+	const next = cloneDraft(draft);
+	if (!provider) return next;
+	for (const slot of secondaryRoutes(next, provider)) {
+		slot.fallbacks = slot.fallbacks.filter(key => providerOfKey(key) !== provider);
+	}
+	if (providerOfKey(next.backup.key) === provider) next.backup.key = '';
+	return next;
 }

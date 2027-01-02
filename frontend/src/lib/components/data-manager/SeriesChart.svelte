@@ -84,7 +84,7 @@
 				nextResolution = result.resolution;
 				nextRaw = result.raw;
 			} else {
-				const result = await getStreamPoints(ref.symbol, ref.stream ?? 'funding', { timeframe: ref.timeframe, start, end, max_points: MAX_POINTS }, signal);
+				const result = await getStreamPoints(ref.symbol, ref.stream ?? 'funding', { timeframe: ref.timeframe, venue: ref.venue, start, end, max_points: MAX_POINTS }, signal);
 				lineColumn = result.columns.find((c) => c !== 'timestamp' && c !== 't') ?? result.columns[0] ?? '';
 				next = result.points
 					.map((p) => {

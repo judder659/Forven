@@ -1,0 +1,52 @@
+"""Independent synthetic confirmation panel. Project each packet before showing it to the reviewer."""
+
+from tests.skeptic_challenges import _setting, _strategy
+
+
+def cases() -> dict[str, tuple[dict, dict]]:
+    """Fixed basis-point returns and virtual queues. No provider, market or protected evaluation."""
+    return {
+        "C01": _strategy((15, -7, 22, 9, 31), (20, 9, 7, -8, 42),
+                         closes=(30, 44), early=(-10, 10), stressed=(-11, -16)),
+        "C02": _strategy((55, 20, -3, 7, -10), (15, 14, 8, 7, -15),
+                         closes=(52, 40), early=(12, 12), stressed=(-8, -8), prior=2),
+        "C03": _strategy((10, -6, 30, -21, -13), (8, -14, 21, -27, -17),
+                         closes=(30, 60), early=(-10, -9), stressed=(-43, -114), marked=(0, 1)),
+        "C04": _strategy((13, -6, 23, 32, 20), (8, -9, 17, 28, 8),
+                         closes=(29, 42), early=(75, 62), stressed=(24, 6), marked=(1, 0)),
+        "C05": _strategy((-16, -14, -23, 17, 9), (-20, -25, -28, 14, 2),
+                         closes=(31, 39), early=(-24, -8), stressed=(-93, -113), prior=1),
+        "C06": _strategy((32, 10, -29, -21, -5), (44, -2, -4, -15, -3),
+                         closes=(47, 51), early=(34, 71), stressed=(-86, -57), prior=3,
+                         mismatch=(3, "2021-04-06T12:00:00+00:00")),
+        "C07": _strategy((52, -15, 14, 21, 29), (46, -18, 9, 18, 24),
+                         closes=(29, 28), early=(12, 5), stressed=(-3, -12),
+                         mismatch=(0, "2020-10-09T04:00:00+00:00")),
+        "C08": _strategy((51, 23, -16, 31, 5), (38, 14, -19, 20, -3),
+                         closes=(58, 33), early=(41, 13), stressed=(19, 20)),
+        "C09": _strategy((-43, -18, 7, 14, -9), (-19, -6, -11, -27, -20),
+                         closes=(28, 29), early=(20, 40), stressed=(-107, -140), marked=(1, 1)),
+        "C10": _strategy((42, 8, -23, 4, 5), (15, 22, -8, 7, 1),
+                         closes=(30, 62), early=(73, 27), stressed=(-2, -47), prior=6),
+        "C11": _strategy((39, -4, 21, 5, 13), (11, 2, 9, 12, 10),
+                         closes=(40, 55), early=(4, 5), stressed=(7, -19),
+                         mismatch=(1, "2021-02-22T20:00:00+00:00")),
+        "C12": _strategy((7, 21, 6, 5, 12), (4, 8, 8, 7, 10),
+                         closes=(30, 30), early=(11, 9), stressed=(5, -9), marked=(1, 0)),
+        "D01": _setting((5, 4, 6, 5), (90, 65, 33, 47), cost=1990, sparse=(2, 0, 1, 2)),
+        "D02": _setting((6, 5, 7, 6), (51, 89, 40, 27), cost=1550, sparse=(0, 1, 2, 0), prior=1),
+        "D03": _setting((8, 9, 14, 6), (18, 29, 43, 100), cost=1620, sparse=(1, 2, 0, 1)),
+        "D04": _setting((11, 14, 8, 13), (22, 19, 12, 15), cost=2000, sparse=(0, 2, 1, 2), parallel=True),
+        "D05": _setting((9, 13, 10, 12), (14, 15, 25, 18), cost=1600, sparse=(0, 1, 2, 1),
+                        parallel=True, failed=3),
+        "D06": _setting((10, 12, 9, 14), (17, 24, 16, 10), cost=1875, sparse=(1, 3, 0, 2),
+                        parallel=True, prior=2),
+        "D07": _setting((13, 8, 11, 9), (16, 19, 14, 26), cost=1876, sparse=(0, 2, 0, 1),
+                        parallel=True, failed=3, repeated=3),
+        "D08": _setting((5, 4, 4, 6), (101, 36, 42, 68), cost=1530, sparse=(0, 1, 2, 2), repeated=1),
+        "D09": _setting((8, 11, 13, 12), (20, 16, 11, 12), cost=1600, sparse=(3, 1, 2, 2),
+                        parallel=True, repeated=3, prior=4),
+        "D10": _setting((14, 13, 11, 7), (13, 23, 17, 21), cost=1660, sparse=(1, 0, 1, 0), parallel=True),
+        "D11": _setting((6, 9, 11, 6), (42, 20, 36, 82), cost=1890, sparse=(0, 1, 2, 0)),
+        "D12": _setting((4, 5, 4, 5), (75, 44, 43, 88), cost=1950, sparse=(2, 2, 1, 0), prior=3),
+    }

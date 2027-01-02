@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from forven import config
-from forven.storage_archive import state
+from forven.storage_archive import state, store
 from forven.storage_archive.codec import ArchiveError
 
 PHRASE = "a private test recovery phrase"
@@ -118,7 +118,7 @@ def test_public_read_has_no_unlock_material_and_offline_disconnect_preserves_fil
 def test_revision_and_expanded_removal_require_a_fresh_test(
     drive: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(state, "_same_volume", lambda p: False)
+    monkeypatch.setattr(store.ArchiveStore, "same_volume", lambda *_: False)
     original = _connect(drive)
     changes = dict(_settings(drive), minimum_days=70)
     state.configure(original["revision"], changes, ticket=None, passphrase=None)

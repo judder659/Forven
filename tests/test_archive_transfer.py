@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from forven import config, scheduler
 from forven.db import get_db
-from forven.storage_archive import codec, jobs, sources, state, transfer, usage
+from forven.storage_archive import codec, jobs, sources, state, store, transfer, usage
 
 PHRASE = "local recovery passphrase for fixtures"
 URL = "/api/system/storage"
@@ -59,7 +59,7 @@ def _backup(day: int = 1, kind: str = "scheduled") -> Path:
 
 def _connect(folder: Path, monkeypatch: pytest.MonkeyPatch, *, remove: bool = True, auto: bool = False) -> dict:
     if remove:
-        monkeypatch.setattr(state, "_same_volume", lambda _: False)
+        monkeypatch.setattr(store.ArchiveStore, "same_volume", lambda *_: False)
     probe = state.probe(str(folder))
     settings = dict(directory=str(folder), results=True, backups=True, remove_local=remove,
                     minimum_days=90, automatic=auto)
@@ -73,7 +73,9 @@ def _wait(revision: str) -> dict:
         report = jobs.status(revision)
         if report and report["state"] != "running":
             with jobs._lock().acquire(timeout=4):
-                return report
+                terminal = jobs.status(revision)
+                assert terminal and terminal["id"] == report["id"] and terminal["state"] != "running"
+                return terminal
         time.sleep(.01)
     pytest.fail("Archive job did not finish")
 
@@ -84,6 +86,18 @@ def _run(saved: dict) -> dict:
     assert _wait(revision)["state"] == "complete"
     jobs.start(revision, preview_id=initial["id"])
     return _wait(revision)
+
+
+def test_file_version_matches_readback_after_rename_and_detects_later_changes(tmp_path: Path) -> None:
+    pending = tmp_path / ".pending"
+    pending.write_bytes(b"archive")
+    published = pending.rename(tmp_path / "result.fva")
+    # Give the file a write time distinct from its creation time on Windows.
+    os.utime(published, (1_700_000_000, 1_700_000_000))
+    baseline = store.readback_version(published)
+    assert store.file_version(published) == baseline
+    os.utime(published, (1_700_000_000, 1_700_000_005))
+    assert store.file_version(published) != baseline
 
 
 def test_only_cold_completed_owned_results_and_closed_scheduled_snapshots(
@@ -174,7 +188,7 @@ def test_loss_of_permission_or_identity_keeps_the_local_copy(
     elif fault == "corrupt":
         copy.path.write_bytes(b"partial")
     elif fault == "same_device":
-        monkeypatch.setattr(state, "_same_volume", lambda _: True)
+        monkeypatch.setattr(store.ArchiveStore, "same_volume", lambda *_: True)
     elif fault == "disconnect":
         state.disconnect(saved["revision"])
     elif fault == "missing":
@@ -208,8 +222,27 @@ def test_damaged_snapshot_stays_local(drive: Path, monkeypatch: pytest.MonkeyPat
     saved = _connect(drive, monkeypatch)
     path = _backup()
     path.write_text("invalid snapshot")
-    assert "SQLite" in _run(saved)["message"]
+    terminal = _run(saved)
+    assert terminal["state"] == "error" and "SQLite" in terminal["message"]
+    assert terminal["verified_files"] == terminal["freed_bytes"] == 0
+    job = state.local() / "job.json"
+    lookup = Path.lstat
+    misses = 0
+
+    def replaced(record: Path) -> os.stat_result:
+        nonlocal misses
+        info = lookup(record)
+        if record == job and misses < 3:
+            misses += 1
+            fields = list(info)
+            fields[3] = 0  # original file was unlinked by a replacement
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", replaced)
+    assert jobs.status(saved["revision"]) == terminal and misses == 3
     assert path.read_text() == "invalid snapshot"
+    assert not list(state.target(saved).glob("*.fva"))
 
 
 def test_copy_only_is_idempotent_and_a_job_lock_prevents_overlap(drive: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -222,6 +255,23 @@ def test_copy_only_is_idempotent_and_a_job_lock_prevents_overlap(drive: Path, mo
     assert original.exists() and len(list(state.target(saved).glob("*.fva"))) == 1
     state.save_json("job.json", {"state": "running", "revision": saved["revision"]})
     assert jobs.status(saved["revision"])["state"] == "error"
+
+
+@pytest.mark.parametrize("revision", ["current", "reconfigured"])
+def test_archive_status_returns_the_current_receipt_after_lock_acquisition(
+    drive: Path, monkeypatch: pytest.MonkeyPatch, revision: str,
+) -> None:
+    state.save_json("job.json", {"revision": "current", "state": "running", "verified_files": 0})
+    terminal = {"state": "complete", "verified_files": 2}
+    original_lock = jobs._lock
+
+    def finish_before_lock():
+        state.save_json("job.json", {"revision": revision, **terminal})
+        return original_lock()
+
+    monkeypatch.setattr(jobs, "_lock", finish_before_lock)
+    assert jobs.status("current") == (terminal if revision == "current" else None)
+    assert state.read_json("job.json") == {"revision": revision, **terminal}
 
 
 def test_api_does_not_echo_passphrases_or_touch_remote_on_get(
@@ -428,8 +478,8 @@ def test_archive_status_windows_open_conflict(
                 raise PermissionError(errno.EACCES, "Permission denied", path)
         return original(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(state, "sys", SimpleNamespace(platform="win32"))
-    monkeypatch.setattr(state, "time", SimpleNamespace(sleep=waits.append))
+    monkeypatch.setattr(store, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(store, "time", SimpleNamespace(sleep=waits.append))
     monkeypatch.setattr(os, "open", open_record)
     if denials < 3:
         assert jobs.status("current") == {"state": "complete"}
@@ -440,7 +490,7 @@ def test_archive_status_windows_open_conflict(
     assert waits == [0.01, 0.02][:denials]
 
 
-@pytest.mark.parametrize("updates", [1, 2, 3])
+@pytest.mark.parametrize("updates", [1, 2, 3, 5, 6])
 def test_status_reopens_a_replaced_job_record(
     drive: Path, monkeypatch: pytest.MonkeyPatch, updates: int,
 ) -> None:
@@ -460,13 +510,13 @@ def test_status_reopens_a_replaced_job_record(
         return info
 
     monkeypatch.setattr(Path, "lstat", publish)
-    if updates < 3:
+    if updates < 6:
         assert jobs.status("current") == {"state": "complete", "verified_files": updates}
         assert lookups == updates + 1
     else:
         with pytest.raises(codec.ArchiveError, match="unreadable"):
             jobs.status("current")
-        assert lookups == 3
+        assert lookups == 6
 
 
 def test_status_never_reads_a_linked_replacement(drive: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -514,3 +564,52 @@ def test_status_rejects_a_record_that_disappears_during_retry(drive: Path, monke
     with pytest.raises(codec.ArchiveError, match="unreadable"):
         jobs.status("current")
     assert lookups == 2
+
+
+def test_direct_schedule_moves_only_results_and_manual_review_can_move_old_backups(
+    drive: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old = _backup()
+    cold = _result("cold")
+    saved = _connect(drive, monkeypatch, auto=True)
+    monkeypatch.setattr(scheduler, "_after_backup", jobs.after_backup)
+    monkeypatch.setattr(transfer, "_cache_snapshot", lambda *_: pytest.fail("unexpected cache"))
+    job = dict(id="backup", command="db_backup", name="Scheduled backup", payload=json.dumps({"kind": "db_backup"}))
+    assert asyncio.run(scheduler.run_job(job)) == ("ok", None)
+    report = _wait(saved["revision"])
+    assert report["state"] == "complete" and report["verified_files"] == 1
+    assert old.exists() and not cold.exists()
+    root = state.target(saved)
+    assert len(list(root.glob("*.fva"))) == 2
+    size = old.stat().st_size
+    digest = hashlib.sha256(old.read_bytes()).hexdigest()
+    manual = _run(saved)
+    assert manual["state"] == "complete" and manual["freed_bytes"] == size
+    assert not old.exists() and not (config.FORVEN_HOME / "backups/archive-cache").exists()
+    receipts = [codec.verify(path, phrase=PHRASE) for path in root.glob("*.fva")]
+    assert len(receipts) == 3
+    assert {item.name: item.sha256 for item in receipts}[old.name] == digest
+
+
+def test_unrelated_db_write_during_retire_does_not_starve_local_removal(
+    drive: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved = _connect(drive, monkeypatch)
+    path = _result("bt_busy_db")
+    size = path.stat().st_size
+    source, = sources.select(saved)
+    copy = transfer.send(source, saved, state.archive_key(saved))
+    orig_eligible = sources.eligible
+
+    def eligible_with_concurrent_activity(conn, items, days):
+        selected = orig_eligible(conn, items, days)
+        with get_db() as writer:
+            writer.execute(
+                "INSERT INTO activity_log(level, source, message, created_at) "
+                "VALUES ('info', 'test', 'heartbeat', datetime('now'))"
+            )
+        return selected
+
+    monkeypatch.setattr(sources, "eligible", eligible_with_concurrent_activity)
+    assert transfer.retire_results([copy], saved) == (size, 0)
+    assert not path.exists()

@@ -37,7 +37,7 @@ def test_put_research_settings_merges_nested_values(forven_db):
     assert research_settings["external_benchmarking_enabled"] is False
     assert research_settings["strategy_creation_daily_budget"] == 20
     assert research_settings["research_holdout"]["min_trades"] == 9
-    assert research_settings["research_holdout"]["max_family_shots"] == 3
+    assert research_settings["research_holdout"]["max_family_shots"] == 5
     assert "lane_weights" not in research_settings
 
     persisted = core.get_settings()

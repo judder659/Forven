@@ -5,13 +5,17 @@
 	export let state: ProbationState = 'active';
 	export let sizePct: number | null = null;
 	export let compact = false;
+	export let sharedPool = false;
 
-	$: label = state === 'paused' ? 'PROBATION · PAUSED' : state === 'demoting' ? 'PROBATION · DEMOTING' : 'PROBATION';
+	$: label = sharedPool
+		? state === 'paused' ? 'LIVE · PAUSED' : state === 'demoting' ? 'RETURNING TO PAPER' : 'FIRST LIVE CHECK'
+		: state === 'paused' ? 'PROBATION · PAUSED' : state === 'demoting' ? 'PROBATION · DEMOTING' : 'PROBATION';
 	$: title =
 		state === 'demoting'
 			? 'Being demoted to paper: no new entries, the open trade runs to its exit'
 			: state === 'paused'
-				? 'Live on probation, paused: no new entries'
+				? 'Live entries paused'
+				: sharedPool ? 'Shared pool execution check. Normal size requires verified settlement.'
 				: `Live on probation at ${sizePct ?? '?'}% of normal size until its live trades confirm the backtest`;
 </script>
 

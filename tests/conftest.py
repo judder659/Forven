@@ -51,12 +51,12 @@ def _restore_event_loop_policy():
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",
-        "dsr_gate_default: keep the deflated-Sharpe gate at its production default (on)",
+        "dsr_gate_default: keep the configured deflated-Sharpe default without a test override",
     )
     config.addinivalue_line(
         "markers",
         "gate_plan_defaults: keep the 2026-10 gate plan's production defaults (research "
-        "paper door, sequential live gate, capped paper pool)",
+        "paper door, sequential live gate, optional paper pool cap)",
     )
 
 
@@ -67,8 +67,7 @@ _SEEN_PIPELINE_DEFAULTS: dict[int, dict] = {}
 @pytest.fixture(autouse=True)
 def _dsr_gate_off_in_tests(request, monkeypatch):
     """Gate tests build minimal fixtures (often no backtest row), and the
-    deflated-Sharpe gate, on in production since the 2026-10 readiness review,
-    would block all of them with dsr_unavailable before the check under test
+    deflated-Sharpe gate, when enabled, would block them with dsr_unavailable before the check under test
     runs. Tests start with it off, as before; tests of the DSR gate enable it
     in their config, and ``@pytest.mark.dsr_gate_default`` keeps the default."""
     if request.node.get_closest_marker("dsr_gate_default"):
@@ -128,7 +127,6 @@ def _clear_data_manager_caches() -> None:
     for module_name, clear in (
         ("forven.dataeng.consumers", "clear_consumer_cache"),
         ("forven.dataeng.sla", "clear_policy_cache"),
-        ("forven.dataeng.collector", "invalidate_snapshot"),
         ("forven.dataeng.contracts", "clear_caches"),
         ("forven.dataeng.fingerprint", "clear_cache"),
         ("forven.dataeng.storage", "invalidate_inventory"),
@@ -136,6 +134,11 @@ def _clear_data_manager_caches() -> None:
         module = sys.modules.get(module_name)
         if module is not None and hasattr(module, clear):
             getattr(module, clear)()
+    collector = sys.modules.get("forven.dataeng.collector")
+    if collector is not None and hasattr(collector, "invalidate_snapshot"):
+        # No lake writes happened. Broadcasting a cross-worker invalidation
+        # creates an empty database before the fixture can publish its image.
+        collector.invalidate_snapshot(shared=False)
     manager_module = sys.modules.get("forven.data_manager")
     if manager_module is not None and hasattr(manager_module, "_stats_synced_at"):
         # A test that pins the telemetry in memory (_stats_loaded = True) must
@@ -277,7 +280,7 @@ def _isolated_profile(tmp_path: Path) -> Iterator[Path]:
     import forven.db as db_mod
     import forven.workspace as workspace
 
-    from forven import secret_storage
+    from forven import backups, secret_storage
     from forven.auth import store as auth_store
 
     # Imported path aliases are independent of cfg. A shared AUTH_FILE or key
@@ -299,6 +302,7 @@ def _isolated_profile(tmp_path: Path) -> Iterator[Path]:
             CONFIG_FILE=home / "config.json", WORKSPACE_DIR=home / "workspace", LEGACY_WORKSPACE_DIR=legacy,
         ),
         patch.object(cfg, "DATA_DIR", home / "data", create=True),
+        patch.multiple(backups, FORVEN_HOME=home, FORVEN_DB=db_path),
         patch.multiple(
             db_mod, FORVEN_DB=db_path, FORVEN_HOME=home, AUTH_FILE=auth_file,
             WORKSPACE_DIR=cfg.WORKSPACE_DIR, LEGACY_WORKSPACE_DIR=legacy,

@@ -7,6 +7,11 @@ export const originalValues = writable<Record<string, unknown>>({});
 // Sections derive their display `currentValues` from originals + pending.
 export const pendingValues = writable<Record<string, unknown>>({});
 export const savingSettings = writable(false);
+export const walletSettingsWrites = writable(0);
+// Only flags leave the local panel. Provider credentials stay inside its draft.
+export const researchGuard = writable({ dirty: false, saving: false });
+export const PROFILE_GUARD = Symbol('operator profile navigation guard');
+export type ProfileGuard = { dirty: boolean; saving: boolean };
 
 // An older preset may still include an obsolete switch for a mandatory rule.
 const requirements = new Set(SETTINGS_MANIFEST.filter((entry) => entry.type === 'requirement').map((entry) => entry.id));
@@ -22,6 +27,10 @@ function equal(a: unknown, b: unknown): boolean {
 export function markField(id: string, value: unknown): void {
   if (requirements.has(id)) return;
   const original = get(originalValues)[id];
+  if (equal(value, original) && !get(savingSettings)) {
+    revertField(id);
+    return;
+  }
   dirtyFields.update((set) => {
     const next = new Set(set);
     if (equal(value, original)) next.delete(id);
@@ -29,6 +38,17 @@ export function markField(id: string, value: unknown): void {
     return next;
   });
   pendingValues.update((p) => ({ ...p, [id]: value }));
+}
+
+/** Rebase drafts on a fresh read. Keep edits back to the old value while a
+ * write is in flight so the write can acknowledge only the values it sent. */
+export function rebaseOriginals(fresh: Record<string, unknown>): void {
+  const saving = get(savingSettings);
+  const pending = Object.fromEntries(Object.entries(get(pendingValues))
+    .filter(([id, value]) => saving || !equal(value, fresh[id])));
+  originalValues.set(fresh);
+  pendingValues.set(pending);
+  dirtyFields.set(new Set(Object.keys(pending).filter((id) => !equal(pending[id], fresh[id]))));
 }
 
 export function revertField(id: string): void {

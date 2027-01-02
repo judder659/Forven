@@ -1,0 +1,52 @@
+/* Common page chrome for the system and account workspaces. */
+.work-page {
+	max-width: 1440px;
+	margin-inline: auto;
+	padding: clamp(12px, 1.65vw, 26px);
+	padding-bottom: 40px;
+	font-size: 14px;
+	color: #e9f1fe;
+	font-variant-numeric: tabular-nums;
+	overflow-wrap: anywhere;
+}
+.work-stack { display: flex; flex-direction: column; gap: 16px; }
+.work-stack > * { min-width: 0; }
+.work-heading, .work-actions, .work-button, .work-card-heading, .work-tabs, .work-tabs > * {
+	display: flex; align-items: center; gap: 8px;
+}
+.work-heading, .work-card-heading { justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.work-heading h1 { font-weight: 600; font-size: 24px; letter-spacing: -.65px; line-height: 1.3; }
+.work-heading p, .work-sub { font-size: 13px; color: #a4b5cc; }
+.work-actions { flex-wrap: wrap; }
+.work-button, .work-page .terminal-button, .work-page .terminal-button-primary {
+	min-height: 35px; max-width: 100%; border-radius: 8px; padding: 7px 11px; font-size: 13px; font-weight: 500;
+}
+.work-button { justify-content: center; border: 1px solid #2b3b52; color: #c1d3ec; background: #111a28; }
+.work-button:hover:not(:disabled) { background: #20314a; color: white; }
+.work-button.action, .work-page .terminal-button-primary { color: #07182c; font-weight: 600; background: #92c5ff; border-color: #acd2ff; }
+.work-page .terminal-button-primary:hover:not(:disabled), .work-button.action:hover:not(:disabled) { background: #b4d8ff; color: #07182c; }
+.work-button:disabled { opacity: .55; }
+.work-page :is(.terminal-select,.terminal-input), .work-select {
+	padding: 7px 10px; min-height: 36px; min-width: 0; max-width: 100%; border: 1px solid #304059;
+	background-color: #0b121c; border-radius: 8px; font-size: 13px; color: #e4edfc;
+}
+.work-page :is(button,summary,a,input,select,textarea):focus-visible { outline: 2px solid #8dbfff; outline-offset: 2px; }
+.work-tabs { flex-wrap: wrap; border-bottom: 1px solid #253146; gap: 0 clamp(12px,2vw,30px); }
+.work-tabs > * { padding: 8px 0 12px; color: #a4b5cc; font-size: 14px; font-weight: 500; border-bottom: 2px solid transparent; }
+.work-tabs > [aria-pressed="true"], .work-tabs > [aria-current="page"] { color: #8dbfff; border-bottom-color: #8dbfff; }
+.work-tabs > :hover { color: white; }
+.work-card, .work-page .terminal-card, .work-page .rounded-md.bg-sc-panel.border-sc-line {
+	background: #101824; border: 1px solid #253146; border-radius: 14px; min-width: 0;
+}
+.work-card-heading { padding: 13px 16px; border-bottom: 1px solid #253146; }
+.work-card-heading h2, .work-page .terminal-card > header h2 { font-weight: 600; font-size: 15px; color: #e9f1fe; }
+.work-page .text-sc-ink3 { color: #a4b5cc; }
+.work-page :is(.text-\[10px\],.text-\[11px\]) { font-size: 12px; }
+.work-page .font-plex-cond { font-family: inherit; text-transform: none; letter-spacing: normal; }
+@media (max-width: 640px) {
+	.work-heading h1 { font-size: 21px; }
+	.work-stack { gap: 12px; }
+	.work-tabs > * { font-size: 13px; padding: 7px 0; }
+	.work-tabs > * > svg { display: none; }
+	.work-tabs { gap: 0 12px; }
+}

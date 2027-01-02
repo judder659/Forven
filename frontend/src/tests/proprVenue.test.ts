@@ -16,7 +16,7 @@ function snapshot(): ProprOverview {
 			allow_live: false, closes_allowed: true,
 		},
 		positions: [{
-			positionId: 'p1', asset: 'BTC', szi: '-0.00003125', entryPrice: '70100.123456',
+			positionId: 'p1', asset: 'BTC', szi: '-0.00003125', entryPrice: '70100.123456', review_snapshot: 'a'.repeat(64),
 			markPrice: '70400.45678', liquidationPrice: '71990.5', unrealizedPnl: '-0.003',
 		}],
 		orders: [
@@ -101,10 +101,10 @@ describe('Propr operator review', () => {
 		expect(dialog.textContent).toContain('…1234');
 		expect(dialog.textContent).not.toContain('fixture-account');
 		expect(api.closeProprPosition).not.toHaveBeenCalled();
-		api.closeProprPosition.mockResolvedValue({ ok: true, result: { filled_size: '0.00001' } });
+		api.closeProprPosition.mockResolvedValue({ ok: true, result: { filled_size: '0.00001', exit_price: '70121.5' } });
 		await fireEvent.click(confirm());
 		expect(api.closeProprPosition).toHaveBeenCalledWith('BTC', 'short', 0.00003125, {
-			account_id: 'fixture-account-1234', attempt_id: 'attempt-1', credential_revision: 'revision-A'
+			account_id: 'fixture-account-1234', attempt_id: 'attempt-1', credential_revision: 'revision-A', snapshot: 'a'.repeat(64)
 		});
 		expect(screen.getByText(/Partial fill/)).toBeTruthy();
 		expect(button('Close position').disabled).toBe(true);
@@ -158,7 +158,8 @@ describe('Propr operator review', () => {
 		expect(api.cancelProprOrder).toHaveBeenCalledOnce();
 	});
 
-	it.each([{ filled_size: '0' }, { filled_size: '0.00003125', account_id: 'another' }])(
+	it.each([{ filled_size: '0' }, { filled_size: '0.00003125', close_price: 50 },
+		{ filled_size: '0.00003125', account_id: 'another', exit_price: 100 }])(
 		'never reports an invalid or foreign fill as confirmed (%j)', async (result) => {
 			view();
 			api.closeProprPosition.mockResolvedValue({ ok: true, result });

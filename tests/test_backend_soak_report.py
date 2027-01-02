@@ -13,6 +13,7 @@ from forven.api_domains import paper as paper_domain
 from forven.control_plane import ops as control_plane_ops
 from forven import soak
 from forven.db import create_approval, get_db, kv_set
+from forven.roster import LIVE_AGENTS
 from forven.routers.ops import router as ops_router
 from forven.routers.status import router as status_router
 from forven.scheduler import _DEFAULT_JOB_IDS
@@ -35,7 +36,7 @@ def _seed_scheduler_jobs() -> None:
 def _seed_agents() -> None:
     now = datetime.now(timezone.utc).isoformat()
     with get_db() as conn:
-        for agent_id in sorted(soak._CORE_AGENT_IDS):
+        for agent_id in sorted(LIVE_AGENTS):
             conn.execute(
                 """
                 INSERT OR IGNORE INTO agents
@@ -143,6 +144,142 @@ def test_collect_backend_soak_report_ok(forven_db, monkeypatch):
     assert check_map["runtime"]["status"] == "ok"
     assert check_map["runtime"]["details"]["scanner_last_execution_scan"] is not None
     assert check_map["hyperliquid"]["status"] == "ok"
+    assert check_map["agents"]["details"]["missing_agents"] == []
+
+
+@pytest.mark.parametrize("reported, expected", [("degraded", "warn"), ("fail", "fail"), (None, "fail")])
+def test_report_preserves_health_problems_even_when_heartbeat_responds(
+    forven_db, monkeypatch, reported, expected
+):
+    _seed_scheduler_jobs()
+    _seed_agents()
+    _seed_runtime_state()
+    _patch_core_views(monkeypatch)
+    monkeypatch.setattr(soak.control_plane_status, "health_check", lambda: {"status": reported})
+    report = soak.collect_backend_soak_report()
+    control = next(check for check in report["checks"] if check["name"] == "control_plane")
+    assert control["status"] == report["status"] == expected
+    assert control["details"]["health_status"] == reported
+
+
+def test_roster_reports_only_missing_and_disabled_current_workers(forven_db):
+    _seed_agents()
+    with get_db() as conn:
+        conn.execute("UPDATE agents SET enabled = 0 WHERE id = 'risk-manager'")
+        conn.execute("DELETE FROM agents WHERE id = 'simulation-agent'")
+    check = soak._check_agent_roster()
+    assert check["status"] == "warn"
+    assert check["details"]["missing_agents"] == ["simulation-agent"]
+    assert check["details"]["disabled_agents"] == ["risk-manager"]
+
+
+def test_watchdog_compares_iso_and_sqlite_timestamps_in_utc(forven_db, monkeypatch):
+    now = datetime(2026, 12, 1, 14, 30, tzinfo=timezone.utc)
+    monkeypatch.setattr(soak, "_now_utc", lambda: now)
+    with get_db() as conn:
+        conn.executemany(
+            "INSERT INTO activity_log (level, source, message, created_at) VALUES ('warning', 'scanner', ?, ?)",
+            [
+                ("old", "2026-12-01T03:00:00.000000+00:00"),
+                ("recent", "2026-12-01 14:00:00"),
+                ("offset", "2026-12-01T10:00:00-04:00"),
+                ("old offset", "2026-12-01T16:00:00+04:00"),
+            ],
+        )
+    check = soak._check_runtime_watchdog()
+    details = check["details"]
+    assert details["recent_runtime_failures"] == 2
+    assert {entry["message"] for entry in details["recent_failure_examples"]} == {"recent", "offset"}
+
+
+def test_pipeline_checks_raw_stages_without_loading_strategy_reports(forven_db, monkeypatch):
+    with get_db() as conn:
+        conn.executemany(
+            "INSERT INTO strategies (id, name, stage, status) VALUES (?, 'sample', ?, ?)",
+            [
+                ("S01", "research_only", "archived"),
+                ("S02", "research_only", "archived"),
+                ("S03", "testing", "generated"),
+                ("S04", None, "paper_trading"),
+                ("S05", "future_stage", "live"),
+                ("S06", "generated", "quick_screen"),
+                ("S07", "testing", "gauntlet"),
+            ],
+        )
+    monkeypatch.setattr(soak.api_core, "get_strategies", lambda: pytest.fail("loaded all strategies"))
+    check = soak._check_pipeline_state()
+    details = check["details"]
+    assert check["status"] == "warn"
+    assert details["strategy_count"] == 7
+    assert details["stage_counts"] == {"archived": 2, "gauntlet": 2, "paper": 1, "unknown": 1, "quick_screen": 1}
+    assert details["unknown_stages"] == ["future_stage"]
+    assert details["funnel_counts"]["testing"] == 2
+
+
+def test_pipeline_omits_backtest_references_without_reclassifying_them(forven_db: Path) -> None:
+    with get_db() as conn:
+        conn.executemany(
+            "INSERT INTO strategies (id, name, stage, status) VALUES (?, 'sample', ?, ?)",
+            [
+                ("S01", "prebuilt", "prebuilt"),
+                ("S02", " Template ", "generated"),
+                ("S03", "reference", "reference"),
+                ("S04", None, "catalog"),
+                ("S05", "paper", "paper"),
+            ],
+        )
+    check = soak._check_pipeline_state()
+    assert check["status"] == "ok"
+    assert check["details"]["unknown_stages"] == []
+    assert check["details"]["strategy_count"] == 1
+    assert check["details"]["stage_counts"] == check["details"]["funnel_counts"] == {"paper": 1}
+
+
+def test_queue_preview_uses_normalized_status_and_elapsed_time(forven_db):
+    now = datetime.now(timezone.utc)
+    stale = (now - timedelta(hours=1)).isoformat()
+    recent = now.isoformat()
+    with get_db() as conn:
+        conn.executemany(
+            "INSERT INTO tasks (type, status, created_at) VALUES ('brain_invoke', ?, ?)",
+            [(" running ", stale), ("Running", recent), ("FAILED", recent), ("done", stale), ("Done", stale)],
+        )
+        conn.execute(
+            """INSERT INTO agent_tasks (agent_id, type, title, status, created_at)
+               VALUES ('brain', 'analysis', 'Stale', ' RUNNING ', ?)""",
+            (stale,),
+        )
+    details = soak._check_queue_health(30)["details"]
+    assert details["brain_task_counts"] == {"running": 2, "failed": 1, "done": 2}
+    assert details["recent_failed_brain_tasks"] == 1
+    assert details["stale_agent_tasks"] == len(details["stale_agent_task_preview"]) == 1
+    assert details["stale_brain_tasks"] == len(details["stale_brain_task_preview"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("mode", "armed", "required", "wallet", "has_key", "expected"),
+    [
+        ("paper", False, False, "", False, "ok"),
+        ("live", False, False, "", False, "fail"),
+        ("paper", True, False, "", False, "fail"),
+        ("paper", False, True, "", False, "fail"),
+        ("paper", False, False, "0xabc", False, "fail"),
+        ("paper", False, False, "", True, "fail"),
+    ],
+)
+def test_paper_install_without_a_private_exchange_account(
+    forven_db, monkeypatch, mode, armed, required, wallet, has_key, expected
+):
+    monkeypatch.setattr(soak, "get_execution_mode", lambda: mode)
+    monkeypatch.setattr(soak.api_core, "mainnet_arming_snapshot", lambda: {"armed": armed})
+    monkeypatch.setattr(soak.api_core, "get_settings", lambda: {
+        "exchange": "hyperliquid", "hyperliquid_wallet": wallet, "hyperliquid_has_key": has_key,
+    })
+    monkeypatch.setattr(soak, "_probe_hyperliquid_connection", lambda **kw: pytest.fail("unexpected probe"))
+    check = soak._check_hyperliquid(require_exchange_connection=required)
+    assert check["status"] == expected
+    assert check["details"]["wallet_configured"] == bool(wallet)
+    assert check["details"]["has_key"] == has_key
 
 
 def test_collect_backend_soak_report_warns_on_stale_agent_tasks(forven_db, monkeypatch):
@@ -322,7 +459,10 @@ def test_collect_backend_soak_report_humanizes_runtime_summary(forven_db, monkey
     assert "scanner_stale" not in runtime["summary"]
 
 
-def test_collect_backend_soak_report_warns_on_scheduler_errors(forven_db, monkeypatch):
+@pytest.mark.parametrize("status", ["error", " TIMEOUT ", "failed"])
+def test_collect_backend_soak_report_warns_on_scheduler_errors(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch, status: str,
+) -> None:
     _seed_scheduler_jobs()
     _seed_agents()
     _seed_runtime_state()
@@ -333,12 +473,16 @@ def test_collect_backend_soak_report_warns_on_scheduler_errors(forven_db, monkey
         conn.execute(
             """
             UPDATE scheduler_jobs
-            SET last_status = 'error',
+            SET last_status = ?,
                 last_error = 'monitor insert mismatch',
                 next_run_at = ?
             WHERE id = 'forven-slippage-monitor'
             """,
-            (stale_due,),
+            (status, stale_due),
+        )
+        conn.execute(
+            """INSERT INTO scheduler_jobs (id,name,enabled,schedule_type,schedule_expr,command,last_status)
+               VALUES ('disabled-alternate','Alternate',0,'interval','60000','alternate','failed')"""
         )
 
     report = soak.collect_backend_soak_report()
@@ -347,6 +491,7 @@ def test_collect_backend_soak_report_warns_on_scheduler_errors(forven_db, monkey
     assert scheduler["status"] == "warn"
     assert "forven-slippage-monitor" in scheduler["details"]["failed_jobs"]
     assert "forven-slippage-monitor" in scheduler["details"]["overdue_jobs"]
+    assert "disabled-alternate" not in scheduler["details"]["failed_jobs"]
 
 
 def test_collect_backend_soak_report_ignores_historical_scheduler_failures(forven_db, monkeypatch):

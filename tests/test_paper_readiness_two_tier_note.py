@@ -14,6 +14,7 @@ import json
 
 from forven.db import get_db
 from forven.policy import _check_artifact_rows_exist, check_promotion_readiness
+from tests.gauntlet_artifact_fixtures import passing_payloads
 
 
 def _insert_strategy(conn, sid):
@@ -81,6 +82,8 @@ def test_lean_pass_with_strict_fail_carries_the_caveat(forven_db):
         _insert_strategy(conn, "s-two-tier")
         _insert_wfa_row(conn, "s-two-tier", _wfa_metrics(verdict="FAIL"))
         _insert_row(conn, "s-two-tier", "param_jitter", dict(_JITTER_PASS))
+        for kind in ("monte_carlo", "cost_stress"):
+            _insert_row(conn, "s-two-tier", kind, passing_payloads()[kind])
 
     ok, detail = _check_artifact_rows_exist("s-two-tier", ["walk_forward"])
     assert ok, detail  # paper tier: 2 judgeable folds, both positive

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PipelineExplainStrategy } from '$lib/api/lifecycle';
 import StrategyPeek from '$lib/components/forge/StrategyPeek.svelte';
 import GauntletStatusCard from '$lib/components/robustness/GauntletStatusCard.svelte';
+import { ApiOutcomeUnknownError } from '$lib/api/core';
 import { parseManagerRow } from '$lib/utils/strategy';
 
 const api = vi.hoisted(() => ({ status: vi.fn(), approvals: vi.fn(), retry: vi.fn() }));
@@ -28,6 +29,33 @@ describe('Gauntlet status evidence and approvals', () => {
 		api.approvals.mockReset().mockResolvedValue([]);
 	});
 	afterEach(cleanup);
+
+	it('distinguishes missing measurements from verified inapplicability', async () => {
+		api.status.mockResolvedValue({ ...report,
+			cost_coverage: { status: 'unavailable', coverage: null, reason: 'missing_average_trade' },
+			portfolio_fit: { status: 'not_applicable', reason: 'empty_peer_set',
+				side_expectancy: { status: 'error', bidirectional: true, verdict: null } }
+		});
+		card();
+		expect((await screen.findByTestId('gauntlet-cost-coverage')).textContent).toContain('Gross cost coverage unavailable');
+		expect(screen.getByTestId('gauntlet-portfolio-fit').textContent).toContain('No eligible peers');
+		expect(screen.getByTestId('gauntlet-side-balance').textContent).toContain('Evidence lookup failed');
+		expect(screen.queryByText('Balanced')).toBeNull();
+	});
+
+	it('reports net and gross units, partial peer coverage and side returns', async () => {
+		api.status.mockResolvedValue({ ...report,
+			cost_coverage: { coverage: 2, round_trip_cost: .0013, avg_trade_pct: .0013, verdict: 'PASS' },
+			portfolio_fit: { status: 'unavailable', max_peer_corr: .2, peer_count: 2, matched_peer_count: 1,
+				side_expectancy: { status: 'measured', bidirectional: true, verdict: 'FAIL', short: { trades: 28, return_pct: -.05 } } }
+		});
+		card();
+		const gross = await screen.findByTestId('gauntlet-cost-coverage');
+		expect(gross.title).toContain('Gross average trade covers 2.00x the 0.13% reference cost');
+		expect(gross.textContent).toContain('+0.13% net/trade');
+		expect(screen.getByTestId('gauntlet-portfolio-fit').textContent).toContain('1 of 2 peers matched');
+		expect(screen.getByTestId('gauntlet-side-balance').textContent).toContain('28t −5.0%');
+	});
 
 	it('only retries an ended review on an explicit click and checks for the new approval', async () => {
 		api.status.mockResolvedValueOnce({
@@ -54,6 +82,21 @@ describe('Gauntlet status evidence and approvals', () => {
 		await fireEvent.click(await screen.findByRole('button', { name: 'Request new paper review' }));
 		expect(await screen.findByText(/gate could not be queued/)).toBeTruthy();
 		expect(screen.queryByRole('button', { name: 'Promote' })).toBeNull();
+	});
+
+	it('checks the current approval once after the retry response is lost', async () => {
+		api.status.mockResolvedValueOnce({
+			...report, promotion_reason: 'Paper approval #27 expired.',
+			paper_review_retry: {
+				step_id: 'gate-4', approval_id: 27, decision: 'expired', confirmation_id: 'C1', updated_at: 'v1',
+			},
+		}).mockResolvedValue({ ...report, pending_paper_approval_id: 28 });
+		api.retry.mockRejectedValue(new ApiOutcomeUnknownError('POST', '/gauntlet/retry'));
+		card();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Request new paper review' }));
+		expect((await screen.findByTestId('gauntlet-approval-pending')).textContent).toContain('#28');
+		expect(api.retry).toHaveBeenCalledExactlyOnceWith('gate-4', 'v1');
+		expect(api.status).toHaveBeenCalledTimes(2);
 	});
 
 	it.each([

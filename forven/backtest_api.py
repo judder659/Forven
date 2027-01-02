@@ -33,6 +33,7 @@ suite for the api_core attributes it patches and fails if any of them is called
 from this module by its bare module-local name.
 """
 
+import hashlib
 import json
 import logging
 import math
@@ -44,6 +45,7 @@ from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
 
+from forven import scored_artifacts
 from forven.result_artifacts import (
     open_result_file,
     removed_result_key,
@@ -1967,6 +1969,61 @@ def publish_committed_result(strategy_id: str, result_id: str, job_id: str) -> N
         log.warning("Could not update the preferred market for %s", strategy_id, exc_info=True)
 
 
+def _verify_pinned_inputs(
+    conn: sqlite3.Connection, strategy_id: str, result_type: str, symbol: str, timeframe: str,
+    config: dict, *, claim: dict,
+) -> None:
+    """Check prior scored inputs before publishing a retry under the same step claim."""
+    from forven.data import AsOfReconstructionError
+
+    request = config.get("pinned_request")
+    digest = config.get("scored_input_sha256")
+    if request and not digest:
+        raise AsOfReconstructionError("Cannot verify pinned inputs. Review the data and start a new run.")
+    # Use the workflow's original creation time, independently of today's
+    # pin setting. Recovery of a legacy snapshot can otherwise change a
+    # pinned request to a latest-value read. A reviewed restart can reuse
+    # the step ID but advances the workflow creation time.
+    rows = conn.execute(
+        """SELECT br.config_json FROM gauntlet_steps st JOIN gauntlet_workflows w ON w.id=st.workflow_id
+           JOIN backtest_results br ON br.strategy_id=w.strategy_id
+           WHERE st.id=? AND br.strategy_id=? AND br.result_type=? AND br.symbol=? AND br.timeframe=?
+             AND CASE WHEN json_valid(br.config_json) THEN
+               json_extract(br.config_json, '$.as_of') IS NOT NULL AND (
+                 json_extract(br.config_json, '$.as_of')=w.created_at
+                 OR julianday(br.created_at)>=julianday(w.created_at)) END""",
+        (claim["step_id"], strategy_id, result_type, symbol, timeframe),
+    )
+    for row in rows:
+        previous = json.loads(row[0])
+        old_request = previous.get("pinned_request")
+        if isinstance(old_request, dict) and old_request.get("step_id"):
+            if old_request.get("step_id") != claim["step_id"]:
+                continue
+            if not request or previous["as_of"] != config.get("as_of"):
+                raise AsOfReconstructionError("The workflow pin changed. Review the data and start a new run.")
+            # Only the fair-sample ladder deliberately scores more than
+            # one duration. Its base is part of every measurement's identity.
+            if (old_request.get("duration_days") != request["duration_days"]
+                    and old_request.get("widen_from_days", old_request.get("duration_days"))
+                    == request.get("widen_from_days", request["duration_days"])):
+                continue
+            if old_request != request:
+                raise AsOfReconstructionError("The pinned window moved. Review the data and start a new run.")
+        else:
+            # Before per-step stamps, distinguish the whole confirmation
+            # from a split screen using its scoring mode. Matching by dates
+            # would hide the very changes this check must detect.
+            if int(claim["attempt"]) <= 1 or not previous.get("coverage_snapshot"):
+                continue
+            if bool(previous.get("whole_window")) != bool(config.get("whole_window")):
+                continue
+            if any(previous.get(key) != config.get(key) for key in ("start", "end")):
+                raise AsOfReconstructionError("The pinned window moved. Review the data and start a new run.")
+        if not request or previous["as_of"] != config.get("as_of") or previous.get("scored_input_sha256") != digest:
+            raise AsOfReconstructionError("Cannot reproduce the pinned inputs. Review the data and start a new run.")
+
+
 def _persist_backtest_result_row(
     *,
     result_id: str,
@@ -1998,7 +2055,6 @@ def _persist_backtest_result_row(
     symbol_value = str(symbol or "").strip().upper()
     timeframe_value = str(timeframe or "").strip() or "1h"
 
-    metrics_json = json.dumps(metrics or {}, separators=(",", ":"), default=str)
     # Provenance stamps: the ENGINE version that produced the numbers, and the
     # DATA semantics they were scored on (per-stream cadence + scale). Either
     # changing makes this artifact stale evidence (engine_provenance /
@@ -2010,6 +2066,13 @@ def _persist_backtest_result_row(
         stamped_config.setdefault("execution_identity", metrics["execution_identity"])
     if isinstance(metrics, dict) and metrics.get("execution_contract"):
         stamped_config["execution_contract"] = metrics["execution_contract"]
+    # The frame digest is input provenance. Keep performance measurements
+    # comparable to earlier engine reports that predate this stamp.
+    if isinstance(metrics, dict) and "scored_input_sha256" in metrics:
+        metrics = dict(metrics)
+        stamped_config["scored_input_sha256"] = metrics.pop("scored_input_sha256")
+    metrics_json = json.dumps(metrics or {}, separators=(",", ":"), default=str)
+    scored_artifacts.prepare(stamped_config, result_type_value)
     config_json = json.dumps(stamped_config, separators=(",", ":"), default=str)
 
     if stamped_config.get("background_submit") and stamped_config.get("status") == "running":
@@ -2032,6 +2095,7 @@ def _persist_backtest_result_row(
             )
             if changed.rowcount != 1:
                 raise core.HTTPException(409, "This backtest is no longer active. Refresh its status in Backtest History.")
+            scored_artifacts.stage(conn, normalized_result_id, stamped_config)
         return
 
     with core.get_db() as conn:
@@ -2039,6 +2103,10 @@ def _persist_backtest_result_row(
             conn.execute("BEGIN IMMEDIATE")
             if not attempt_is_current(conn, claim, normalized_strategy_id):
                 raise core.HTTPException(409, "The Gauntlet step was cancelled or superseded. Review the latest workflow.")
+            _verify_pinned_inputs(
+                conn, normalized_strategy_id, result_type_value, symbol_value, timeframe_value, stamped_config,
+                claim=claim,
+            )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS backtest_results (
@@ -2096,6 +2164,7 @@ def _persist_backtest_result_row(
                 created_value,
             ),
         )
+        scored_artifacts.stage(conn, normalized_result_id, stamped_config)
 
 
 def _update_optimization_result_row(*, result_id: str, metrics: dict, config: dict) -> bool:
@@ -2227,6 +2296,8 @@ def _build_backtest_chart_context_payload(
     trades: object,
     warnings: list[str] | None = None,
     allow_remote_fallback: bool = True,
+    as_of: object | None = None,
+    data_venue: str | None = None,
 ) -> dict | None:
     try:
         from forven.strategies import backtest as backtest_mod
@@ -2242,6 +2313,8 @@ def _build_backtest_chart_context_payload(
             trades=trades,
             extra_warnings=warnings or [],
             allow_remote_fallback=allow_remote_fallback,
+            as_of=as_of,
+            data_venue=data_venue,
         )
     except Exception as exc:
         log.warning("Failed to build backtest chart context for %s: %s", result_id, exc)
@@ -2252,6 +2325,18 @@ def _build_backtest_chart_context_payload(
         return None
     normalized["result_id"] = result_id
     return normalized
+
+
+def _primary_result_artifact_name(result_id: str, job_id: str) -> str | None:
+    """Return one canonical artifact stem per run (result_id preferred, job_id fallback).
+
+    Readers resolve job_id -> result_id via SQLite and keep job_id fallback for
+    legacy files, so writing both stems duplicates every JSON artifact on disk.
+    """
+    for key in (result_id, job_id):
+        if key and str(key).strip():
+            return _safe_result_artifact_key(key)
+    return None
 
 
 def _write_backtest_result_artifacts(
@@ -2265,24 +2350,36 @@ def _write_backtest_result_artifacts(
     in_sample_trades: object = None,
 ) -> None:
     """Write independent derived files without risking an already-saved run."""
+    publication = scored_artifacts.take_publication(result_id, job_id)
     try:
         directory = Path(core._ensure_result_data_dir())
-        names = dict.fromkeys(_safe_result_artifact_key(key) for key in (result_id, job_id) if key)
+        primary = _primary_result_artifact_name(result_id, job_id)
+        if not primary:
+            return
+
+        digests: dict[str, str] = {}
 
         def publish(suffix: str, value: list) -> None:
             payload = json.dumps(value, separators=(",", ":"))
-            for name in names:
-                write_artifact(directory, f"{name}_{suffix}.json", payload)
+            write_artifact(directory, f"{primary}_{suffix}.json", payload)
+            if publication and suffix in ("trades", "equity", IN_SAMPLE_TRADES_ARTIFACT_SUFFIX):
+                digests[suffix] = hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
         rows = _normalize_trade_artifact_rows(trades)
         if rows:
             publish("trades", rows)
         # The presence of the IS file, even empty, distinguishes zero trades
         # from a legacy run with no IS evidence for Deflated Sharpe.
+        training = []
         if isinstance(in_sample_trades, list):
-            publish(IN_SAMPLE_TRADES_ARTIFACT_SUFFIX, _normalize_trade_artifact_rows(in_sample_trades))
+            training = _normalize_trade_artifact_rows(in_sample_trades)
+            publish(IN_SAMPLE_TRADES_ARTIFACT_SUFFIX, training)
+        if isinstance(equity_curve, list) and equity_curve:
+            publish("equity", equity_curve)
+        if publication and primary == result_id and "trades" in digests and "equity" in digests:
+            with core.get_db() as conn:
+                scored_artifacts.publish(conn, publication, digests, trades=len(rows), in_sample=len(training))
         for suffix, curve in (
-            ("equity", equity_curve),
             ("benchmark", benchmark_curve),
             ("equity_full", equity_curve_full),
             ("benchmark_full", benchmark_curve_full),
@@ -2291,6 +2388,8 @@ def _write_backtest_result_artifacts(
                 publish(suffix, curve)
     except OSError as exc:
         log.warning("Backtest saved, but some result files could not be written. Check disk space and permissions: %s", exc)
+    except sqlite3.Error as exc:
+        log.warning("Backtest saved without verified portfolio history: %s", exc)
 
 
 def _write_backtest_chart_artifacts(result_id: str, job_id: str, chart_context: object) -> None:
@@ -2308,11 +2407,12 @@ def _write_backtest_chart_artifacts(result_id: str, job_id: str, chart_context: 
             return
         normalized["result_id"] = result_id
         payload = json.dumps(normalized, separators=(",", ":"))
-        names = dict.fromkeys(_safe_result_artifact_key(key) for key in (result_id, job_id) if key)
-        # json.dumps emits ASCII by default. Include each distinct copy.
-        if not has_disk_headroom_for_chart_artifacts(directory, settings, required_bytes=len(payload) * len(names)):
+        primary = _primary_result_artifact_name(result_id, job_id)
+        if not primary:
             return
-        for name in names:
-            write_artifact(directory, f"{name}_chart.json", payload)
+        # json.dumps emits ASCII by default.
+        if not has_disk_headroom_for_chart_artifacts(directory, settings, required_bytes=len(payload)):
+            return
+        write_artifact(directory, f"{primary}_chart.json", payload)
     except OSError as exc:
         log.warning("Backtest saved without a chart copy. Check disk space and permissions: %s", exc)

@@ -11,14 +11,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from forven.db import get_db, kv_get
+from forven.trade_accounting import trade_reports
 
 log = logging.getLogger("forven.jobs.overnight_summary")
 
 DEFAULT_LOOKBACK_HOURS = 12
-
-
-def _iso_cutoff(lookback_hours: int) -> str:
-    return (datetime.now(timezone.utc) - timedelta(hours=max(1, lookback_hours))).isoformat()
 
 
 def _safe_int(value: object, default: int = 0) -> int:
@@ -146,25 +143,19 @@ def _gather_daemon_stats() -> dict[str, Any]:
         return {"running": False}
 
 
-def _gather_trade_stats(cutoff_iso: str) -> dict[str, Any]:
-    """Trade activity stats."""
+def _gather_trade_stats(cutoff_iso: str, end_iso: str | None = None) -> dict[str, Any]:
+    """Report each execution environment separately, with no blended dollar total."""
+    end_iso = end_iso or datetime.now(timezone.utc).isoformat()
     with get_db() as conn:
-        entries = conn.execute(
-            "SELECT COUNT(*) as c FROM trades WHERE opened_at >= ?",
-            (cutoff_iso,),
-        ).fetchone()["c"]
-        exits = conn.execute(
-            "SELECT COUNT(*) as c FROM trades WHERE closed_at >= ? AND status = 'CLOSED'",
-            (cutoff_iso,),
-        ).fetchone()["c"]
-        total_pnl = conn.execute(
-            "SELECT COALESCE(SUM(pnl_usd), 0) as total FROM trades WHERE closed_at >= ? AND status = 'CLOSED'",
-            (cutoff_iso,),
-        ).fetchone()["total"]
+        scopes = trade_reports(conn, window=(cutoff_iso, end_iso))
+    closing = [row for row in scopes if row["closed_count"]]
+    # A mixed population cannot be represented by a single dollar total.
+    total = closing[0]["net_pnl_usd"] if len(closing) == 1 else None
     return {
-        "entries": entries,
-        "exits": exits,
-        "total_pnl_usd": round(float(total_pnl or 0), 2),
+        "entries": sum(row["entries"] for row in scopes),
+        "exits": sum(row["closed_count"] for row in scopes),
+        "by_scope": scopes,
+        "total_pnl_usd": total if closing else 0.0,
     }
 
 
@@ -173,7 +164,7 @@ def _gather_pipeline_health_stats() -> dict[str, Any]:
     stats: dict[str, Any] = {}
     try:
         from forven.lab_db import get_lab_meta
-        from forven.lab_worker_service import PIPELINE_PROGRESS_META_KEY
+        from forven.lab_models import PIPELINE_PROGRESS_META_KEY
 
         progress = get_lab_meta(PIPELINE_PROGRESS_META_KEY, {})
         if isinstance(progress, dict):
@@ -208,16 +199,18 @@ def build_overnight_summary(lookback_hours: int = DEFAULT_LOOKBACK_HOURS) -> dic
     here was redundant and added ~1s of schema-validation overhead to every
     invocation.
     """
-    cutoff = _iso_cutoff(lookback_hours)
+    end = datetime.now(timezone.utc)
+    cutoff = (end - timedelta(hours=max(1, lookback_hours))).isoformat()
     return {
         "lookback_hours": lookback_hours,
         "cutoff_iso": cutoff,
+        "end_iso": end.isoformat(),
         "scheduler": _gather_scheduler_stats(cutoff),
         "evolution": _gather_evolution_stats(cutoff),
         "lab": _gather_lab_stats(cutoff),
         "resource_gate": _gather_resource_gate_stats(),
         "daemon": _gather_daemon_stats(),
-        "trades": _gather_trade_stats(cutoff),
+        "trades": _gather_trade_stats(cutoff, end.isoformat()),
         "pipeline_health": _gather_pipeline_health_stats(),
     }
 
@@ -252,9 +245,23 @@ def format_overnight_summary(stats: dict[str, Any]) -> str:
 
     daemon_status = "online" if daemon.get("running") else "offline"
     lines.append(f"Daemon: {daemon_status}, {daemon.get('tick_count', 0)} ticks")
-    lines.append(
-        f"Trades: {trades.get('entries', 0)} entries, {trades.get('exits', 0)} exits, ${trades.get('total_pnl_usd', 0):.2f} P&L"
-    )
+    if trades.get("by_scope"):
+        for row in trades["by_scope"]:
+            net = row["net_pnl_usd"]
+            outcome = f"${net:.2f} net" if net is not None else "net unavailable"
+            if not row["closed_count"]:
+                outcome = "no realized P&L"
+            elif row["incomplete_count"]:
+                outcome += f" ({row['incomplete_count']} incomplete)"
+            lines.append(
+                f"Trades ({row['execution_type']}, {row['scope']}): "
+                f"{row['entries']} entries, {row['closed_count']} exits, {outcome}"
+            )
+    else:
+        # Previously saved summaries lack the execution scope breakdown.
+        amount = trades.get("total_pnl_usd", 0)
+        outcome = f"${amount:.2f} P&L" if amount is not None else "P&L unavailable"
+        lines.append(f"Trades: {trades.get('entries', 0)} entries, {trades.get('exits', 0)} exits, {outcome}")
 
     health = stats.get("pipeline_health", {})
     if health:

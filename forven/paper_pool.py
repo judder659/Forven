@@ -69,6 +69,10 @@ DEFAULTS: dict[str, Any] = {
     # A failed one-shot held-back test: the strategy can never pass the live
     # gate with these parameters, so it leaves paper.
     "retire_on_holdout_fail": True,
+    # A measured failure on a current live-required robustness test (e.g. WFA
+    # degradation after fold-rescue or cost-stress degradation): the strategy
+    # cannot pass the live gate with these parameters.
+    "retire_on_robustness_fail": True,
     # The edge can't cover costs on either basis: the backtest's average trade is
     # under the probation bar AND at least this many matching paper trades on the
     # home coin average under it too (0 = off).
@@ -76,7 +80,7 @@ DEFAULTS: dict[str, Any] = {
     # Auto-ports: when a paper strategy's breadth test finds coins where the
     # frozen rule works, the same rule is submitted on up to this many of them as
     # single-coin siblings, each through the normal pipeline (0 = off).
-    "auto_port_max": 5,
+    "auto_port_max": 2,
 }
 
 RETIREMENT_ACTOR = "paper_retirement"
@@ -156,6 +160,9 @@ def settings(config: Mapping[str, Any] | None) -> dict[str, Any]:
             block.get("retire_on_sequential_fail", DEFAULTS["retire_on_sequential_fail"])
         ),
         "retire_on_holdout_fail": bool(block.get("retire_on_holdout_fail", DEFAULTS["retire_on_holdout_fail"])),
+        "retire_on_robustness_fail": bool(
+            block.get("retire_on_robustness_fail", DEFAULTS["retire_on_robustness_fail"])
+        ),
         "retire_edge_min_trades": max(
             0, _int(block.get("retire_edge_min_trades"), DEFAULTS["retire_edge_min_trades"])
         ),
@@ -783,6 +790,26 @@ def retirement_holdout_version(conn: sqlite3.Connection, strategy_id: str) -> st
     return digest.hexdigest()
 
 
+def retirement_robustness_version(conn: sqlite3.Connection, strategy_id: str) -> str:
+    """Only unchanged current robustness evidence may retire the book for a robustness failure."""
+    digest = hashlib.sha256()
+    for result in conn.execute(
+        """SELECT b.result_id, b.result_type, b.metrics_json, b.config_json, b.symbol, b.timeframe,
+                  b.created_at, b.deleted_at,
+                  EXISTS (SELECT 1 FROM backtest_result_trash t WHERE t.result_id=b.result_id)
+           FROM backtest_results b
+           WHERE b.strategy_id=?
+             AND LOWER(TRIM(b.result_type)) IN (
+                 'cost_stress', 'param_jitter', 'parameter_jitter',
+                 'monte_carlo', 'walk_forward', 'regime_split'
+             )
+           ORDER BY b.rowid""",
+        (strategy_id,),
+    ):
+        digest.update(repr(tuple(result)).encode())
+    return digest.hexdigest()
+
+
 def retirement_reference(conn: sqlite3.Connection, strategy_id: str, *, result_id: str | None = None,
                          measured: sqlite3.Row | None = None) -> str:
     """Bind the actual reference. Only legacy sequential checks use the latest visible report."""
@@ -818,6 +845,8 @@ def retirement_current(conn: sqlite3.Connection, row: sqlite3.Row, evidence: dic
             return False
     if code == "holdout_fail":
         return review.get("holdout") == retirement_holdout_version(conn, row["id"])
+    if code == "robustness_fail":
+        return review.get("robustness") == retirement_robustness_version(conn, row["id"])
     if "reference" in review:
         return review["reference"] == retirement_reference(conn, row["id"], result_id=review.get("result_id"))
     return True

@@ -125,14 +125,18 @@ export async function deleteMCPServer(name: string, expected?: string | null): P
 	});
 }
 
-export async function testMCPServer(name: string): Promise<MCPTestResponse> {
-	return fetchApi<MCPTestResponse>(`/mcp/servers/${encodeURIComponent(name)}/test`, {
+function probeQuery(expected: string | null | undefined): string {
+	return expected === undefined ? '' : `?expected_updated_at=${encodeURIComponent(expected ?? '')}`;
+}
+
+export async function testMCPServer(name: string, expected?: string | null): Promise<MCPTestResponse> {
+	return fetchApi<MCPTestResponse>(`/mcp/servers/${encodeURIComponent(name)}/test${probeQuery(expected)}`, {
 		method: 'POST',
 	});
 }
 
-export async function listMCPServerTools(name: string): Promise<MCPToolsResponse> {
-	return fetchApi<MCPToolsResponse>(`/mcp/servers/${encodeURIComponent(name)}/tools`);
+export async function listMCPServerTools(name: string, expected?: string | null): Promise<MCPToolsResponse> {
+	return fetchApi<MCPToolsResponse>(`/mcp/servers/${encodeURIComponent(name)}/tools${probeQuery(expected)}`, { cache: 'no-store' });
 }
 
 // ---------------------------------------------------------------------------

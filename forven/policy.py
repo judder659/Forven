@@ -7,6 +7,9 @@ import json
 import logging
 import math
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from statistics import mean, pstdev
@@ -19,6 +22,7 @@ from forven import pipeline_comparisons, probation_rules, quick_screen_rule
 from forven.pipeline_comparisons import record as record_comparison
 from forven.dethrone_cooldown import dethrone_cooldown_active_until
 
+from forven.gauntlet import paper_evidence
 from forven.gauntlet.engine import RETRYABLE_BLOCK_REASON_CODES
 from forven.gauntlet.limits import positive_int
 from forven.gauntlet.legitimacy import (
@@ -30,6 +34,7 @@ from forven.gauntlet.legitimacy import (
     walk_forward_measurements,
     walk_forward_sample,
 )
+from forven.evidence_quality import PAPER_EXIT_OK_SQL
 from forven.gauntlet.models import REPAIRABLE_VALIDATION_STEPS, ROBUSTNESS_STEP_KEYS, normalize_step_key
 from forven.gauntlet.settings import (
     PARAM_JITTER_DEFAULT_ITERATIONS,
@@ -64,6 +69,22 @@ class QuickScreenDeferral(str):
         return value
 
 
+class PaperGatePass(str):
+    """Carry the exact read-only evaluation through approval and stage commit."""
+
+    __slots__ = ("paper_evidence", "graded_metrics")
+    paper_evidence: paper_evidence.PaperEvidence
+
+    def __new__(cls, text: str, checks: paper_evidence.PaperEvidence) -> "PaperGatePass":
+        obj = super().__new__(cls, text)
+        obj.paper_evidence = checks
+        obj.graded_metrics = None
+        return obj
+
+    def __getnewargs__(self) -> tuple[str, paper_evidence.PaperEvidence]:
+        return (str(self), self.paper_evidence)
+
+
 class GateRejection(str):
     """A gate-rejection reason string that carries its taxonomy code STRUCTURALLY.
 
@@ -86,7 +107,7 @@ class GateRejection(str):
     fails if an exempt rejection is reworded without carrying its code.
     """
 
-    __slots__ = ("reason_code", "validation_steps", "evidence_id")
+    __slots__ = ("reason_code", "validation_steps", "evidence_id", "paper_evidence", "graded_metrics")
     reason_code: str | None
     validation_steps: tuple[str, ...]
     evidence_id: str | None
@@ -97,6 +118,8 @@ class GateRejection(str):
         obj = super().__new__(cls, text)
         obj.reason_code = reason_code
         obj.evidence_id = None
+        obj.paper_evidence = None
+        obj.graded_metrics = None
         # Only measurements may be repeated in response to a gate.
         # Never use an arbitrary identifier from the message to schedule work.
         obj.validation_steps = tuple(dict.fromkeys(
@@ -197,11 +220,7 @@ DEFAULT_PIPELINE_CONFIG = {
         # poll wedging the workflow forever (the step heartbeat hides it from
         # stale-step recovery).
         "async_result_max_age_minutes": 60,
-        # P1-8: Minimum required gauntlet tests. Default preset requires the two
-        # cheap overfitting probes (walk_forward = OOS consistency, param_jitter =
-        # parameter stability); cost_stress is a strict-LIVE concern deferred to the
-        # paper->live gate. Strict preset re-adds cost_stress here.
-        "required_tests": ["walk_forward", "param_jitter"],
+        "required_tests": list(paper_door.DEFAULT_REQUIRED_TESTS),
         # P1-9: Walk-forward hard-pass thresholds
         "wfa_max_degradation": 0.35,
         "wfa_min_oos_trades": 20,
@@ -279,15 +298,11 @@ DEFAULT_PIPELINE_CONFIG = {
         # window) are excluded from BOTH numerator and denominator so they can't
         # drag the pass rate into a false reject. Plain integer.
         "wfa_min_fold_trades": 5,
-        # Deflated Sharpe Ratio — optimizer selection-bias guard (the suite's
-        # overfitting blind spot: strategies are optimized before validation with
-        # no untouched holdout). The DSR is always computed and surfaced; the
-        # reject gate on the gauntlet->paper hop is ON by default since the
-        # 2026-10 live-capital readiness review (it was observe-first before).
-        # forven.readiness_checks switches it on once in existing installs'
-        # stored config; an operator can still turn it off. min_deflated_sharpe
-        # is a probability in [0,1] (~0.95 = conventional significance).
-        "deflated_sharpe_gate_enabled": True,
+        # Deflated Sharpe Ratio — computed and surfaced as a ranking signal;
+        # hard gate is off by default (walk-forward + baseline hurdle, cost
+        # stress, jitter, Monte Carlo, paper confirmation, and the quarterly
+        # held-back test carry the merit gates). Operators can still turn it on.
+        "deflated_sharpe_gate_enabled": False,
         "min_deflated_sharpe": 0.90,
         "deflated_sharpe_default_trials": 50,
         # Swarm-level selection bias (issue #17): the agents try many sibling
@@ -382,12 +397,15 @@ DEFAULT_PIPELINE_CONFIG = {
         # Retire when the one-shot held-back test failed: with these parameters
         # the strategy can never pass the live gate.
         "retire_on_holdout_fail": True,
+        # Retire when a current live-required robustness test has a measured
+        # failure: with these parameters the strategy can never pass the live gate.
+        "retire_on_robustness_fail": True,
         # Retire when the edge is under the probation cost bar in the backtest
         # AND over this many matching home-coin paper trades (0 = never).
         "retire_edge_min_trades": 20,
         # Submit a paper strategy's frozen rule on up to this many coins its
         # breadth test rates as working, as single-coin siblings (0 = off).
-        "auto_port_max": 5,
+        "auto_port_max": 2,
     },
     "dethrone": {
         # Paper soak protection (2026-07-06 operator request): a paper strategy
@@ -473,7 +491,7 @@ PIPELINE_PRESETS = {
             "min_sharpe": 0.5,
             "hard_min_is_sharpe": 0.3,
             "min_robustness_score": 50,
-            "required_tests": ["walk_forward", "param_jitter", "cost_stress"],
+            "required_tests": list(paper_door.DEFAULT_REQUIRED_TESTS),
         },
         "robustness_thresholds": {"wfa_fold_pass_rate_min": 0.50, "param_jitter_pass_rate_min": 0.60},
         "paper_trading": {
@@ -500,12 +518,6 @@ def _apply_pipeline_preset(merged: dict, preset_name: object) -> None:
         else:
             merged[section] = copy.deepcopy(knobs)
 
-
-_GAUNTLET_VERDICT_ALIASES = {
-    "parameter_stability": "param_jitter",
-    "parameter_jitter": "param_jitter",
-    "regime_performance": "regime_split",
-}
 
 _GAUNTLET_VALIDATION_TYPES = ["walk_forward", "monte_carlo", "param_jitter", "cost_stress", "regime_split"]
 
@@ -771,30 +783,27 @@ def _normalize_pipeline_config(config: dict | None) -> dict:
         merged["probation"] = dict(probation_rules.DEFAULTS)
     merged["probation"]["require_walk_forward"] = True
 
-    # Guard: walk_forward is the core out-of-sample gate and must always be a
-    # REQUIRED test. A config that drops it — e.g. a stale settings-save that
-    # reverted to the soak-era required_tests=['monte_carlo'] — makes the strict
-    # Monte-Carlo bootstrap the SOLE gate (65% bootstrap-profitable), which
-    # starves graduation: strategies that pass walk_forward + cost_stress get
-    # killed at monte_carlo and nothing reaches paper. Restore the launch default
-    # whenever a NON-EMPTY required list lacks walk_forward (empty == "enforce
-    # all", left intact). load_pipeline_config() then self-heals the KV.
-    _gaunt = merged.get("gauntlet")
-    if isinstance(_gaunt, dict) and isinstance(_gaunt.get("required_tests"), list) and _gaunt["required_tests"]:
-        try:
-            from forven.gauntlet.settings import normalize_required_tests
-
-            _norm_req = set(normalize_required_tests(_gaunt["required_tests"]))
-        except Exception:
-            _norm_req = {str(x).strip().lower() for x in _gaunt["required_tests"]}
-        if "walk_forward" not in _norm_req:
-            log.warning(
-                "pipeline config: required_tests %s lacks walk_forward (the OOS gate) — "
-                "restoring launch default %s (Monte-Carlo-only gating starves graduation)",
-                _gaunt["required_tests"],
-                DEFAULT_PIPELINE_CONFIG["gauntlet"]["required_tests"],
-            )
-            _gaunt["required_tests"] = list(DEFAULT_PIPELINE_CONFIG["gauntlet"]["required_tests"])
+    # Earlier reads and unrelated saves materialized a two-test Default.
+    # A per-field edit selects Custom. An explicit list from before the
+    # preset selector must also survive the next read as an operator choice.
+    gauntlet = merged["gauntlet"]
+    required = gauntlet.get("required_tests")
+    steps = {normalize_step_key(name) for name in required} if isinstance(required, list) else set()
+    if not isinstance(required, list) or steps.difference(ROBUSTNESS_STEP_KEYS):
+        # A malformed saved list cannot authorize a smaller battery. In
+        # particular, dropping blank entries can recreate the old two-test
+        # Default after the upgrade. [] is the existing all-tests setting.
+        log.warning("Invalid saved required_tests %s, requiring all grades", required)
+        gauntlet["required_tests"] = []
+    elif steps == {"walk_forward", "parameter_jitter"}:
+        if _preset_name == "default":
+            gauntlet["required_tests"] = list(paper_door.DEFAULT_REQUIRED_TESTS)
+        elif not _preset_name:
+            merged["pipeline_preset"] = "custom"
+    # Empty means all. A nonempty list cannot drop the out-of-sample gate.
+    elif required and "walk_forward" not in steps:
+        log.warning("Invalid required_tests %s, restoring mandatory walk-forward and default grades", required)
+        gauntlet["required_tests"] = [] if "regime_split" in steps else list(paper_door.DEFAULT_REQUIRED_TESTS)
 
     return merged
 
@@ -917,22 +926,62 @@ def merge_pipeline_patch(current: dict, updates: dict) -> dict:
     return _normalize_pipeline_config(candidate)
 
 
+_ASSESSMENT_CONFIG: ContextVar[dict | None] = ContextVar("assessment_config", default=None)
+
+
+@contextmanager
+def assessment_config(config: dict) -> Iterator[None]:
+    """Pin one threshold snapshot across the nested readers of a status report."""
+    token = _ASSESSMENT_CONFIG.set(config)
+    try:
+        yield
+    finally:
+        _ASSESSMENT_CONFIG.reset(token)
+
+
+def pipeline_config_for_storage(normalized: dict, *sources: dict | None) -> dict:
+    """Keep an inherited confidence default distinct from an explicit saved switch.
+
+    The historical readiness migration enables a stored False exactly once.
+    A diagnostic read or unrelated threshold edit must not create that input.
+    """
+    key = "deflated_sharpe_gate_enabled"
+    for source in sources:
+        limits = source.get("robustness_thresholds") if isinstance(source, dict) else None
+        if isinstance(limits, dict) and key in limits:
+            return normalized
+    limits = dict(normalized["robustness_thresholds"])
+    limits.pop(key, None)
+    return {**normalized, "robustness_thresholds": limits}
+
+
+def pipeline_storage_patch(updates: dict) -> dict:
+    """Prepare a sparse settings edit inside the caller's KV write transaction."""
+    raw = kv_get("forven:pipeline_thresholds")
+    merged = merge_pipeline_patch(_normalize_pipeline_config(raw), updates)
+    return pipeline_config_for_storage(merged, raw, updates)
+
+
 def load_pipeline_config() -> dict:
     """Load pipeline thresholds from KV store, fallback to defaults."""
+    snapshot = _ASSESSMENT_CONFIG.get()
+    if snapshot is not None:
+        return copy.deepcopy(snapshot)
     config = kv_get("forven:pipeline_thresholds")
     normalized = _normalize_pipeline_config(config if isinstance(config, dict) else None)
 
     # A diagnostic read or scheduler tick may race an operator save. Repair
     # only the version we read, and use the winning settings if it changed.
     if isinstance(config, dict) and config != normalized:
-        if not kv_replace_if_unchanged("forven:pipeline_thresholds", config, normalized):
+        repair = pipeline_config_for_storage(normalized, config)
+        if repair != config and not kv_replace_if_unchanged("forven:pipeline_thresholds", config, repair):
             latest = kv_get("forven:pipeline_thresholds")
             return _normalize_pipeline_config(latest if isinstance(latest, dict) else None)
     return normalized
 
-def save_pipeline_config(config: dict):
+def save_pipeline_config(config: dict) -> None:
     """Save pipeline thresholds to KV store."""
-    kv_set("forven:pipeline_thresholds", _normalize_pipeline_config(config))
+    kv_set("forven:pipeline_thresholds", pipeline_config_for_storage(_normalize_pipeline_config(config), config))
 
 def validate_backtest_metrics(metrics: dict) -> tuple[bool, float, str]:
     """
@@ -1774,29 +1823,13 @@ def _check_artifact_rows_exist(
     recorded = {_canonicalize_gauntlet_verdict_test(rt) for rt in recorded}
     if payloads is None:
         payloads, _overall = _extract_gauntlet_verdict_payloads(strategy_id, None, {})
-    passing = {
-        test_name
-        for test_name, payload in payloads.items()
-        if test_name in required and isinstance(payload, dict) and not _verdict_payload_failed(payload)
-    }
-    recorded_failing = {
-        test_name
-        for test_name, payload in payloads.items()
-        if test_name in required and test_name in recorded and isinstance(payload, dict)
-        and not payload.get("error") and not payload.get("non_required_failure")
-        and _verdict_payload_failed(payload)
-    }
-
-    missing = sorted(required - passing - recorded_failing)
-    if missing:
-        return (
-            False,
-            GateRejection(
-                f"Missing passing persisted artifact rows for: {', '.join(missing)}. "
-                f"Run or rerun these tests until the saved verdicts pass.",
-                reason_code="missing_evidence", validation_steps=tuple(missing),
-            ),
-        )
+    if required and (missing := _battery_evidence_reason(payloads, required)):
+        return False, missing
+    passing = {name for name in required if not _verdict_payload_failed(payloads[name])}
+    failures = required - passing
+    if failures - recorded:
+        return False, _failed_grades_reason(failures - recorded)
+    recorded_failing = failures & recorded
     # Two-tier transparency: a walk_forward row can pass the PAPER tier (fold
     # pass-rate over judgeable folds) while its strict artifact verdict is FAIL
     # (avg IS/OOS Sharpe, degradation — the paper->live bar). Without saying so,
@@ -1887,7 +1920,8 @@ def check_promotion_readiness(strategy_id: str, *, include_gate: bool = True) ->
                           "actionable": None, "extra": extra[0] if extra else None})
         elif required:
             steps.append({"name": name, "status": "failed", "detail": detail,
-                          "actionable": _action_for_check(name), "extra": extra[0] if extra else None,
+                          "actionable": (None if getattr(detail, "reason_code", None) == "robustness_reject"
+                                         else _action_for_check(name)), "extra": extra[0] if extra else None,
                           **({"reason_code": detail.reason_code, "validation_steps": list(detail.validation_steps)}
                              if isinstance(detail, GateRejection) else {})})
         else:
@@ -1902,7 +1936,6 @@ def check_promotion_readiness(strategy_id: str, *, include_gate: bool = True) ->
     # 2. Validation tests (WFA, MC, jitter, cost, regime)
     config = load_pipeline_config()
     gauntlet_cfg = config.get("gauntlet", {})
-    required_tests = gauntlet_cfg.get("required_tests", [])
     # The GATE treats an empty required_tests as "enforce ALL" (strictest);
     # the readiness report must mirror that, not skip validation entirely —
     # otherwise an explicit [] shows ready:true over a persisted WFA FAIL
@@ -1910,7 +1943,7 @@ def check_promotion_readiness(strategy_id: str, *, include_gate: bool = True) ->
     _run_check("validation_artifacts", "gate_require_artifact_rows_enabled",
                "gate_require_artifact_rows_required",
                _check_artifact_rows_exist, strategy_id,
-               list(required_tests) or list(_GAUNTLET_VALIDATION_TYPES),
+               sorted(_required_battery(gauntlet_cfg)),
                paper_door.recorded_tests(config))
 
     # 3. The real gate as a dry run: every check a promotion runs, the held-back
@@ -2129,10 +2162,14 @@ def _check_paper_duration(strategy_id: str) -> tuple:
 # gate from compounding mixed units or promoting on non-parity legacy fills. Requires
 # a paper re-baseline (reset + re-open) so books are kernel-managed; on a non-rebased
 # book this fails CLOSED (too few parity rows -> no promotion), the safe direction.
-_PARITY_PNL_FILTER = f"""
+_OBSERVED_PNL_FILTER = f"""
     AND {PAPER_FORWARD_SQL}
     AND CASE WHEN json_valid(signal_data) THEN json_extract(signal_data, '$.pnl_is_equity_fraction') = 1 ELSE 0 END
 """
+
+# Recency and count projections should skip disputed prices. The risk reader
+# needs to see them so it can distinguish an incomplete stay from a clean one.
+_PARITY_PNL_FILTER = _OBSERVED_PNL_FILTER + f" AND ({PAPER_EXIT_OK_SQL})"
 
 
 def _check_paper_trades(strategy_id: str) -> tuple:
@@ -2398,8 +2435,9 @@ def _extract_is_oos_sharpe(metrics: dict) -> tuple[float, float]:
 
 
 def _canonicalize_gauntlet_verdict_test(name: object) -> str:
-    normalized = str(name or "").strip().lower()
-    return _GAUNTLET_VERDICT_ALIASES.get(normalized, normalized)
+    from forven.gauntlet.models import normalize_step_key
+
+    return paper_door.test_for_step(normalize_step_key(name))
 
 
 def _wfa_fold_stats(splits: object, min_fold_trades: int) -> dict:
@@ -2671,6 +2709,10 @@ def measured_validation_payload(
         payload.update(status="invalid", passed=False, error=validity["reason"])
     elif key == "walk_forward" and payload.get("raw_verdict") not in ("PASS", "FAIL") and not payload.get("error"):
         payload.update(status="invalid", passed=False, error="The original walk-forward grade is missing. Re-run validation.")
+    elif key != "walk_forward" and not payload.get("not_applicable") and payload.get("verdict") not in ("PASS", "FAIL"):
+        # A successful job only tells us that it ran. The workflow and the
+        # approval reader both need the resulting grade, even in observe mode.
+        payload.update(status="invalid", passed=False, error=f"Missing {key} grade. Re-run validation.")
     return payload
 
 
@@ -2997,7 +3039,24 @@ def evaluate_promotion(
     normalized_from = _normalize_pipeline_stage(from_stage)
     normalized_to = _normalize_pipeline_stage(to_stage)
 
-    general_settings = kv_get("forven:settings")
+    # A broken research boundary invalidates the approval even when the actual
+    # one-shot verdict is due at a later hop. Never request a draw here.
+    if normalized_to in {"gauntlet", "paper", "live_graduated"}:
+        from forven.research_contract import research_holdout_settings
+        from forven.research_holdout import HoldoutConfigurationError, UNREADABLE_POLICY, protected_cutoff
+
+        try:
+            general_settings = kv_get("forven:settings", {})
+            if not isinstance(general_settings, dict):
+                raise HoldoutConfigurationError(UNREADABLE_POLICY)
+            protected_cutoff(research_holdout_settings(general_settings))
+        except HoldoutConfigurationError as exc:
+            return False, GateRejection(str(exc), reason_code="holdout_configuration")
+        except Exception:
+            log.warning("Cannot verify the research holdout policy", exc_info=True)
+            return False, GateRejection(UNREADABLE_POLICY, reason_code="holdout_configuration")
+    else:
+        general_settings = kv_get("forven:settings")
 
     # --- Funding-data completeness gate (stage-aware) ---
     # A backtest that couldn't fully account for perp funding (missing funding
@@ -3105,7 +3164,10 @@ def evaluate_promotion(
             # free paper slot or waits in the evidence-ranked queue (paper_pool).
             queued = paper_admission_reason(strategy_id, config, record=not dry_run, keep_place=True)
             if queued:
-                result = (False, GateRejection(queued, reason_code="paper_queue_full"))
+                wait = GateRejection(queued, reason_code="paper_queue_full")
+                wait.paper_evidence = getattr(result[1], "paper_evidence", None)
+                wait.graded_metrics = getattr(result[1], "graded_metrics", None)
+                result = (False, wait)
         if record_rejection and not result[0]:
             _log_gate_rejection_record(strategy_id, "gauntlet", result[1], config)
         return result
@@ -3124,6 +3186,12 @@ def _extract_reason_code(reason_text: str) -> str:
     text = reason_text.lower()
     if text.removeprefix("gate failure: ").startswith("the original walk-forward test failed and "):
         return "wfa_both_reject"
+    if text.removeprefix("gate failure: ").startswith("thin edge:"):
+        return "thin_edge_reject"
+    if text.removeprefix("gate failure: ").startswith("redundant correlated twin:"):
+        return "redundant_correlated_twin"
+    if text.removeprefix("gate failure: ").startswith("losing side leg"):
+        return "losing_side_leg"
     if text.removeprefix("gate failure: ").startswith("multi-tf sweep incomplete:"):
         return "missing_evidence"
     # Research holdout (research_holdout.gate_message). Matched first because its
@@ -3133,6 +3201,8 @@ def _extract_reason_code(reason_text: str) -> str:
     # workflow step, and a failed step gets the strategy archived (S10869 and
     # S11388 reached paper only because their tests finished first). Only a
     # completed FAIL is merit.
+    if "research holdout requires" in text or "research holdout settings are unreadable" in text:
+        return "holdout_configuration"
     if "held-back test needs operator review" in text:
         return "holdout_review"
     if "held-back test pending" in text:
@@ -3315,27 +3385,22 @@ def confirmation_summary(metrics: dict) -> dict:
     return {**(oos or _unwrap_metrics_dict(metrics)), "total_trades": _resolve_full_sample_trade_count(metrics)}
 
 
+def _compact_metrics(metrics: dict) -> dict:
+    fields = (
+        "sharpe", "total_return_pct", "max_drawdown_pct", "win_rate",
+        "profit_factor", "total_trades", "robustness_score", "composite_robustness_score",
+    )
+    return {key: metrics[key] for key in fields if metrics.get(key) is not None}
+
+
 def _load_metrics_snapshot_for_rejection(strategy_id: str, gate: str) -> dict | None:
-    """Load a compact metrics snapshot for rejection logging."""
+    """Early failures have no graded paper confirmation. Never use the headline in its place."""
     try:
-        row = _load_strategy_row_for_gate(strategy_id)
-        if not row:
-            return None
-        metrics = _paper_confirmation_metrics(strategy_id, row) if gate == "gauntlet" else _load_metrics_blob(row)
-        if not metrics:
-            return None
         if gate == "gauntlet":
-            metrics = confirmation_summary(metrics)
-        # Return compact subset
-        return {
-            k: metrics.get(k)
-            for k in (
-                "sharpe", "total_return_pct", "max_drawdown_pct", "win_rate",
-                "profit_factor", "total_trades", "robustness_score",
-                "composite_robustness_score",
-            )
-            if metrics.get(k) is not None
-        }
+            _, metrics, _ = _read_paper_confirmation(strategy_id)
+            return _compact_metrics(confirmation_summary(metrics)) if metrics else None
+        row = _load_strategy_row_for_gate(strategy_id)
+        return _compact_metrics(_load_metrics_blob(row)) if row else None
     except Exception:
         return None
 
@@ -3347,12 +3412,16 @@ def _log_gate_rejection_record(strategy_id: str, gate: str, reason_text: str, co
     # Prefer the structural code carried by a GateRejection (exempt-class rejections
     # never re-parse prose); fall back to text matching for plain strings.
     reason_code = _resolve_reason_code(reason_text)
-    metrics_snapshot = _load_metrics_snapshot_for_rejection(strategy_id, gate)
+    metrics_snapshot = getattr(reason_text, "graded_metrics", None)
+    if metrics_snapshot is None:
+        metrics_snapshot = _load_metrics_snapshot_for_rejection(strategy_id, gate)
     # Provenance: which engine produced the numbers this rejection judged. Lets
     # triage distinguish "rejected by the current engine" from "rejected on
     # since-fixed math" without archaeology.
     metrics_snapshot = dict(metrics_snapshot or {})
     metrics_snapshot["engine_version"] = BACKTEST_ENGINE_VERSION
+    if checks := getattr(reason_text, "paper_evidence", None):
+        metrics_snapshot["paper_evidence"] = checks.receipt
     gate_config = config.get(gate, {})
     resolved_thresholds = {k: v for k, v in gate_config.items() if isinstance(v, (int, float, str, bool))}
 
@@ -3443,7 +3512,7 @@ _EVIDENCE_ABSENCE_REASON_CODES = RETRYABLE_BLOCK_REASON_CODES | {
     "insufficient_evidence", "invalid_evidence", "invalid_strategy_code", "data_quality_hold",
     "dead_market", "execution_market_conflict", "no_signal", "not_found", "funding_incomplete",
     "protective_stop_missing",
-    "operator_approval_required", "operator_promotion_approval_required", "holdout_review",
+    "operator_approval_required", "operator_promotion_approval_required", "holdout_review", "holdout_configuration",
     "prior_research_overlap", "prior_research_unverified", "unsupported_market",
     "workflow_owns_transition", "approval_required", "duplicate_trading_strategy", "timeout_reject",
 }
@@ -4476,10 +4545,8 @@ def _strict_robustness_reject(strategy_id: str, row, metrics: dict, config: dict
     #
     # walk_forward is demanded unconditionally (it is THE OOS gate; policy even
     # force-restores it into required_tests when a config drops it) and so is
-    # cost_stress: it is non-required at the ->paper gate under the "achievable paper,
-    # strict live" stance precisely because surviving 2x fees/slippage is checked HERE,
-    # before real money. Any other battery type the operator declared required is
-    # demanded too; a type nobody requires stays presence-conditional.
+    # cost_stress, including for explicit paper policies with a narrower list.
+    # The live gate also requires every other configured live evidence type.
     #
     # `cost_unusable` (present but carrying no survival numbers) counts as absent, which
     # is what the pre-2026-07-25 backstop did — except that backstop keyed on
@@ -4488,10 +4555,7 @@ def _strict_robustness_reject(strategy_id: str, row, metrics: dict, config: dict
     # last cost check before capital. Participation now comes from
     # _gauntlet_participation_known, which survives payload loss.
     demanded = {"walk_forward", "cost_stress"}
-    for test_name in (gate.get("required_tests") or []):
-        canonical = _canonicalize_gauntlet_verdict_test(test_name)
-        if canonical in _LIVE_STRICT_EVIDENCE_TYPES:
-            demanded.add(canonical)
+    demanded.update(_required_battery(gate).intersection(_LIVE_STRICT_EVIDENCE_TYPES))
     absent = sorted(
         name
         for name in demanded
@@ -4792,7 +4856,7 @@ def _backtest_pace(metrics: dict) -> tuple[float | None, float | None]:
         days = quick_screen_rule.window_span_days(metrics)
         months = days / 30.44 if days else None
     pace = trades / months if months else None
-    return pace, _coerce_optional_float(whole.get("avg_trade_pct"))
+    return pace, paper_evidence.net_average(metrics)[0]
 
 
 def paper_admission_reason(
@@ -4812,25 +4876,54 @@ def paper_admission_reason(
         )
 
 
-def paper_walk_forward_version(conn: sqlite3.Connection, strategy_id: str) -> tuple:
-    """Catch a new run, in-place edit, removal or rule change while the gate runs."""
+def paper_admission_version(conn: sqlite3.Connection, strategy_id: str) -> str:
+    """Bind paper reviews to the effective rules, workflow inputs and visible results.
+
+    Read through the caller's connection, including under the promotion writer.
+    Stream rows into a digest so neither receipts nor memory grow with the battery.
+    The promotion step itself is allowed to move from running to awaiting approval.
+    """
+    from forven.research_contract import research_holdout_settings
+    from forven.research_holdout import HoldoutConfigurationError, protected_cutoff
+
     with kv_read_scope(connection=conn):
         config = _normalize_pipeline_config(kv_get("forven:pipeline_thresholds"))
-    floors = _paper_gate_floors(config)
-    thresholds = config["robustness_thresholds"]
-    # Compare the visible inputs, including pending reruns. Never open a
-    # second connection or score a backtest inside the promotion writer.
-    rows = conn.execute(
-        f"""SELECT br.result_id, br.metrics_json, br.config_json, br.symbol, br.timeframe, br.created_at
-            FROM backtest_results br WHERE br.strategy_id=? AND LOWER(TRIM(br.result_type))='walk_forward'
-            AND {VISIBLE_EVIDENCE_SQL} ORDER BY br.rowid""",
+        settings = _load_pipeline_settings()
+        holdout = research_holdout_settings()
+    # The lookup and the quarter boundary must still match under the writer.
+    # Never unseal data or submit a draw while computing the review digest.
+    try:
+        cutoff = protected_cutoff(holdout)
+    except HoldoutConfigurationError:
+        cutoff = None  # The gate reports the error. The digest still binds the invalid policy.
+    version = hashlib.sha256()
+
+    def include(value: object) -> None:
+        version.update(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
+        version.update(b"\0")
+
+    include({"schema": paper_door.POLICY_VERSION, "policy": config, "readiness": {
+        key: value for key, value in settings.items() if key.startswith("gate_")
+    }, "holdout": holdout, "cutoff": cutoff.isoformat() if cutoff is not None else None})
+    for row in conn.execute(
+        """SELECT w.id, w.definition_version, w.settings_snapshot_json, s.id, s.step_key, s.status,
+                  s.required, s.attempt_count, s.input_json, s.output_json, s.result_id, s.started_at, s.completed_at
+           FROM gauntlet_workflows w LEFT JOIN gauntlet_steps s ON s.workflow_id=w.id
+             AND s.step_key!='paper_promotion_gate'
+           WHERE w.id=(SELECT id FROM gauntlet_workflows WHERE strategy_id=?
+                       ORDER BY definition_version DESC, created_at DESC LIMIT 1)
+           ORDER BY s.step_key""", (strategy_id,),
+    ):
+        include(tuple(row))
+    # New visible rows (including pending reruns) can change the selection.
+    for row in conn.execute(
+        f"""SELECT br.result_id, br.result_type, br.metrics_json, br.config_json, br.symbol, br.timeframe,
+                   br.start_date, br.end_date, br.created_at
+            FROM backtest_results br WHERE br.strategy_id=? AND {VISIBLE_EVIDENCE_SQL} ORDER BY br.rowid""",
         (strategy_id,),
-    )
-    return (
-        minimum_fold_trades(thresholds), _wfa_thresholds(config["gauntlet"], floors)["min_folds"],
-        wfa_pass_rate_floor(thresholds, floors), paper_door.enforced_at_paper(config, "walk_forward"),
-        tuple(rows),
-    )
+    ):
+        include(tuple(row))
+    return version.hexdigest()
 
 
 def prepare_paper_rank(conn: sqlite3.Connection, strategy_id: str) -> float | None:
@@ -4878,7 +4971,14 @@ def paper_pool_status(config: dict | None = None) -> dict:
         in_paper = paper_pool.occupied_slots(conn)
         in_probation = importlib.import_module("forven.probation")._probation_count(conn)
         queue, waiting = paper_pool.queue_head(conn, 20)
-    return {**paper_pool.pool_summary(knobs, in_paper, queue, waiting=waiting), "in_probation": in_probation}
+        from forven.portfolio.pool_receipts import kv
+
+        pool = kv(conn, "forven:settings").get("live_allocator") == "pool"
+    # The admission cap still uses the durable count. Do not present those
+    # admissions as strategies on the legacy size ladder.
+    return {**paper_pool.pool_summary(knobs, in_paper, queue, waiting=waiting),
+            "in_probation": 0 if pool else in_probation, "shared_pool_active": pool,
+            "admission_count": in_probation}
 
 
 def strategy_container_coins(strategy_id: str, symbol: str | None = None) -> list[str] | None:
@@ -4903,11 +5003,16 @@ def _forward_ledger(strategy_id: str, rows: list) -> tuple[list[float], bool]:
     A removed basket still traded fractional legs. Count correlated closes
     together even if the operator has since selected just the home market.
     """
+    from forven.evidence_quality import stop_issue
+
     pooled = bool(strategy_container_coins(strategy_id))
     complete = True
     legs = []
     for row in rows:
         sd = result_object(row["signal_data"]) or {}
+        if stop_issue(dict(row), sd):
+            complete = False
+            continue
         weight = multi_coin.recorded_weight(sd, row["asset"] if "asset" in row.keys() else None)
         if weight is None:
             complete = False
@@ -4938,6 +5043,7 @@ def _observed_forward_rows(strategy_id: str, since: str | None) -> list[sqlite3.
     with kv_read_scope() as conn:
         return conn.execute(
             "SELECT id, asset, direction, timeframe, opened_at, closed_at, signal_data, "
+            "entry_price, exit_price, fill_entry_price, fill_exit_price, "
             "COALESCE(net_pnl_pct, pnl_pct) AS pnl_pct FROM trades "
             # Match legacy NULL and empty IDs through both strategy indexes.
             # Keep the planner off the broad status index and preserve the
@@ -4945,7 +5051,7 @@ def _observed_forward_rows(strategy_id: str, since: str | None) -> list[sqlite3.
             "WHERE (strategy_id = ? OR (NULLIF(strategy_id, '') IS NULL AND strategy = ?)) "
             "AND +status = 'CLOSED' "
             "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%'"
-            + _PARITY_PNL_FILTER
+            + _OBSERVED_PNL_FILTER
             + where_since
             + " ORDER BY datetime(closed_at), rowid",
             tuple(params),
@@ -5014,7 +5120,7 @@ def paper_forward_record(
     if observed is None:
         observed, complete = _forward_ledger(strategy_id, _observed_forward_rows(strategy_id, since))
         if not complete:
-            return PaperForwardRecord([], observed, error="Verify paper allocation weights and close times",
+            return PaperForwardRecord([], observed, error="Verify paper allocation weights, close times and exit prices",
                                       unresolved_trades=True)
     if not since:
         # Historical reports explicitly ask for all paper stays.
@@ -5061,8 +5167,7 @@ def paper_forward_record(
             [], observed, confirmation, "Reconcile incomplete or duplicate paper trades", unresolved_trades=True,
         )
     matched = _forward_pnls(strategy_id, [
-        {"asset": trade["asset"], "closed_at": trade["closed_at"], "pnl_pct": trade["net"],
-         "signal_data": trade["signal_data"]}
+        {**trade, "pnl_pct": trade["net"]}
         for trade in sample["rows"]
     ])
     home = tuple(trade for trade in sample["rows"] if str(trade["asset"]).upper() == coins[0])
@@ -5196,16 +5301,9 @@ def _live_forward_minimums(config: dict) -> tuple[int, int]:
 
 
 def _required_battery(gate: dict) -> set[str]:
-    configured_required = gate.get("required_tests", []) or []
-    configured_required_tests = {
-        _canonicalize_gauntlet_verdict_test(test_name)
-        for test_name in configured_required
-        if str(test_name).strip()
-    }
-    # Empty is the documented "enforce all" setting used by the workflow engine.
-    # Keep the direct promotion gate on the same contract; treating it as an empty
-    # requirement set lets a caller bypass the entire robustness battery.
-    return configured_required_tests or set(_GAUNTLET_VALIDATION_TYPES)
+    from forven.gauntlet.settings import required_steps
+
+    return {paper_door.test_for_step(step) for step in required_steps(gate)}
 
 
 def required_paper_tests(raw_thresholds: dict | None) -> set[str]:
@@ -5262,6 +5360,7 @@ def _battery_evidence_reason(verdict_payloads: dict, required_tests: set[str]) -
         name for name in required_tests
         if not isinstance(verdict_payloads[name], dict) or not verdict_payloads[name]
         or verdict_payloads[name].get("error") or verdict_payloads[name].get("non_required_failure")
+        or verdict_payloads[name].get("insufficient_fold_evidence")
     )
     if incomplete:
         return GateRejection(
@@ -5270,6 +5369,12 @@ def _battery_evidence_reason(verdict_payloads: dict, required_tests: set[str]) -
         )
 
     return None
+
+
+def _failed_grades_reason(failing: set[str]) -> GateRejection:
+    return GateRejection(
+        f"Gauntlet required verdict tests failed: {', '.join(sorted(failing))}", reason_code="robustness_reject",
+    )
 
 
 def _current_battery_score(verdict_payloads: dict, required_tests: set[str]) -> tuple[int, float]:
@@ -5334,7 +5439,7 @@ def _live_dsr_reason(
 ) -> str | None:
     """Deflated Sharpe on backtest PLUS forward trades (enforced while the DSR gate is on)."""
     rob = config.get("robustness_thresholds", {}) or {}
-    if not bool(rob.get("deflated_sharpe_gate_enabled", True)):
+    if not bool(rob.get("deflated_sharpe_gate_enabled", False)):
         return None
     from forven.gauntlet.deflated_sharpe import compute_live_dsr
 
@@ -5481,24 +5586,40 @@ def paper_confirmation_issue(metrics: dict | None, config: dict) -> str | None:
     return None
 
 
+def _read_paper_confirmation(strategy_id: str) -> tuple[dict | None, dict | None, str | None]:
+    try:
+        from forven.gauntlet.portfolio_fit import verified_paper_candidate
+
+        with kv_read_scope() as conn:
+            result = workflow_confirmation(conn, strategy_id)
+            if result is None:
+                return None, None, "missing_confirmation"
+            row = dict(result)
+            metrics = confirmation_metrics(result)
+            # A corrupted contract cannot supply a rejection, even when the
+            # first score is below its floor or peer comparisons are advisory.
+            if metrics and verified_paper_candidate(
+                conn, strategy_id, row["result_id"], paper_evidence.revision(row),
+            ) is None:
+                return row, None, "invalid_confirmation"
+            return row, metrics, None
+    except Exception:
+        log.warning("Cannot load confirmation for %s", strategy_id, exc_info=True)
+        return None, None, "lookup_failed"
+
+
+def paper_evidence_status(strategy_id: str, config: dict) -> paper_evidence.PaperEvidence:
+    """Show checks even when the gate stopped at an earlier prerequisite."""
+    row, metrics, failure = _read_paper_confirmation(strategy_id)
+    return paper_evidence.evaluate(strategy_id, config, row, metrics, failure=failure)
+
+
 def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = False) -> tuple[bool, str]:
     """Require a current Gauntlet battery and enforce the configured paper door."""
-    gate = config.get("gauntlet", {})
-    # Editable absolute floors (defaults from _PAPER_GATE_FLOORS) clamp how far a
-    # relaxed preset / custom config can soften this ->paper gate.
-    floors = _paper_gate_floors(config)
-    # 2026-10 gate plan (forven.paper_door): the research door RECORDS the
-    # selection-bias checks (walk-forward fold rate, jitter, robustness score,
-    # deflated Sharpe, robustness verdicts) instead of blocking on them; the
-    # paper->live gate enforces them. The Strict paper preset enforces all of
-    # them here, exactly as before the plan. ``recorded`` collects what a strict
-    # door would have rejected, for the pass message and the strategy's history.
     door = paper_door.resolve(config)
     pipeline_comparisons.recorded_at_paper(door)
-    strict_door = door["mode"] == paper_door.MODE_STRICT
-    recorded_tests = paper_door.recorded_tests(config)
-    recorded: list[str] = []
-    required_tests = _required_battery(gate)
+    required_tests = _required_battery(config.get("gauntlet", {}))
+
 
     row = _load_strategy_row_for_gate(strategy_id)
     if not row:
@@ -5523,7 +5644,49 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
     if not engine_ok:
         return False, engine_msg
 
-    metrics = _paper_confirmation_metrics(strategy_id, row)
+    confirmation, metrics, read_failure = _read_paper_confirmation(strategy_id)
+    if read_failure or not metrics:
+        # A missing workflow, unreadable store or invalid result cannot
+        # authorize a strike against a different, preliminary backtest.
+        code, detail = {
+            "lookup_failed": ("verification_failure", "Could not read the current confirmation. Retry once the result store is ready."),
+            "invalid_confirmation": ("paper_evidence_invalid", "Cannot verify the confirmation against the strategy and its data. Review the binding and rerun confirmation."),
+        }.get(read_failure, ("no_metrics_error", "No usable current confirmation backtest. Verify the workflow and rerun confirmation."))
+        issue = GateRejection(detail, reason_code=code)
+        issue.graded_metrics = {}
+        issue.paper_evidence = paper_evidence.evaluate(strategy_id, config, confirmation, metrics, failure=read_failure)
+        return False, issue
+    passed, reason = _grade_paper_confirmation(
+        strategy_id, config, row, confirmation, metrics, door, required_tests, dry_run=dry_run,
+    )
+    # A correction of the same result ID after we release the readers
+    # must not change the measurements saved in a rejection or queue hold.
+    if not passed and not isinstance(reason, GateRejection):
+        reason = GateRejection(reason, reason_code=_resolve_reason_code(reason))
+    if isinstance(reason, (PaperGatePass, GateRejection)):
+        reason.graded_metrics = {
+            **_compact_metrics(confirmation_summary(metrics)),
+            "result_id": confirmation.get("result_id"),
+            "result_revision": paper_evidence.revision(confirmation),
+            "workflow_id": confirmation.get("workflow_id"),
+        }
+    return passed, reason
+
+
+def _grade_paper_confirmation(
+    strategy_id: str, config: dict, row: sqlite3.Row, confirmation: dict, metrics: dict,
+    door: dict, required_tests: set[str], *, dry_run: bool,
+) -> tuple[bool, str]:
+    gate = config.get("gauntlet", {})
+    # Editable absolute floors (defaults from _PAPER_GATE_FLOORS) clamp how far a
+    # relaxed preset / custom config can soften this ->paper gate.
+    floors = _paper_gate_floors(config)
+    # Research defaults enforce walk-forward, jitter, Monte Carlo, stress,
+    # cost coverage, peer correlation and side expectancy. Only checks the
+    # effective policy explicitly records may turn a failure into a warning.
+    strict_door = door["mode"] == paper_door.MODE_STRICT
+    recorded_tests = paper_door.recorded_tests(config)
+    recorded: list[str] = []
     if issue := paper_confirmation_issue(metrics, config):
         return False, issue
 
@@ -5615,9 +5778,8 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
             return False, GateRejection(robustness_reason, reason_code="robustness_reject")
         recorded.append(robustness_reason)
 
-    # Param jitter pass rate — the genuine overfitting probe (does the edge survive
-    # parameter perturbation). A hard gate in the Strict paper door; recorded by the
-    # research door and enforced at paper->live.
+    # Jitter retention is enforced by default. An explicit observe mode
+    # defers a measured failure to live review.
     jitter_payload = verdict_payloads.get("param_jitter")
     if jitter_payload:  # F4(b): fire whenever param_jitter ran, regardless of required_tests
         jitter_reason = _jitter_reason(jitter_payload, rob_thresholds, floors)
@@ -5626,11 +5788,8 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
                 return False, jitter_reason
             recorded.append(jitter_reason)
 
-    # Research door sanity floor: a strategy that LOSES money under 2x fees and
-    # slippage is a catastrophe, not a selection-bias question, so it never reaches
-    # paper. (The cost-stress verdict's stricter Sharpe/degradation bars are
-    # recorded here and enforced at paper->live.) Presence-conditional like the
-    # Monte-Carlo floor: the live gate demands the evidence itself.
+    # Even if the operator observes the cost-stress grade, the research
+    # door blocks a measured loss under double fees and slippage.
     if not strict_door:
         cost_payload = verdict_payloads.get("cost_stress")
         if isinstance(cost_payload, dict) and not cost_payload.get("non_required_failure"):
@@ -5644,20 +5803,14 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
                     reason_code="robustness_reject",
                 )
 
-    # MC percentile, cost-stress Sharpe, and regime-split profitability are
-    # STRICT-LIVE criteria (regime-trap / underpowered at the paper stage) — they no
-    # longer hard-block ->paper. They are computed/surfaced for observation and
-    # enforced in the paper->live gate via _strict_robustness_reject. (The MC tail-
-    # drawdown SAFETY floor above still fires at paper regardless.) Log advisory.
+    # Live calibration thresholds are separate from the individual PASS/FAIL
+    # grades, enforced below for required tests unless explicitly observed.
     _log_advisory_robustness_paper(strategy_id, verdict_payloads, rob_thresholds)
 
-    # Deflated Sharpe Ratio — optimizer selection-bias guard. The DSR is computed
-    # and surfaced regardless, and REJECTS here while
-    # robustness_thresholds.deflated_sharpe_gate_enabled is on (the default).
-    # When enabled it is authoritative, so an unavailable computation blocks
-    # rather than silently disabling the gate.
+    # The profile switch enables the deflated Sharpe check. The effective
+    # paper door determines whether a missing or low reading blocks admission.
     dsr_enforced_here = paper_door.enforced_at_paper(config, "deflated_sharpe")
-    if bool(rob_thresholds.get("deflated_sharpe_gate_enabled", True)) and not dsr_enforced_here:
+    if bool(rob_thresholds.get("deflated_sharpe_gate_enabled", False)) and not dsr_enforced_here:
         # Research door: the DSR is computed and recorded (it ranks the paper
         # queue); the paper->live gate enforces it on backtest plus forward trades.
         try:
@@ -5674,7 +5827,7 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
             recorded.append("deflated Sharpe not computable")
         elif float(_dsr_value) < _dsr_min:
             recorded.append(f"deflated Sharpe {float(_dsr_value):.2f} below {_dsr_min:.2f}")
-    if bool(rob_thresholds.get("deflated_sharpe_gate_enabled", True)) and dsr_enforced_here:
+    if bool(rob_thresholds.get("deflated_sharpe_gate_enabled", False)) and dsr_enforced_here:
         try:
             from forven.gauntlet.deflated_sharpe import compute_strategy_dsr
 
@@ -5755,32 +5908,22 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
                 reason_code="sharpe_reject",
             )
 
-    failing = sorted(
-        test_name
-        for test_name in required_tests
-        if _verdict_payload_failed(verdict_payloads.get(test_name))
-    )
-    recorded_failing = [name for name in failing if name in recorded_tests]
-    failing = [name for name in failing if name not in recorded_tests]
-    if failing:
-        return False, f"Gauntlet required verdict tests failed: {', '.join(failing)}"
+    failing = {name for name in required_tests if _verdict_payload_failed(verdict_payloads[name])}
+    if failing - recorded_tests:
+        return False, _failed_grades_reason(failing - recorded_tests)
+    recorded_failing = sorted(failing & recorded_tests)
     if recorded_failing:
         recorded.append(f"verdict FAIL recorded for {', '.join(recorded_failing)}")
 
     # === Promotion Readiness Gates (configurable via pipeline settings) ===
     ps = _load_pipeline_settings()
-    warnings_list: list[str] = []
-
-    # Thin-edge warning (2026-10 forward replay): most strategies' average trade
-    # barely clears costs. Never blocks; it lowers the paper-queue rank.
-    _pace, _avg_trade = _backtest_pace(metrics)
-    _coverage = paper_pool.cost_coverage(_avg_trade)
-    if _coverage is not None and _coverage < paper_pool.MIN_COST_COVERAGE:
-        warnings_list.append(
-            f"thin edge: average trade {_avg_trade * 100:.3f}% covers {_coverage:.1f}x the "
-            f"{paper_pool.DEFAULT_ROUND_TRIP_COST * 100:.2f}% round-trip cost "
-            f"(want {paper_pool.MIN_COST_COVERAGE:.0f}x)"
-        )
+    checks = paper_evidence.evaluate(strategy_id, config, confirmation, metrics)
+    if checks.blocker:
+        detail, code = checks.blocker
+        refusal = GateRejection(detail, reason_code=code)
+        refusal.paper_evidence = checks
+        return False, refusal
+    warnings_list = list(checks.warnings)
 
     def _gate_check(enabled_key: str, required_key: str, check_fn, *args) -> tuple[bool, str] | None:
         if not ps.get(enabled_key, True):
@@ -5831,8 +5974,8 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
         suffix += f" [recorded for the live gate: {'; '.join(recorded)}]"
 
     if strict_door:
-        return True, f"Passed robustness gauntlet with S00552 guardrails{suffix}"
-    return True, f"Passed the research paper door with S00552 safety floors{suffix}"
+        return True, PaperGatePass(f"Passed robustness gauntlet with S00552 guardrails{suffix}", checks)
+    return True, PaperGatePass(f"Passed the research paper door with S00552 safety floors{suffix}", checks)
 
 
 def _snapshot_graduation_baseline(strategy_id: str, metrics: dict, paper_pnls: list[float]):

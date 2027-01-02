@@ -55,7 +55,7 @@ def candidate(forven_db: object) -> dict:
     workflow = _workflow()
     sid = workflow["strategy_id"]
     metrics = {"total_trades": 60, "sharpe": 1.2, "profit_factor": 1.4, "max_drawdown_pct": .1,
-               "win_rate": .55, "total_return_pct": .13}
+               "win_rate": .55, "total_return_pct": .13, "avg_trade_pct": .002}
     with get_db() as conn:
         conn.execute(
             """UPDATE strategies SET stage='gauntlet',status='gauntlet',metrics=?,params='{}',
@@ -75,6 +75,32 @@ def candidate(forven_db: object) -> dict:
     return workflow
 
 
+def _bind_execution(folds: dict | None = None, *, trade_mode: str = "long_only") -> None:
+    """Upgrade only the promotion cases. Legacy linkage tests exercise their original writer."""
+    from forven.data_provenance import stamp_data_fingerprint
+    from forven.strategies import registry
+    from tests.gauntlet_artifact_fixtures import bound_walk_forward, confirmation_config
+    from tests.test_promotion_execution_contract import _contract
+
+    registry.discover(include_custom=False)
+    contract = _contract(trade_mode=trade_mode)
+    cfg = confirmation_config(contract, "ETH/USDT", params={}, as_of=_PIN, whole_window=True)
+    cfg["params_hash"] = params_fingerprint("{}")
+    scores, job = bound_walk_forward(
+        folds or passing_payloads()["walk_forward"], contract=contract, baseline_result_id="new",
+        start=_START, end=_END, as_of=_PIN,
+    )
+    job = stamp_data_fingerprint({**job, "source": "gauntlet"}, "ETH/USDT", "1h")
+    with get_db() as conn:
+        conn.execute(
+            """UPDATE backtest_results SET config_json=?, metrics_json=json_set(metrics_json,
+                 '$.scored_window','whole','$.start_date',?,'$.end_date',?) WHERE result_id='new'""",
+            (json.dumps(cfg), _START, _END),
+        )
+        conn.execute("UPDATE backtest_results SET metrics_json=?, config_json=? WHERE result_id='walk_forward'",
+                     (json.dumps(scores), json.dumps(job)))
+
+
 def _gate(candidate: dict) -> tuple[bool, str]:
     return policy._evaluate_gauntlet_gate(candidate["strategy_id"], policy.load_pipeline_config(), dry_run=True)
 
@@ -89,13 +115,14 @@ def test_paper_walk_forward_uses_both_grades_on_the_same_result(
 
     config = policy.load_pipeline_config()
     config["robustness_thresholds"]["wfa_fold_pass_rate_min"] = .6
+    config["paper_door"]["walk_forward"] = "observe"
     policy.save_pipeline_config(config)
     metrics = passing_payloads()["walk_forward"]
     metrics.update(verdict=grade, splits=[
         {"oos_sharpe": 1.2 if i < positive else -.2, "oos_trades": 8} for i in range(5)
     ])
+    _bind_execution(metrics)
     with get_db() as conn:
-        conn.execute("UPDATE backtest_results SET metrics_json=? WHERE result_id='walk_forward'", (json.dumps(metrics),))
         # A cached label cannot replace the original grade on the measured row.
         conn.execute("UPDATE strategies SET verdict=? WHERE id=?", (
             json.dumps({"tests": {"walk_forward": {"raw_verdict": "PASS", "passed": True}}}), candidate["strategy_id"],
@@ -114,10 +141,10 @@ def test_paper_walk_forward_uses_both_grades_on_the_same_result(
 
 
 def test_missing_original_walk_forward_grade_is_not_a_measured_failure(candidate: dict) -> None:
-    metrics = passing_payloads()["walk_forward"]
-    del metrics["verdict"]
+    _bind_execution()
     with get_db() as conn:
-        conn.execute("UPDATE backtest_results SET metrics_json=? WHERE result_id='walk_forward'", (json.dumps(metrics),))
+        conn.execute("""UPDATE backtest_results SET metrics_json=json_remove(metrics_json,'$.verdict')
+                        WHERE result_id='walk_forward'""")
     passed, reason = _gate(candidate)
     assert not passed and reason.reason_code == "missing_evidence"
 
@@ -129,6 +156,7 @@ def _selected(candidate: dict) -> set[str]:
 
 @pytest.mark.parametrize("kind", passing_payloads())
 def test_other_confirmation_cannot_fill_missing_evidence(candidate: dict, kind: str) -> None:
+    _bind_execution()
     sid = candidate["strategy_id"]
     with get_db() as conn:
         conn.execute("DELETE FROM backtest_results WHERE result_id=?", (kind,))
@@ -147,6 +175,8 @@ def test_other_confirmation_cannot_fill_missing_evidence(candidate: dict, kind: 
 def test_newer_unrelated_result_cannot_replace_a_measured_pass_or_failure(
     candidate: dict, source: str, current_fails: bool,
 ) -> None:
+    _bind_execution()
+
     def evidence(failed: bool) -> dict:
         return {**passing_payloads()["monte_carlo"], "verdict": "FAIL" if failed else "PASS",
                 "max_dd_p95_ratio": .8 if failed else .15}
@@ -163,6 +193,7 @@ def test_newer_unrelated_result_cannot_replace_a_measured_pass_or_failure(
 
 
 def test_new_failure_on_this_confirmation_supersedes_a_workflow_pass(candidate: dict) -> None:
+    _bind_execution()
     with get_db() as conn:
         _write(conn, candidate["strategy_id"], "monte_carlo", "retry", _job("monte_carlo"),
                {**passing_payloads()["monte_carlo"], "verdict": "FAIL", "max_dd_p95_ratio": .8})
@@ -239,6 +270,7 @@ def test_workflow_uses_the_column_and_never_borrows_a_pin_on_corruption(candidat
 
 
 def test_replay_links_validated_cache_to_the_scratch_workflow(candidate: dict) -> None:
+    _bind_execution()
     with get_db() as conn:
         conn.execute("UPDATE gauntlet_steps SET status='pending',result_id=NULL WHERE step_key!='confirmation_backtest'")
         conn.execute(

@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
 
 from forven.db import create_strategy_container, get_db
 from forven.gauntlet.engine import (
@@ -227,6 +231,38 @@ def test_tick_isolates_per_workflow_failures(forven_db):
     # The good workflow's step really did pass — DB reflects it.
     detail = get_workflow_detail(good["id"])
     assert detail["steps"][0]["status"] == "passed"
+
+
+def test_failed_sweeps_reach_scheduler_without_stopping_ready_work(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven import paper_revalidation, scheduler
+    from forven.gauntlet import engine, recovery
+
+    workflow = create_or_get_workflow(
+        strategy_id=_strategy(), created_by="pytest", settings_snapshot=build_settings_snapshot(),
+    )
+    report: dict = {}
+
+    def broken(**kwargs: object) -> None:
+        raise RuntimeError("synthetic maintenance failure")
+
+    def tick(**kwargs: object) -> dict:
+        report.update(tick_active_gauntlet_workflows(runner=lambda *_: {"status": "passed"}, **kwargs))
+        return report
+
+    monkeypatch.setattr(paper_revalidation, "start_pass", lambda *args, **kwargs: None)
+    monkeypatch.setattr(engine, "backfill_missing_quick_screen_workflows", broken)
+    monkeypatch.setattr(recovery, "resolve_evidence_blocks", broken)
+    monkeypatch.setattr(engine, "tick_active_gauntlet_workflows", tick)
+    status, error = asyncio.run(scheduler.run_job({
+        "id": "validation", "name": "Validate", "command": "gauntlet_step_loop",
+        "payload": '{"kind":"gauntlet_step_loop","max_steps_per_workflow":1}',
+    }))
+    assert report["advanced"] == 1
+    assert get_workflow_detail(workflow["id"])["steps"][0]["status"] == "passed"
+    assert report["ok"] is False and len(report["errors"]) == 2
+    assert status == "error" and "backfill" in error and "evidence" in error
 
 
 def test_drain_worker_resolution_precedence(forven_db, monkeypatch):

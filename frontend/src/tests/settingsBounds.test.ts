@@ -24,6 +24,33 @@ describe('settings number bounds', () => {
 		expect(boundedFieldIds().sort()).toEqual(numberIds);
 	});
 
+	it('requires a confirmation trade but allows a zero profit factor floor', () => {
+		const trades = numberBounds('pipeline.paper_door.min_trades');
+		expect(trades).toEqual({ min: 1, step: 1, enforced: true });
+		expect(outOfRange(0, trades)).toBe(true);
+		expect(outOfRange(1, trades)).toBe(false);
+		expect(numberBounds('pipeline.paper_door.min_oos_profit_factor')).toEqual({
+			min: 0, step: 'any', enforced: true,
+		});
+	});
+
+	it('matches the paper admission limits and preserves explicit zero cost coverage', () => {
+		const correlation = numberBounds('pipeline.paper_door.max_peer_correlation');
+		expect(correlation).toEqual({ min: 0.05, max: 1, step: 'any', enforced: true });
+		expect(outOfRange(0.049, correlation)).toBe(true);
+		expect(outOfRange(0.05, correlation)).toBe(false);
+		expect(outOfRange(1, correlation)).toBe(false);
+		expect(outOfRange(1.001, correlation)).toBe(true);
+		const coverage = numberBounds('pipeline.paper_door.min_cost_coverage');
+		expect(coverage).toEqual({ min: 0, step: 'any', enforced: true });
+		expect(outOfRange(0, coverage)).toBe(false);
+		expect(outOfRange(-0.01, coverage)).toBe(true);
+		const lift = numberBounds('pipeline.paper_door.min_replacement_sharpe_lift');
+		expect(lift).toEqual({ min: 1, step: 'any', enforced: true });
+		expect(outOfRange(0.99, lift)).toBe(true);
+		expect(outOfRange(1, lift)).toBe(false);
+	});
+
 	it('keeps every default inside its range', () => {
 		for (const entry of SETTINGS_MANIFEST.filter((e) => e.type === 'number')) {
 			expect(outOfRange(entry.default, numberBounds(entry.id)), entry.id).toBe(false);

@@ -1,9 +1,15 @@
 <script lang="ts">
+	import AgentIcon from '$lib/components/agents/AgentIcon.svelte';
 	import { onDestroy, onMount, tick } from 'svelte';
 	import PipelineExplainBoard from '$lib/components/lifecycle/PipelineExplainBoard.svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
-	import { PROBATION_CONFIRM_PHRASE, getProbationBadges, startProbation, type ProbationBadges } from '$lib/api/probation';
+	import {
+		PROBATION_CONFIRM_PHRASE, getProbationBadges, getProbationStatus, reviewTrial, reviewedTrialReady,
+		startProbation, type ProbationBadges, type ProbationStatus, type TrialFit,
+	} from '$lib/api/probation';
+	import { probationPermissions } from '$lib/utils/probation';
+	import DeskConfirmDialog, { type ConfirmSpec } from '$lib/components/trading/desk/DeskConfirmDialog.svelte';
 	import TypedConfirmDialog from '$lib/components/probation/TypedConfirmDialog.svelte';
 	import ProbationBadge from '$lib/components/probation/ProbationBadge.svelte';
 	import {
@@ -49,7 +55,7 @@
 	import { buildExportFilename, copyJsonToClipboard, downloadJson } from '$lib/utils/strategyPortability';
 	import { forvenWsConnected } from '$lib/stores/forvenWebSocket';
 	import { RAIL_STAGES, graveyardTotal, stageTotals, summarizeFlows, type RailStage } from '$lib/utils/forge/flow';
-	import { STATUS_META, TONE_DOT, TONE_PILL, stageLabel, statusMeta, type ForgeStatusKey } from '$lib/utils/forge/status';
+	import { TONE_DOT, TONE_PILL, entryStatusMeta, needsFreshHistory, stageLabel, type ForgeStatusKey } from '$lib/utils/forge/status';
 	import { CAUSES, CAUSE_ORDER, archivedFromStage, classifyArchive, tallyCauses, type Cause, type CauseKey } from '$lib/utils/forge/causes';
 	import { forwardIndex, liveTotals, paperTotals, type ForwardRecord } from '$lib/utils/forge/forward';
 	import { buildAttention } from '$lib/utils/forge/attention';
@@ -98,6 +104,7 @@
 	type GraveyardStrategyLimitMode = 'capped' | 'unlimited';
 	const STRATEGY_FETCH_PAGE_SIZE = 1000;
 	const STRATEGY_FETCH_MAX_PAGES = 100;
+	const BATCH_TRANSITION_LIMIT = 500;
 	const GRAVEYARD_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 	// While the user is actively sitting on the Graveyard tab we refresh more often,
 	// but still throttled so a stream of WS events doesn't refetch on every tick.
@@ -113,6 +120,8 @@
 	let loading = true;
 	let actionMsg: string | null = null;
 	let error: string | null = null;
+	let listError: string | null = null;
+	$: displayedError = error ?? listError;
 	let realtime: RealtimeRefreshController | null = null;
 	let nowWorkingRealtime: RealtimeRefreshController | null = null;
 	let nowWorkingRows: NowWorkingRow[] = [];
@@ -318,16 +327,10 @@
 	}
 
 	function toggleSelectAll() {
-		// Header tri-state checkbox: fully selected -> clear in-view, otherwise select all matching.
-		if (rowsInView.length > 0 && selectedInView === rowsInView.length) clearFiltered();
-		else selectFiltered();
-	}
-
-	function clearFiltered() {
-		const filteredIds = new Set(rowsInView.map((row) => row.id));
-		const next = new Set<string>();
-		for (const id of selectedIds) {
-			if (!filteredIds.has(id)) next.add(id);
+		const next = new Set(selectedIds);
+		for (const { id } of pageRows) {
+			if (selectAllChecked) next.delete(id);
+			else next.add(id);
 		}
 		selectedIds = next;
 	}
@@ -457,7 +460,7 @@
 	function activeSortValue(row: ManagerRow, field: SortField): number | null {
 		switch (field) {
 			case 'created': return Date.parse(row.created_at) || 0;
-			case 'status': return explainById.get(row.id) ? statusMeta(explainById.get(row.id)?.status).rank : null;
+			case 'status': return explainById.has(row.id) ? entryStatusMeta(explainById.get(row.id)).rank : null;
 			case 'in_stage': return daysInStage(row);
 			case 'forward': return forwardById.get(row.id)?.pnlUsd ?? null;
 			case 'months': return row.backtest_months;
@@ -506,7 +509,33 @@
 	function goPrevPage() { currentPage = Math.max(1, currentPage - 1); }
 	function goNextPage() { currentPage = Math.min(pageCount, currentPage + 1); }
 
+	const viewKey = 'forven.forge.view.v1';
+
+	function rememberView(id: string) {
+		try {
+			sessionStorage.setItem(viewKey, JSON.stringify({
+				id, bucket, search, symbolFilter, backtestDates, stageFilter, statusFilter, causeFilter,
+				sortBy, sortDirection, pageSize, currentPage, metrics,
+			}));
+		} catch { /* Storage may be disabled. */ }
+	}
+
+	function restoreView() {
+		try {
+			const state = JSON.parse(sessionStorage.getItem(viewKey) ?? 'null');
+			sessionStorage.removeItem(viewKey);
+			if (!state || !['active', 'trash'].includes(state.bucket)
+				|| ![state.id, state.search, state.symbolFilter, state.backtestDates, state.stageFilter, state.sortBy].every(v => typeof v === 'string')
+				|| !['asc', 'desc'].includes(state.sortDirection) || !STATUS_CHIPS.some(item => item.key === state.statusFilter)
+				|| !(state.causeFilter === 'all' || CAUSE_ORDER.includes(state.causeFilter))
+				|| ![50, 100, 200, 500].includes(state.pageSize) || !Number.isInteger(state.currentPage)) return;
+			({ bucket, search, symbolFilter, backtestDates, stageFilter, statusFilter, causeFilter, sortBy, sortDirection, pageSize, metrics } = state);
+			return { id: String(state.id), page: Number(state.currentPage) };
+		} catch { /* A stale session must not prevent loading the library. */ }
+	}
+
 	function openContainer(row: Pick<ManagerRow, 'id'>) {
+		rememberView(row.id);
 		goto(`/lab/strategy/${encodeURIComponent(row.id)}?returnTo=${encodeURIComponent('/lab')}`);
 	}
 
@@ -528,7 +557,7 @@
 			return;
 		}
 		loadDataRunning = true;
-		error = null;
+		listError = null;
 		try {
 			const foregroundRows = await loadStrategyRowsForStatuses(FOREGROUND_STRATEGY_STATUSES);
 			applyForegroundRows(foregroundRows);
@@ -559,7 +588,7 @@
 			// failure during a background/realtime refresh must not clobber an otherwise
 			// healthy table full of previously-loaded rows.
 			if (activeResults.length === 0) {
-				error = message;
+				listError = message;
 			} else {
 				console.warn('[lab] background refresh failed:', message);
 			}
@@ -750,16 +779,45 @@
 		void loadExplain({ fresh: true });
 	}
 
-	async function runBatchAction(action: 'trash' | 'archive' | 'recover' | 'delete') {
-		const ids = rowsInView.map((row) => row.id).filter((id) => selectedIds.has(id));
-		if (ids.length === 0) return;
+	type BatchAction = 'trash' | 'archive' | 'recover' | 'delete';
+	let batchReview: ConfirmSpec | null = null;
+	let batchBusy = false;
+	let reviewedTargets = '';
+	$: targets = rowsInView.filter(row => selectedIds.has(row.id));
+	$: targetKey = JSON.stringify([lastViewSignature, ...targets.map(row => [row.id, row.stage, row.stage_changed_at])]);
+	$: if (batchReview && !batchBusy && reviewedTargets !== targetKey) {
+		batchReview = null;
+		error = 'The selection changed. Review the strategies again.';
+	}
 
+	function runBatchAction(action: BatchAction) {
+		if (!targets.length || batchBusy) return;
+		const ids = targets.map(row => row.id);
+		reviewedTargets = targetKey;
+		const verb = { trash: 'Move to Graveyard', archive: 'Archive', recover: 'Recover', delete: 'Delete permanently' }[action];
+		const filters = [bucket === 'trash' ? 'Graveyard' : 'Active', search && `Search “${search}”`, symbolFilter,
+			backtestDates, stageFilter, statusFilter, causeFilter].filter(value => value && value !== 'all');
+		batchReview = {
+			title: `${verb} · ${ids.length} selected`,
+			warn: action === 'delete' ? 'This permanently deletes the listed strategies and cannot be undone.'
+				: action === 'recover' ? 'Return the listed strategies to research.' : 'You can recover these strategies later.',
+			rows: [['Filters', filters.join(' · ')], ['Off this page', String(ids.length - selectedOnPage)], ['Strategy IDs', ids.join(', ')]],
+			cta: verb, danger: action !== 'recover',
+			run: async () => {
+				if (batchBusy || reviewedTargets !== targetKey) return;
+				batchBusy = true;
+				try { await applyBatchAction(action, ids); }
+				finally { batchReview = null; batchBusy = false; }
+			},
+		};
+	}
+
+	async function applyBatchAction(action: BatchAction, ids: string[]) {
 		error = null;
 		actionMsg = null;
 
 		try {
 			if (action === 'trash') {
-				if (!confirm(`Move ${ids.length} containers to graveyard?`)) return;
 				const { succeeded, failed, errors } = await runSequential(ids, (id) => transitionStage(id, 'graveyard', 'User moved to graveyard from Lab Manager', 'manual'));
 				actionMsg = `Moved ${succeeded} container${succeeded === 1 ? '' : 's'} to graveyard.`;
 				if (failed > 0) {
@@ -767,18 +825,27 @@
 					error = summarizeReasons(errors);
 				}
 			} else if (action === 'archive') {
-				if (!confirm(`Archive ${ids.length} strategies? They can be recovered later.`)) return;
-				const result = await batchTransitionStrategies(ids, 'archived', 'Batch archived from Lab Manager');
-				const count = result.transitioned.length;
-				actionMsg = `Archived ${count} strateg${count === 1 ? 'y' : 'ies'}.`;
-				if (result.failed.length > 0) {
-					actionMsg += ` ${result.failed.length} failed.`;
-					error = summarizeReasons(
-						result.failed.map(
-							(f) => `${f.id}: ${f.error}${f.approval_id ? ` (approval #${f.approval_id})` : ''}`
-						)
-					);
+				let count = 0;
+				const failures: string[] = [];
+				let interrupted = '';
+				for (let offset = 0; offset < ids.length; offset += BATCH_TRANSITION_LIMIT) {
+					try {
+						const result = await batchTransitionStrategies(
+							ids.slice(offset, offset + BATCH_TRANSITION_LIMIT), 'archived', 'Batch archived from Lab Manager',
+						);
+						count += result.transitioned.length;
+						failures.push(...result.failed.map(
+							(f) => `${f.id}: ${f.error}${f.approval_id ? ` (approval #${f.approval_id})` : ''}`,
+						));
+					} catch (reason) {
+						const message = reason instanceof Error ? reason.message : 'Unexpected response.';
+						interrupted = `Archive paused after checking ${offset} of ${ids.length}. ${message} Check the current stages before retrying.`;
+						break;
+					}
 				}
+				actionMsg = `Archived ${count} strateg${count === 1 ? 'y' : 'ies'}.`;
+				if (failures.length) actionMsg += ` ${failures.length} failed.`;
+				error = [summarizeReasons(failures), interrupted].filter(Boolean).join(' ') || null;
 			} else if (action === 'recover') {
 				const { succeeded, failed, errors } = await runSequential(ids, (id) => reviveFromGraveyard(id));
 				actionMsg = `Recovered ${succeeded} container${succeeded === 1 ? '' : 's'} from graveyard.`;
@@ -787,7 +854,6 @@
 					error = summarizeReasons(errors);
 				}
 			} else if (action === 'delete') {
-				if (!confirm(`Permanently delete ${ids.length} strategies? This cannot be undone.`)) return;
 				const result = await batchDeleteStrategies(ids);
 				const count = result.deleted.length;
 				actionMsg = `Permanently deleted ${count} strateg${count === 1 ? 'y' : 'ies'}.`;
@@ -801,7 +867,8 @@
 	}
 
 	async function trashOne(id: string) {
-		if (!confirm('Move this container to graveyard? You can recover it later.')) return;
+		if (!confirm(`Move ${id} to the Graveyard? You can recover it later.`)) return;
+		error = null;
 		try {
 			await transitionStage(id, 'graveyard', 'User moved to graveyard from Lab Manager', 'manual');
 			actionMsg = 'Container moved to graveyard.';
@@ -813,7 +880,8 @@
 	}
 
 	async function deleteOne(id: string) {
-		if (!confirm('Permanently delete this strategy? This cannot be undone.')) return;
+		if (!confirm(`Permanently delete ${id}? This cannot be undone.`)) return;
+		error = null;
 		try {
 			await deleteStrategy(id);
 			actionMsg = 'Strategy permanently deleted.';
@@ -826,6 +894,7 @@
 	}
 
 	async function restoreOne(id: string) {
+		error = null;
 		try {
 			await reviveFromGraveyard(id);
 			actionMsg = 'Container recovered from graveyard.';
@@ -847,7 +916,7 @@
 		const label = stageLabel(normalizeStage(stage));
 		const returns = normalizeStage(stage) === 'gauntlet' && selected.some(s => normalizeStage(s.stage) === 'paper');
 		const note = returns ? ' Returning from paper restarts validation. Strategies stay in paper if they have open positions, unresolved approvals or no fresh confirmation dates. Gauntlet needs room for each return.' : '';
-		if ((returns || bulk) && !confirm(`Move ${rows.length === 1 ? rows[0].id : rows.length + ' strategies'} to ${label}?${note}`)) return;
+		if ((returns || bulk) && !confirm(`Move ${rows.length === 1 ? rows[0].id : rows.length + ' strategies'} to ${label}?${note}${rows.length > 1 ? '\n' + rows.map(row => row.id).join(', ') : ''}`)) return;
 
 		const failures: string[] = [];
 		let moved = 0;
@@ -915,23 +984,48 @@
 		}
 	}
 
-	// Bulk probation start: one typed PROBATION for the batch. Each strategy goes
-	// through the same entry checks as its own page; a refusal is listed, the
-	// rest still start.
-	let probationBatch: string[] | null = null;
+	// Freeze every displayed review before the batch confirmation. A changed
+	// offer must be skipped even if the replacement would also be eligible.
+	type BatchReview = { status: ProbationStatus; fit: TrialFit | null };
+	let probationBatch: Map<string, BatchReview> | null = null;
 	let probationBusy = false;
 	let probationError: string | null = null;
 
+	async function reviewProbationBatch(ids: string[]) {
+		if (probationBusy) return;
+		probationBusy = true;
+		probationError = null;
+		error = null;
+		const reviews = new Map<string, BatchReview>();
+		const { errors } = await runSequential(ids, async (id) => {
+			const initial = await getProbationStatus(id);
+			const review = initial.shared_pool_active
+				? await reviewTrial(id, initial) : { status: initial, fit: null };
+			const { status, fit } = review;
+			const permissions = probationPermissions(status);
+			if (status.strategy_id !== id || !permissions.start || !reviewedTrialReady(status, fit)) {
+				throw new Error(permissions.entry.warning || permissions.entry.failing[0]?.detail || 'Review this strategy before starting.');
+			}
+			reviews.set(id, review);
+		});
+		probationBusy = false;
+		if (errors.length) error = `Skipped ${errors.length}. ${summarizeReasons(errors)}`;
+		if (reviews.size) probationBatch = reviews;
+	}
+
 	async function startProbationBatch(phrase: string) {
-		const ids = probationBatch ?? [];
-		if (!ids.length || probationBusy) return;
+		const batch = probationBatch;
+		if (!batch?.size || probationBusy) return;
 		probationBusy = true;
 		probationError = null;
 		error = null;
 		actionMsg = null;
 		try {
-			const { succeeded, failed, errors } = await runSequential(ids, (id) => startProbation(id, { confirm: phrase }));
-			actionMsg = `Started probation for ${succeeded} strateg${succeeded === 1 ? 'y' : 'ies'}.`;
+			const { succeeded, failed, errors } = await runSequential([...batch.keys()], async (id) => {
+				const { status, fit } = batch.get(id)!;
+				return startProbation(id, { confirm: phrase }, status, fit);
+			});
+			actionMsg = `Started ${sharedPool ? 'live checks' : 'probation'} for ${succeeded} strateg${succeeded === 1 ? 'y' : 'ies'}.`;
 			if (failed > 0) {
 				actionMsg += ` ${failed} did not start.`;
 				error = summarizeReasons(errors);
@@ -940,7 +1034,7 @@
 			await afterMutation();
 			clearSelection();
 		} catch (e) {
-			probationError = e instanceof Error ? e.message : 'Could not start probation';
+			probationError = e instanceof Error ? e.message : 'Could not start live execution';
 		} finally {
 			probationBusy = false;
 		}
@@ -957,12 +1051,11 @@
 			return;
 		}
 		if (stage === 'probation') {
-			probationError = null;
-			probationBatch = ids;
+			await reviewProbationBatch(ids);
 			return;
 		}
 
-		if (!confirm(`Move ${ids.length} containers to ${stage}?`)) return;
+		if (!confirm(`Move ${ids.length} containers to ${stage}?\n${ids.join(', ')}`)) return;
 
 		error = null;
 		actionMsg = null;
@@ -1050,6 +1143,7 @@
 	// ── Derived overview ──────────────────────────────────────────────────────────
 	$: rowById = new Map([...trashResults, ...activeResults].map((row) => [row.id, row] as const));
 	$: activeIds = new Set(activeResults.map((row) => row.id));
+	$: sharedPool = explain?.gates?.paper_pool?.shared_pool_active === true;
 	$: explainById = new Map((explain?.strategies ?? []).map((entry) => [entry.id, entry] as const));
 	$: explainLoading = !explainLoaded;
 	// Reactive so every panel that names strategies re-renders once rows or the explainer land.
@@ -1085,7 +1179,7 @@
 			if (!entry) continue;
 			const stage = railStage(row, explainById) as RailStage;
 			if (!out[stage]) continue;
-			const key = statusMeta(entry.status).key;
+			const key = entryStatusMeta(entry).key;
 			out[stage][key] = (out[stage][key] ?? 0) + 1;
 		}
 		return out;
@@ -1156,10 +1250,11 @@
 	function matchesStatus(row: ManagerRow, filter: StatusFilter): boolean {
 		if (filter === 'all') return true;
 		if (filter === 'needs_you') return attentionIds.has(row.id);
-		const status = explainById.get(row.id)?.status;
+		const entry = explainById.get(row.id);
+		const status = entry?.status;
 		switch (filter) {
 			case 'blocked': return status === 'blocked_merit' || status === 'slot_contention';
-			case 'waiting': return status === 'waiting_evidence' || status === 'in_flight';
+			case 'waiting': return status === 'waiting_evidence' || status === 'in_flight' || needsFreshHistory(entry);
 			case 'ready': return status === 'ready';
 			case 'live': return status === 'live' || status === 'probation';
 		}
@@ -1256,6 +1351,7 @@
 		].join('|');
 		if (signature !== lastViewSignature) {
 			lastViewSignature = signature;
+			clearSelection();
 			currentPage = 1;
 		}
 	}
@@ -1273,8 +1369,15 @@
 			actionMsgTimer = null;
 		}, 5000);
 	}
-	$: selectAllChecked = rowsInView.length > 0 && selectedInView === rowsInView.length;
-	$: selectAllIndeterminate = selectedInView > 0 && selectedInView < rowsInView.length;
+	$: pageRows = bucket === 'active' ? activePageRows : trashPageRows;
+	$: selectedOnPage = pageRows.filter(row => selectedIds.has(row.id)).length;
+	$: selectAllChecked = pageRows.length > 0 && selectedOnPage === pageRows.length;
+	$: selectAllIndeterminate = selectedOnPage > 0 && selectedOnPage < pageRows.length;
+	$: if (selectedIds.size > selectedInView) pruneSelection(rowsInView);
+
+	function pruneSelection(rows: ManagerRow[]) {
+		selectedIds = new Set(rows.filter(row => selectedIds.has(row.id)).map(row => row.id));
+	}
 	$: graveyardCapped = !graveyardLoadAllOverride && graveyardStrategyLimitMode === 'capped' && trashResults.length >= graveyardStrategyLimit;
 
 	$: symbolOptions = ['all', ...new Set(activeResults.flatMap((row) => rowSymbols(row, forwardById)).sort())];
@@ -1319,7 +1422,17 @@
 			now = Date.now();
 		}, 30_000);
 		const highlightParam = $page?.url?.searchParams?.get('highlight') ?? null;
+		const previous = highlightParam ? null : restoreView();
 		await refreshAll();
+		if (previous && !highlightParam) {
+			await tick();
+			const index = rowsInView.findIndex(row => row.id === previous.id);
+			currentPage = index >= 0 ? Math.floor(index / pageSize) + 1 : Math.max(1, Math.min(previous.page, pageCount));
+			await tick();
+			const row = Array.from(document.querySelectorAll<HTMLElement>('[data-strategy-id]')).find(el => el.dataset.strategyId === previous.id);
+			row?.querySelector('a')?.focus({ preventScroll: true });
+			row?.scrollIntoView?.({ block: 'center' });
+		}
 		if (highlightParam) {
 			void triggerHighlight(highlightParam);
 		}
@@ -1410,6 +1523,10 @@
 	});
 </script>
 
+{#if batchReview}
+	<DeskConfirmDialog spec={batchReview} busy={batchBusy} on:cancel={() => batchReview = null} on:confirm={() => batchReview?.run()} />
+{/if}
+
 {#snippet periodDates(row: ManagerRow)}
 	{#if row.backtest_start && row.backtest_end}
 		{@const dates = datesLabel(row)}
@@ -1428,18 +1545,17 @@
 	<meta name="description" content="Where every strategy is, why it is there, and what moved — the strategy factory at a glance." />
 </svelte:head>
 
-<div class="min-h-full bg-sc-bg">
-	<header class="bg-sc-bg">
-		<div class="flex flex-wrap items-start justify-between gap-x-6 gap-y-3 px-5 pb-3 pt-6">
-			<div class="min-w-0 max-w-[1010px] flex-1">
+<div class="forge" data-testid="forge">
+	<header class="heading">
+			<div class="min-w-0">
 				<div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-					<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">The Forge</h1>
+					<h1>The Forge</h1>
 					<span
 						class="inline-flex items-center gap-1.5 text-xs text-sc-ink3"
 						title={$forvenWsConnected ? 'Streaming pipeline events; panels refresh as strategies move.' : 'Live stream offline; panels poll instead.'}
 					>
 						<span class={`h-1.5 w-1.5 rounded-full ${$forvenWsConnected ? 'animate-pulse bg-[#3cc48f]' : 'bg-[#e7b24a]'}`} aria-hidden="true"></span>
-						{$forvenWsConnected ? 'Live' : 'Polling'}{#if lastRefreshAt} · updated {ago(lastRefreshAt, now)}{/if}
+						{$forvenWsConnected ? 'Streaming' : 'Polling'}{#if lastRefreshAt} · updated {ago(lastRefreshAt, now)}{/if}
 					</span>
 				</div>
 				{#if explainLoaded && attention.length}
@@ -1448,12 +1564,12 @@
 					</button>
 				{/if}
 			</div>
-			<div class="flex flex-wrap items-center gap-2">
+			<div class="actions">
 				<a
 					href="/lab/backtests"
 					class="rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 transition-colors hover:border-sc-ink hover:text-sc-ink"
 				>
-					Backtest history
+					<AgentIcon name="schedules" />Backtest history
 				</a>
 				<button
 					type="button"
@@ -1468,7 +1584,7 @@
 					on:click={refreshAll}
 					class="rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 transition-colors hover:border-sc-ink hover:text-sc-ink"
 				>
-					Refresh
+					<AgentIcon name="refresh" />Refresh
 				</button>
 				<button
 					type="button"
@@ -1479,12 +1595,14 @@
 					+ Submit idea
 				</button>
 			</div>
-		</div>
 	</header>
 
-	<div class="grid gap-3 px-5 pb-3 pt-2">
-		<div class="flex flex-wrap items-center gap-4">
-			<h2 class="text-sm font-medium text-sc-ink2">Filter by stage</h2>
+	<div class="pipeline">
+		<div class="flex flex-wrap items-center gap-3">
+			<h2>Filter by stage</h2>
+			{#if selectedRail !== 'all'}
+				<button type="button" class="clear-stage" on:click={() => selectStage('all')}>Show all stages <AgentIcon name="close" size={14} /></button>
+			{/if}
 			<button type="button" class="ml-auto text-[13px] text-sc-accent hover:underline" aria-expanded={stageDetails}
 				on:click={() => stageDetails = !stageDetails}>{stageDetails ? 'Hide stage details −' : 'Stage details +'}</button>
 			{#if stageDetails}
@@ -1502,6 +1620,8 @@
 		</div>
 
 		<PipelineRail
+			ready={!!lastRefreshAt}
+			{sharedPool}
 			detailed={stageDetails}
 			counts={stageCounts}
 			{statusByStage}
@@ -1516,16 +1636,21 @@
 			statusReady={explainLoaded}
 			on:stage={(e) => selectStage(e.detail)}
 		/>
-		<details class="text-[13px] text-sc-ink2">
-			<summary class="cursor-pointer">How each strategy moves through the pipeline</summary>
-			<p class="my-3 max-w-prose text-sc-ink2">Quick Screen checks an idea against historical data. The Gauntlet tests resilience. Paper tracks simulated trades. Probation measures a limited deployment before full size.</p>
+		<div class="insights">
+		<details>
+			<summary><AgentIcon name="overview" />How each strategy moves through the pipeline<AgentIcon name="chevron" size={14} /></summary>
+			<p class="my-3 max-w-prose text-sc-ink2">Quick Screen checks an idea against historical data. The Gauntlet tests resilience. Paper tracks simulated trades. Review the first live execution and risk limits before increasing exposure.</p>
 			<p class="mb-3 text-sc-ink2">OOS = out of sample · DD = drawdown · PF = profit factor · CAGR = compound annual growth rate.</p>
 			<PipelineExplainBoard shared={explain} sharedError={explainError} />
 		</details>
 
 
-		<details class="text-[13px] text-sc-ink2" open={!!explainError || !!healthError || !!eventsError || !!nowWorkingError}>
-			<summary class="cursor-pointer">Activity and system health</summary>
+		<details open={!!explainError || !!healthError || !!eventsError || !!nowWorkingError}>
+			<summary>
+				<AgentIcon name="tasks" />Activity and system health
+				{#if nowWorkingLoaded && !nowWorkingError}<span>{nowWorkingRows.length} active</span>{/if}
+				<AgentIcon name="chevron" size={14} />
+			</summary>
 				<p class="m-0 mt-1.5 text-[13px] leading-relaxed text-sc-ink2" data-testid="forge-headline">
 					{#if loading && activeResults.length === 0}
 						Reading the pipeline…
@@ -1563,11 +1688,12 @@
 				/>
 			</div>
 		</details>
+		</div>
 	</div>
 
-	<section class="scroll-mt-2 px-5 pb-10" aria-label="Strategies" bind:this={tableSection}>
+	<section class="manager" aria-label="Strategies" bind:this={tableSection}>
 		<div
-			class="md:sticky top-0 z-20 -mx-5 grid gap-2 border-b border-sc-line bg-sc-bg/95 px-5 pb-2 pt-2.5 backdrop-blur"
+			class="toolbar"
 			data-testid="forge-manager-toolbar"
 			bind:offsetHeight={toolbarHeight}
 		>
@@ -1591,7 +1717,7 @@
 						{#if graveyardLoading}<span class="ml-1 text-[11px] font-normal text-sc-ink3">loading</span>{/if}
 					</button>
 				</div>
-				<div class="ml-auto flex flex-wrap items-center gap-2">
+				<div class="search">
 					<input
 						type="text"
 						bind:value={search} aria-label="Search strategies"
@@ -1600,7 +1726,7 @@
 					/>
 					{#if bucket === 'active'}
 						<button type="button" class="terminal-button" aria-expanded={showFilters} on:click={() => showFilters = !showFilters}>
-							Filters{backtestDates || symbolFilter !== 'all' || statusFilter !== 'all' ? ' •' : ''}
+							<AgentIcon name="setup" size={15} />Filters{backtestDates || symbolFilter !== 'all' || statusFilter !== 'all' ? ' •' : ''}
 						</button>
 						<button type="button" class="terminal-button" aria-pressed={metrics} on:click={() => metrics = !metrics}>
 							{metrics ? 'Fewer metrics' : 'More metrics'}
@@ -1675,9 +1801,9 @@
 						</button>
 					{/each}
 				{/if}
-				<div class="ml-auto flex flex-wrap items-center gap-2 text-xs text-sc-ink3">
+				<div class="pager">
 					<span>
-						{rowsInView.length.toLocaleString('en-US')} shown
+						{rowsInView.length ? (currentPage - 1) * pageSize + 1 : 0}–{Math.min(currentPage * pageSize, rowsInView.length)} of {rowsInView.length.toLocaleString('en-US')}
 						{#if bucket === 'trash' && trashResults.length > 0}
 							· newest {trashResults.length.toLocaleString('en-US')} loaded{#if oldestTrashAt} (since {shortDateTime(oldestTrashAt)}){/if}
 						{/if}
@@ -1710,14 +1836,16 @@
 
 			{#if selectedInView > 0}
 				<div class="flex flex-wrap items-center gap-3 rounded-md border border-sc-line2 bg-sc-panel2 px-3 py-1.5 text-[12px]">
-					<span class="font-medium text-sc-ink">{selectedInView} selected</span>
-					<button type="button" class="text-sc-ink2 transition-colors hover:text-sc-ink" on:click={selectFiltered}>Select all {rowsInView.length} matching</button>
+					<span class="font-medium text-sc-ink">{selectedInView} selected{#if selectedInView > selectedOnPage}{' '}· {selectedInView - selectedOnPage} off this page{/if}</span>
+					{#if selectedInView < rowsInView.length}
+						<button type="button" class="text-sc-ink2 transition-colors hover:text-sc-ink" on:click={selectFiltered}>Select all {rowsInView.length} matching</button>
+					{/if}
 					<button type="button" class="text-sc-ink2 transition-colors hover:text-sc-ink" on:click={clearSelection}>Clear</button>
-					<div class="ml-auto flex items-center gap-2">
+					<div class="ml-auto flex min-w-0 flex-wrap items-center gap-2">
 						{#if bucket === 'active'}
 							<select
 								aria-label="Move selected strategies to stage"
-								disabled={movingStage}
+								disabled={movingStage || probationBusy}
 								class="cursor-pointer rounded-md border border-sc-line2 bg-sc-panel2 px-2 py-1 text-[12px] text-sc-ink2 outline-none"
 								on:change={(e) => moveBatchToStage(e.currentTarget.value, e.currentTarget)}
 							>
@@ -1725,7 +1853,7 @@
 								<option value="researching">Quick screen</option>
 								<option value="backtesting">Gauntlet</option>
 								<option value="paper_trading">Paper</option>
-								<option value="probation">Start probation (live, reduced size)</option>
+								<option value="probation">{sharedPool ? 'Start first live check (real money)' : 'Start probation (live, reduced size)'}</option>
 								<option value="deployed">Live</option>
 								<option value="rejected">Rejected</option>
 							</select>
@@ -1761,15 +1889,15 @@
 				<button type="button" class="shrink-0 leading-none text-[#3cc48f]/70 hover:text-sc-ink" aria-label="Dismiss message" on:click={() => (actionMsg = null)}>×</button>
 			</div>
 		{/if}
-		{#if error}
+		{#if displayedError}
 			<div role="alert" aria-live="assertive" class="mt-3 flex items-start gap-2 rounded-md border border-[#e5574f]/45 bg-[#e5574f]/5 px-3 py-2 text-[12px] text-[#f2956f]">
-				<span class="flex-1">{error}</span>
-				<button type="button" class="shrink-0 leading-none text-[#f2956f]/70 hover:text-sc-ink" aria-label="Dismiss error" on:click={() => (error = null)}>×</button>
+				<span class="flex-1">{displayedError}</span>
+				<button type="button" class="shrink-0 leading-none text-[#f2956f]/70 hover:text-sc-ink" aria-label="Dismiss error" on:click={() => { if (error) error = null; else listError = null; }}>×</button>
 			</div>
 		{/if}
 
-		<div class="forge-table mt-2 overflow-x-auto {metrics && bucket === 'active' ? 'min-[1830px]:overflow-x-clip' : 'xl:overflow-x-clip'}">
-			<table class="w-full table-fixed border-separate border-spacing-0 text-[12px] {bucket === 'trash' ? 'min-w-[800px]' : metrics ? 'min-w-[1560px]' : 'min-w-[700px]'}">
+		<div class="forge-table" class:compact={bucket === 'active' && !metrics} class:archived={bucket === 'trash'}>
+			<table aria-label={bucket === 'active' ? 'Strategies in the pipeline' : 'Archived strategies'} class="w-full table-fixed border-separate border-spacing-0 text-[12px] {bucket === 'trash' ? 'min-w-[800px]' : metrics ? 'min-w-[1560px]' : 'min-w-[700px]'}">
 				{#if bucket === 'active'}
 					<colgroup>
 						<col class="w-9" />
@@ -1792,7 +1920,7 @@
 								<input
 									type="checkbox"
 									class="h-3 w-3 accent-white align-middle"
-									aria-label="Select all matching strategies"
+									aria-label="Select all strategies on this page"
 									checked={selectAllChecked}
 									indeterminate={selectAllIndeterminate}
 									on:change={toggleSelectAll}
@@ -1859,7 +1987,7 @@
 									<td class="border-b border-sc-line px-2 py-2 align-top">
 										<div class="min-w-0">
 											<a
-												href={buildStrategyHref(row.id, { returnTo: '/lab' })}
+												on:click={() => rememberView(row.id)} href={buildStrategyHref(row.id, { returnTo: '/lab' })}
 												class="block truncate text-[13px] font-medium text-sc-ink hover:underline"
 												title={`${row.name} — open the strategy page`}
 											>{titleOf(row)}</a>
@@ -1879,7 +2007,7 @@
 											{#if probationBadges[row.id] || multiCoin || (metrics && row.hypothesis_id) || row.source === 'ai_dropzone' || !row.has_backtest_results || row.recovery_status}
 												<div class="mt-1 flex flex-wrap gap-1">
 													{#if probationBadges[row.id]}
-														<ProbationBadge state={probationBadges[row.id].state} sizePct={probationBadges[row.id].size_pct} compact />
+														<ProbationBadge {sharedPool} state={probationBadges[row.id].state} sizePct={probationBadges[row.id].size_pct} compact />
 													{/if}
 													{#if multiCoin}
 														<span
@@ -1983,7 +2111,7 @@
 								<input
 									type="checkbox"
 									class="h-3 w-3 accent-white align-middle"
-									aria-label="Select all matching strategies"
+									aria-label="Select all strategies on this page"
 									checked={selectAllChecked}
 									indeterminate={selectAllIndeterminate}
 									on:change={toggleSelectAll}
@@ -2021,7 +2149,7 @@
 										<input type="checkbox" class="h-3 w-3 accent-white" aria-label={`Select ${titleOf(row)}`} checked={selectedIds.has(row.id)} on:change={() => toggleSelect(row.id)} />
 									</td>
 									<td class="border-b border-sc-line px-2 py-2 align-top">
-										<a href={buildStrategyHref(row.id, { returnTo: '/lab' })} class="block truncate text-[13px] font-medium text-sc-ink2 hover:text-sc-ink hover:underline" title={`${row.name} — open the strategy page`}>{titleOf(row)}</a>
+										<a on:click={() => rememberView(row.id)} href={buildStrategyHref(row.id, { returnTo: '/lab' })} class="block truncate text-[13px] font-medium text-sc-ink2 hover:text-sc-ink hover:underline" title={`${row.name} — open the strategy page`}>{titleOf(row)}</a>
 										<div class="mt-0.5 truncate font-plex-mono text-[10.5px] text-sc-ink3">{row.id} · {row.symbol} · {row.timeframe}</div>
 									</td>
 									<td class="border-b border-sc-line px-2 py-2 align-top">
@@ -2133,7 +2261,120 @@
 <SubmitIdeaDialog open={showIdeaDialog} on:close={() => (showIdeaDialog = false)} />
 
 <style>
-	.forge-table { container-type: inline-size; }
+	.forge {
+		container: forge / inline-size; margin: auto; max-width: 1680px;
+		--line: #253146; --panel: #101824; --blue: #8dbfff; --muted: #a4b5cc;
+		padding: clamp(12px,1.65vw,26px) clamp(12px,1.65vw,26px) 40px;
+		display: grid; grid-template-columns: minmax(0,1fr); gap: 18px;
+		color: #e9f1fe; font-size: 14px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+	}
+	.heading, .actions, .actions > *, .clear-stage, .search, .search button, .pager, .insights summary {
+		display: flex; align-items: center; gap: 8px;
+	}
+	.heading, .actions, .search, .pager { flex-wrap: wrap; }
+	.heading { justify-content: space-between; gap: 12px; }
+	h1 { font-size: 24px; font-weight: 600; line-height: 1.3; letter-spacing: -.65px; }
+	h2 { font-weight: 550; font-size: 15px; }
+	.actions > *, .search button, .pager button {
+		padding: 7px 11px; min-height: 35px; font-size: 13px; background: #111a28;
+		border: 1px solid #2b3b52; border-radius: 8px; color: #c1d3ec; font-weight: 500;
+	}
+	.actions > *:hover, .search button:hover, .pager button:hover { background: #20314a; color: white; }
+	.actions .terminal-button-primary { background: #92c5ff; color: #07182c; font-weight: 600; border-color: #acd2ff; }
+	.actions .terminal-button-primary:hover { background: #b4d8ff; color: #07182c; }
+	.clear-stage { font-size: 13px; color: var(--blue); }
+	.pipeline { display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; }
+	.insights { display: flex; flex-wrap: wrap; gap: 10px; }
+	.insights > details {
+		background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+		padding: 0 14px; flex: 1 0 min(100%, 390px); min-width: 0; font-size: 13px; color: #c1d3ec;
+	}
+	.insights > details[open] { flex-basis: 100%; padding-bottom: 14px; }
+	.insights summary { cursor: pointer; padding-block: 11px; list-style: none; }
+	.insights summary::-webkit-details-marker { display: none; }
+	.insights summary :global(svg:first-child) { color: var(--blue); }
+	.insights summary :global(svg:last-child) { margin-left: auto; }
+	.insights details[open] summary :global(svg:last-child) { transform: rotate(90deg); }
+	.insights summary span { flex: none; font-size: 12px; color: var(--muted); }
+	.insights summary:hover { color: white; }
+	.manager { scroll-margin-top: 10px; min-width: 0; }
+	.toolbar {
+		display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; position: sticky; top: 0; z-index: 20;
+		padding: 14px 16px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 14px 14px 0 0;
+	}
+	.toolbar [role=group] { padding: 3px; border-radius: 9px; border: 1px solid var(--line); background: #0b121c; }
+	.toolbar [role=group] button { padding: 5px 10px; color: var(--muted); font-weight: 500; }
+	.toolbar [role=group] button[aria-pressed=true], .search button[aria-expanded=true], .search button[aria-pressed=true] { background: #20314a; color: #e0efff; }
+	.toolbar [role=group] button[aria-pressed=true] span { color: var(--blue); }
+	.toolbar [role=group] button:hover { color: white; }
+	.search, .pager { margin-left: auto; }
+	.search input, .toolbar select { min-height: 34px; max-width: 100%; color: #e4edfc; font-size: 13px; background: #0b121c; border-color: #2b3b52; border-radius: 8px; }
+	.search input { min-width: 0; }
+	.search input:focus, .toolbar select:focus { border-color: var(--blue); }
+	.pager { font-size: 12px; color: var(--muted); }
+	.pager button, .pager select { min-height: 28px; padding: 2px 9px; }
+	.forge-table { container-type: inline-size; overflow-x: auto; border-radius: 0 0 14px 14px; }
+	.forge-table thead tr { background: #0e1621; }
+	.forge-table tbody tr { background: var(--panel); }
+	.forge-table tbody tr:is(:hover,:focus-visible,.bg-sc-panel2) { background: #182537; }
+	.forge-table tbody tr:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+	.forge-table td { padding-block: 11px; }
+	.forge-table td a { font-size: 14px; font-weight: 550; color: #e4edfc; }
+	.forge-table td a:hover { color: var(--blue); }
+	.forge-table input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--blue); }
+	.forge-table :global(.text-sc-ink3) { color: var(--muted); }
+	.forge-table :global(.text-\[10\.5px\]) { font-size: 11px; }
+	.forge-table :global(th[aria-sort=ascending] button), .forge-table :global(th[aria-sort=descending] button) { color: var(--blue); }
+	@container forge (min-width: 1030px) {
+		.forge-table:is(.compact,.archived) { overflow-x: clip; }
+	}
+	@container forge (min-width: 1560px) {
+		.forge-table { overflow-x: clip; }
+	}
+	/* A horizontal scroll area would make a sticky head overlap the first rows. */
+	@container forge (width < 1560px) {
+		.forge-table:not(.compact):not(.archived) thead { position: static; }
+	}
+	@container forge (width < 1030px) {
+		.forge-table thead { position: static; }
+	}
+	@container forge (max-width: 910px) {
+		.search { flex: 1 1 100%; }
+		.search input { flex: 1 1 215px; }
+	}
+	@container forge (max-width: 720px) {
+		h1 { font-size: 21px; }
+		.toolbar { position: static; padding: 10px; }
+		.toolbar [role=group] button { padding-inline: 7px; }
+		.pager { margin-left: 0; }
+		.actions > * { padding-inline: 8px; font-size: 12px; }
+		.compact { overflow: visible; }
+		.compact table, .compact thead, .compact tbody { display: block; width: 100%; min-width: 0; }
+		.compact colgroup { display: none; }
+		.compact thead tr { display: flex; align-items: center; padding: 6px; gap: 8px; flex-wrap: wrap; }
+		.compact :global(th:not(.summary-metric)) { border: 0; padding: 2px; }
+		.compact th:nth-child(2), .compact th:last-child { display: none; }
+		.compact tbody tr {
+			display: grid; grid-template-columns: 20px minmax(0,1fr) minmax(0,1fr) 28px; gap: 12px 6px;
+			padding: 14px 10px; border: 1px solid var(--line); border-bottom: 0;
+		}
+		.compact tbody tr:last-child { border-bottom: 1px solid var(--line); border-radius: 0 0 14px 14px; }
+		.compact tbody td { min-width: 0; padding: 0; border: 0; }
+		.compact td:first-child { grid-area: 1/1; }
+		.compact td:nth-child(2) { grid-area: 1/2/2/4; }
+		.compact td:last-child { grid-area: 1/4; }
+		.compact td:nth-child(3) { grid-area: 2/1/3/3; }
+		.compact td:nth-child(4) { grid-area: 3/1/4/-1; }
+		.compact td:nth-child(5) { grid-area: 2/3/3/-1; }
+		.compact td a { white-space: normal; }
+	}
+	@media (max-height: 600px) {
+		.toolbar { position: static; }
+		.forge-table thead { position: static; }
+	}
+	@media (prefers-reduced-motion: reduce) {
+		tr.strategy-row-highlight > td { animation: none !important; }
+	}
 	/* Respond to the space left by the sidebar, including when it is collapsed. */
 	@container (width < 1460px) {
 		.summary-metric.period { display: none; }
@@ -2167,10 +2408,14 @@
 
 {#if probationBatch}
 	<TypedConfirmDialog
-		title={`Start live probation for ${probationBatch.length} strateg${probationBatch.length === 1 ? 'y' : 'ies'}?`}
+		title={`Start ${sharedPool ? 'first live checks' : 'live probation'} for ${probationBatch.size} strateg${probationBatch.size === 1 ? 'y' : 'ies'}?`}
 		phrase={PROBATION_CONFIRM_PHRASE}
-		confirmLabel="Start probation"
-		message={`Probation trades real money at the configured starting size on each home market. Review individual strategy pages for sizes and evidence. Enabled automation can increase size or graduate strategies without another confirmation. Each strategy needs a verified walk-forward pass and all other entry checks. Strategies that fail a check are skipped.`}
+		confirmLabel={sharedPool ? 'Start live checks' : 'Start probation'}
+		message="These strategies will trade real money at the starting sizes shown. Enabled automation can increase size or graduate strategies without another confirmation. Strategies that fail a check or whose offers change are skipped."
+		notes={[...probationBatch].map(([id, { status, fit }]) =>
+			`${id} · ${fit?.asset ?? status.entry?.home_coin ?? 'Home market'} · ${fit?.recommended_tier_pct ?? status.ladder.start_size_pct}% of normal size · ${status.entry?.confirmation.matched}/${status.entry?.need_trades ?? '—'} verified trades` +
+			(fit ? ` · Account ${fit.account_scope.slice(0, 12)} · $${fit.equity_usd.toFixed(2)} equity · $${fit.normal_notional_usd.toFixed(2)} projected at normal size` : '')
+		)}
 		busy={probationBusy}
 		errorMessage={probationError}
 		on:cancel={() => { if (!probationBusy) probationBatch = null; }}

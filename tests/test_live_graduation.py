@@ -389,3 +389,12 @@ def test_fractional_lookback_and_cooldown_are_not_rounded_down(
     second = queue_graduation_recommendations(settings)
     assert second["queued"] == []
     assert second["skipped"] == [{"strategy_id": "s-days", "reason": "deny cooldown"}]
+
+
+def test_unavailable_exit_cannot_count_as_zero_skew_for_graduation(forven_db: object) -> None:
+    _insert_paper_strategy("s-no-benchmark")
+    _insert_closed_paper_trades("s-no-benchmark", 8, entry_skew=0, exit_skew=0)
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET signal_data=?", ('{"exit_reference_unavailable":true}',))
+    ok, _, stats = check_measured_cost_gate("s-no-benchmark")
+    assert not ok and stats["trades"] == 0

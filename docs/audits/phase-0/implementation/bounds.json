@@ -1,0 +1,29 @@
+{
+  "committed_constrained": {
+    "held": 8085,
+    "proposed": 736,
+    "skipped": 3065
+  },
+  "committed_equal": {
+    "held": 7826,
+    "proposed": 499,
+    "skipped": 3581
+  },
+  "committed_sequential": {
+    "held": 8428,
+    "proposed": 389,
+    "skipped": 3577
+  },
+  "flat_constrained": {
+    "proposed": 2384,
+    "skipped": 9502
+  },
+  "flat_equal": {
+    "proposed": 1554,
+    "skipped": 10352
+  },
+  "flat_sequential": {
+    "proposed": 1381,
+    "skipped": 11013
+  }
+}

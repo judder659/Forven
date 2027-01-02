@@ -1104,15 +1104,17 @@ def _load_recent_execution_metrics(
     execution_pattern: str,
     lookback_hours: int,
 ) -> dict | None:
+    from forven.evidence_quality import PAPER_EXIT_OK_SQL
+
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=lookback_hours)).isoformat()
     with get_db() as conn:
         trade_rows = conn.execute(
-            """
+            f"""
             SELECT pnl_pct
             FROM trades
             WHERE COALESCE(strategy_id, strategy) = ?
               AND status = 'CLOSED'
-              AND pnl_pct IS NOT NULL
+              AND pnl_pct IS NOT NULL AND ({PAPER_EXIT_OK_SQL})
               AND LOWER(COALESCE(execution_type, '')) LIKE ?
               AND datetime(closed_at) >= datetime(?)
             """,
@@ -1680,7 +1682,7 @@ def _sweep_pipeline_hygiene() -> dict[str, int]:
                             LIMIT 1
                           ) AS latest_gate_reason
                    FROM strategies s
-                   WHERE LOWER(TRIM(s.stage)) IN ('gauntlet', 'quick_screen')"""
+                   WHERE LOWER(TRIM(COALESCE(s.stage, ''))) IN ('gauntlet', 'quick_screen')"""
             ).fetchall()
 
             from forven.pipeline_activity import current_workflows
@@ -1861,6 +1863,31 @@ def _sweep_pipeline_hygiene() -> dict[str, int]:
     return archived
 
 
+def _testing_candidates() -> list[dict]:
+    """Load only research rows. The existing workflow and ownership checks still apply."""
+    from forven.util import TESTING_STAGES, requested_stage
+
+    # Include blank stages for the legacy status fallback, then verify the
+    # raw value before normalization can map an unknown label to quick_screen.
+    stages = ("", *TESTING_STAGES)
+    with get_db() as conn:
+        rows = conn.execute(
+            f"""SELECT s.* FROM strategies s
+                WHERE LOWER(TRIM(COALESCE(s.stage, ''))) IN ({",".join("?" for _ in stages)})
+                  AND LOWER(TRIM(COALESCE(s.owner, ''))) <> 'system'
+                ORDER BY s.updated_at DESC""",
+            stages,
+        )
+        candidates = []
+        for row in rows:
+            candidate = dict(row)
+            stage = requested_stage(candidate.get("stage") or candidate.get("status"))
+            if stage in {"quick_screen", "gauntlet"} and _is_pipeline_candidate_strategy(candidate):
+                candidate["stage"] = stage
+                candidates.append(candidate)
+        return candidates
+
+
 def _run_testing_step_impl(code_first: bool = True) -> dict:
     """Run quick_screen + gauntlet checks and route winners through the gauntlet.
 
@@ -1877,12 +1904,7 @@ def _run_testing_step_impl(code_first: bool = True) -> dict:
     except Exception as exc:
         log.warning("Pipeline hygiene sweep error: %s", exc)
 
-    strategies = get_strategies()
-    candidates = [
-        s for s in strategies
-        if _strategy_stage(s) in {"quick_screen", "gauntlet"}
-        and _is_pipeline_candidate_strategy(s)
-    ]
+    candidates = _testing_candidates()
     throughput_plan = _resolve_pipeline_execution_plan(len(candidates))
     drain = bool(throughput_plan.get("drain"))
     drain_max = int(throughput_plan.get("drain_max_seconds") or _pipeline_drain_max_seconds())
@@ -2788,9 +2810,12 @@ def paper_retire_sweep(config: dict | None = None, *, dry_run: bool = False) -> 
                         # measured failure of the original held-back test.
                         verdict = None
                     held_back = None
+                    robustness_ver = None
                     if verdict is None:
                         if not dry_run and knobs.get("retire_on_holdout_fail"):
                             held_back = paper_pool.retirement_holdout_version(conn, strategy_id)
+                        if not dry_run and knobs.get("retire_on_robustness_fail"):
+                            robustness_ver = paper_pool.retirement_robustness_version(conn, strategy_id)
                         verdict = _paper_verdict_beyond_forward(
                             strategy_id, record, knobs, config, since=since, holdout_cfg=holdout_cfg
                         )
@@ -2810,6 +2835,8 @@ def paper_retire_sweep(config: dict | None = None, *, dry_run: bool = False) -> 
                 review = {"version": version}
                 if code == "holdout_fail":
                     review["holdout"] = held_back
+                elif code == "robustness_fail":
+                    review["robustness"] = robustness_ver
                 elif code == "idle" and resumed is not None:
                     review["resumed"] = resumed.isoformat()
                 elif code in {"idle", "edge_below_costs", "sequential_fail"} and record.confirmation is not None:
@@ -2848,6 +2875,19 @@ def _paper_verdict_beyond_forward(
         if state.get("state") == "fail":
             reasons = "; ".join(str(r) for r in state.get("reasons") or []) or "no edge on the held-back period"
             return "holdout_fail", f"held-back test failed: {reasons}"
+    if knobs.get("retire_on_robustness_fail"):
+        from forven import probation, probation_rules
+
+        required = probation_rules.required_robustness_tests(probation_rules.settings(config))
+        if required:
+            verdicts = probation.robustness_verdicts(strategy_id, [t for t, _ in required], cfg=config)
+            failed = [
+                f"{label} ({verdicts[t]['detail']})" if verdicts.get(t, {}).get("detail") else label
+                for t, label in required
+                if verdicts.get(t, {}).get("status") == "fail"
+            ]
+            if failed:
+                return "robustness_fail", f"required live robustness failed: {'; '.join(failed)}"
     min_edge_trades = int(knobs.get("retire_edge_min_trades") or 0)
     if min_edge_trades:
         from forven import probation, probation_rules
@@ -2959,6 +2999,10 @@ def paper_pool_tick(config: dict | None = None) -> dict:
         out["auto_ports"] = paper_port_tick(config)
     except Exception as exc:  # noqa: BLE001
         log.warning("Paper auto-port tick failed: %s", exc)
+    try:
+        out["robustness_refreshed"] = paper_robustness_refresh_tick(config)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Paper robustness refresh tick failed: %s", exc)
     # Once per install: report (never act on) how live strategies fare against
     # the new live gate. Re-run on demand with `forven-agent live-recheck`.
     if not kv_get(LIVE_RECHECK_KEY):
@@ -2967,6 +3011,151 @@ def paper_pool_tick(config: dict | None = None) -> dict:
         except Exception as exc:  # noqa: BLE001
             log.warning("Live re-check report failed: %s", exc)
     return out
+
+
+def paper_robustness_refresh_tick(
+    config: dict | None = None, *, max_strategies: int = 2, cooldown_hours: float = 6.0,
+) -> list[dict]:
+    """Re-run missing live-required robustness tests on current-engine PAPER strategies.
+
+    Only acts on strategies whose accepted confirmation baseline is on the
+    current engine and whose robustness check shows missing tests without any
+    measured failure (failed strategies are handled by paper_retire_sweep).
+    Bounded to ``max_strategies`` per tick with a per-strategy cooldown so a
+    broken strategy cannot spin the hourly scheduler.
+    """
+    import os
+
+    if "PYTEST_CURRENT_TEST" in os.environ and config is None:
+        return []
+    from forven import paper_pool, probation, probation_rules
+    from forven.engine_provenance import is_stale_engine_artifact
+    from forven.policy import load_pipeline_config
+    from forven.robustness.engine import (
+        run_cost_stress_inline,
+        run_monte_carlo_inline,
+        run_param_jitter_inline,
+        run_walk_forward_inline,
+    )
+    from forven.robustness.models import CostStressBody, MonteCarloBody, ParamJitterBody, WalkForwardBody
+    from forven.transition_evidence import VALIDATION_PENDING_STATUSES, result_object
+
+    config = config if config is not None else load_pipeline_config()
+    required = probation_rules.required_robustness_tests(probation_rules.settings(config))
+    if not required or max_strategies <= 0:
+        return []
+    required_keys = [t for t, _ in required]
+    now = datetime.now(timezone.utc)
+    wf_cfg = config.get("walk_forward") if isinstance(config.get("walk_forward"), dict) else {}
+
+    with get_db() as conn:
+        rows = paper_pool.paper_rows(conn)
+
+    refreshed: list[dict] = []
+    for row in rows:
+        if len(refreshed) >= int(max_strategies):
+            break
+        sid = str(row["id"])
+        cd_key = f"forven:paper_robustness_refresh:{sid}"
+        last_try = kv_get(cd_key)
+        if isinstance(last_try, str):
+            ts = paper_pool.parse_ts(last_try)
+            if ts is not None and (now - ts).total_seconds() < cooldown_hours * 3600.0:
+                continue
+        try:
+            contract, bind_err = probation._binding(row)
+            if bind_err or not isinstance(contract, dict) or contract.get("paper_only"):
+                continue
+            baseline = probation._confirmation_reference(sid, contract)
+            if baseline is None:
+                continue
+            base_cfg = result_object(baseline["config_json"]) or {}
+            if is_stale_engine_artifact(base_cfg):
+                continue
+            verdicts = probation.robustness_verdicts(sid, required_keys, contract=contract, cfg=config)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Paper robustness refresh skip %s: %s", sid, exc)
+            continue
+
+        if any(verdicts.get(t, {}).get("status") == "fail" for t in required_keys):
+            continue
+        missing = [t for t in required_keys if verdicts.get(t, {}).get("status") == "missing"]
+        if not missing:
+            continue
+
+        # Skip if a robustness job for this strategy is already in flight.
+        with get_db() as conn:
+            pending = conn.execute(
+                """SELECT 1 FROM backtest_results
+                   WHERE strategy_id = ?
+                     AND LOWER(TRIM(result_type)) IN (
+                         'walk_forward', 'cost_stress', 'monte_carlo', 'param_jitter', 'parameter_jitter'
+                     )
+                     AND LOWER(TRIM(COALESCE(json_extract(config_json, '$.status'), ''))) IN ({})
+                   LIMIT 1""".format(",".join("?" * len(VALIDATION_PENDING_STATUSES))),
+                (sid, *sorted(VALIDATION_PENDING_STATUSES)),
+            ).fetchone()
+            prior_wf = conn.execute(
+                """SELECT config_json FROM backtest_results
+                   WHERE strategy_id = ? AND LOWER(TRIM(result_type)) = 'walk_forward'
+                   ORDER BY created_at DESC, rowid DESC LIMIT 1""",
+                (sid,),
+            ).fetchone()
+        if pending is not None:
+            continue
+
+        kv_set(cd_key, now.isoformat())
+        baseline_id = str(baseline["result_id"])
+        symbol = str(baseline["symbol"] or row["symbol"] or "BTC/USDT")
+        timeframe = str(baseline["timeframe"] or row["timeframe"] or "4h")
+        as_of = str(base_cfg.get("as_of") or "").strip() or None
+        prior_req = (result_object(prior_wf["config_json"]) or {}).get("request") if prior_wf else None
+        prior_req = prior_req if isinstance(prior_req, dict) else {}
+
+        ran: list[str] = []
+        failed_runs: list[str] = []
+        for test_name in missing:
+            try:
+                if test_name == "walk_forward":
+                    run_walk_forward_inline(
+                        WalkForwardBody(
+                            strategy_id=sid,
+                            symbol=str(prior_req.get("symbol") or symbol),
+                            timeframe=str(prior_req.get("timeframe") or timeframe),
+                            n_splits=int(prior_req.get("n_splits") or wf_cfg.get("n_folds") or 5),
+                            train_ratio=float(prior_req.get("train_ratio") or wf_cfg.get("in_sample_pct") or 0.7),
+                            start_date=prior_req.get("start_date") or baseline["start_date"],
+                            end_date=prior_req.get("end_date") or baseline["end_date"],
+                            as_of=prior_req.get("as_of") or as_of,
+                            oos_start=prior_req.get("oos_start"),
+                            baseline_result_id=baseline_id,
+                        ),
+                        source="paper_refresh",
+                    )
+                elif test_name == "cost_stress":
+                    run_cost_stress_inline(
+                        CostStressBody(
+                            strategy_id=sid,
+                            symbol=symbol,
+                            timeframe=timeframe,
+                            baseline_result_id=baseline_id,
+                            as_of=as_of,
+                        ),
+                        source="paper_refresh",
+                    )
+                elif test_name == "monte_carlo":
+                    run_monte_carlo_inline(MonteCarloBody(result_id=baseline_id), source="paper_refresh")
+                elif test_name == "param_jitter":
+                    run_param_jitter_inline(
+                        ParamJitterBody(strategy_id=sid, result_id=baseline_id, as_of=as_of),
+                        source="paper_refresh",
+                    )
+                ran.append(test_name)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Paper robustness refresh %s (%s) failed: %s", sid, test_name, exc)
+                failed_runs.append(f"{test_name}: {exc}")
+        refreshed.append({"strategy_id": sid, "refreshed": ran, "errors": failed_runs})
+    return refreshed
 
 
 def paper_breadth_tick() -> str | None:
@@ -3113,8 +3302,18 @@ def paper_port_tick(config: dict | None = None) -> list[dict]:
         family = _paper_pool_family(row) if knobs["max_per_family"] else None
         if family:
             limit = min(limit, max(0, knobs["max_per_family"] - family_counts.get(family, 0)))
-        coins = paper_pool.port_coins(state, limit)
-        if not coins and paper_pool.port_coins(state, knobs["auto_port_max"]):
+        from forven import live_liquidity
+
+        def _port_liquid(asset: str) -> bool:
+            try:
+                info = live_liquidity.volume_floor(asset)
+            except Exception:
+                return True
+            return not (isinstance(info, dict) and info.get("ok") is False)
+
+        eligible_all = [c for c in paper_pool.port_coins(state, 15) if _port_liquid(c)]
+        coins = eligible_all[:limit]
+        if not coins and eligible_all[: knobs["auto_port_max"]]:
             continue  # its family has no free paper slots now: try again later
         try:
             params = json.loads(row["params"] or "{}")

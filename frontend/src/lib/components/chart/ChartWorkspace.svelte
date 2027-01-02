@@ -5,6 +5,7 @@
 		createChart,
 		CrosshairMode,
 		LineStyle,
+		type AutoscaleInfo,
 		type IChartApi,
 		type IPriceLine,
 		type ISeriesApi,
@@ -16,6 +17,11 @@
 	import type { SignalMarker, IndicatorConfig } from '$lib/stores/chartStore';
 	import type { ChartDrawing, ChartDrawingPoint, ChartDrawingTool } from './types';
 
+	export let deskStyle = false;
+	export let palette = {
+		up: '#22c55e', down: '#ef4444', volumeUp: 'rgba(34, 197, 94, 0.4)', volumeDown: 'rgba(239, 68, 68, 0.4)',
+		grid: CHART_THEME.grid as string, border: CHART_THEME.border as string,
+	};
 	export let data: OHLCVBar[] = [];
 	export let entryMarkers: SignalMarker[] = [];
 	export let exitMarkers: SignalMarker[] = [];
@@ -164,21 +170,22 @@
 			layout: {
 				background: { color: CHART_THEME.background },
 				textColor: CHART_THEME.text,
-				fontFamily: CHART_THEME.fontFamily,
+				fontFamily: deskStyle ? 'Arial, sans-serif' : CHART_THEME.fontFamily,
+				...(deskStyle ? { fontSize: 11 } : {}),
 			},
 			grid: {
-				vertLines: { color: CHART_THEME.grid },
-				horzLines: { color: CHART_THEME.grid },
+				vertLines: { color: palette.grid, ...(deskStyle ? {style: LineStyle.Dotted} : {}) },
+				horzLines: { color: palette.grid, ...(deskStyle ? {style: LineStyle.Dashed} : {}) },
 			},
 			crosshair: {
 				mode: CrosshairMode.Normal,
 			},
 			rightPriceScale: {
-				borderColor: CHART_THEME.border,
+				borderColor: palette.border,
 				autoScale: true,
 			},
 			timeScale: {
-				borderColor: CHART_THEME.border,
+				borderColor: palette.border,
 				timeVisible: true,
 				secondsVisible: false,
 			},
@@ -189,16 +196,32 @@
 
 		// Price Series
 		candleSeries = chart.addCandlestickSeries({
-			upColor: '#22c55e',
-			downColor: '#ef4444',
+			...(deskStyle ? {
+				autoscaleInfoProvider: (original: () => AutoscaleInfo | null) => {
+					const info = original();
+					if (!info?.priceRange) return info;
+					const { minValue, maxValue } = info.priceRange;
+					// Include nearby exits without flattening the candles around a distant target.
+					const pad = Math.max(2 * (maxValue - minValue), maxValue * 0.01);
+					for (const {price} of priceLines) {
+						if (price < minValue - pad || price > maxValue + pad || !Number.isFinite(price)) continue;
+						info.priceRange.minValue = Math.min(info.priceRange.minValue, price);
+						info.priceRange.maxValue = Math.max(info.priceRange.maxValue, price);
+					}
+					return info;
+				},
+			} : {}),
+			upColor: palette.up,
+			downColor: palette.down,
 			borderVisible: false,
-			wickUpColor: '#22c55e',
-			wickDownColor: '#ef4444',
+			wickUpColor: palette.up,
+			wickDownColor: palette.down,
 		});
 
 		// Volume Series
 		volumeSeries = chart.addHistogramSeries({
 			color: '#26a69a',
+			...(deskStyle ? { lastValueVisible:false, priceLineVisible:false } : {}),
 			priceFormat: {
 				type: 'volume',
 			},
@@ -275,10 +298,10 @@
 			});
 		} else {
 			candleSeries.priceScale().applyOptions({
-				scaleMargins: { top: 0.05, bottom: 0.1 },
+				scaleMargins: deskStyle ? { top: 0.09, bottom: 0.21 } : { top: 0.05, bottom: 0.1 },
 			});
 			volumeSeries.priceScale().applyOptions({
-				scaleMargins: { top: 0.8, bottom: 0 },
+				scaleMargins: { top: deskStyle ? 0.9 : 0.8, bottom: 0 },
 			});
 		}
 	}
@@ -315,7 +338,7 @@
 		const volumeData = uniqueBars.map(b => ({
 			time: b._time as Time,
 			value: b.volume,
-			color: b.close >= b.open ? 'rgba(34, 197, 94, 0.4)' : 'rgba(239, 68, 68, 0.4)'
+			color: b.close >= b.open ? palette.volumeUp : palette.volumeDown
 		}));
 
 		candleSeries.setData(candleData);
@@ -468,8 +491,8 @@
 			const options = {
 				price: level.price,
 				color: level.color || '#f59e0b',
-				lineWidth: 2 as const,
-				lineStyle: level.dashed ? LineStyle.Dashed : LineStyle.Solid,
+				lineWidth: deskStyle ? 1 as const : 2 as const,
+				lineStyle: deskStyle || level.dashed ? LineStyle.Dashed : LineStyle.Solid,
 				axisLabelVisible: true,
 				title: level.title || `@ ${level.price.toFixed(2)}`,
 			};
@@ -500,12 +523,13 @@
 			if (!series) {
 				series = chart.addLineSeries({
 					color: ind.color || '#2962FF',
+					...(deskStyle ? { lastValueVisible:false } : {}),
 					lineWidth: 2,
 					crosshairMarkerVisible: false,
 					priceScaleId: 'right', // Same as candles
 					// The name rides on the axis label so each line says what it is; no
 					// full-width dotted line per indicator cluttering the candles.
-					title: ind.name,
+					title: deskStyle ? '' : ind.name,
 					priceLineVisible: false,
 				});
 				mainSeriesMap.set(ind.name, series);

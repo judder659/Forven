@@ -1,0 +1,671 @@
+surface,vs_head,vs_starting_export,index_at_freeze,path,previous_sha256_if_modified
+API domains,changed,modified,tracked,forven/api_domains/agents_fleet.py,f2fc7825fa5b5026880b07a1512afbaaa142f8f3e1188187c11f215677741027
+API domains,changed,modified,tracked,forven/api_domains/analytics.py,6590ac82ec2a95285da61a53612746fd4ec2de514b60542ce13a3c4fe1ef93e1
+API domains,changed,existing,tracked,forven/api_domains/bot_factory.py,
+API domains,changed,existing,tracked,forven/api_domains/jobs.py,
+API domains,changed,modified,tracked,forven/api_domains/live_fleet.py,9e7429eef1df1f6b2c895cc3f3f45395e13f9ac78c6f6f9fed848030b5b583b6
+API domains,changed,existing,tracked,forven/api_domains/live_ws.py,
+API domains,changed,modified,tracked,forven/api_domains/paper.py,bd7db800adcd23a04d865078c48ae93f4d0e86359ac9fc956ee75f2790c4ae37
+API domains,changed,modified,tracked,forven/api_domains/paper_control.py,f8e3d724ae0dbde63051aadf192ea01b100e57c30cc24c761007d3ec9cc73419
+API domains,changed,modified,tracked,forven/api_domains/tasks.py,226f561fe561abbc0418f92ba40361fea3b70c95e194590e6faab5fbcb6f06f8
+API domains,changed,modified,tracked,forven/api_domains/trading.py,8cbbe17c00f583f2f546d6e8d2c11e7fc125b0d493dd937c4e4a12def4bb3e82
+API domains,changed,modified,tracked,forven/api_domains/trading_journal.py,e7f4f6bc5523d8eec2ce8a1f9e7b751a9b5ac7a9faad610ba67515a936a1e7d4
+Agents,changed,modified,tracked,forven/agents/execution_state.py,b5a568c5a23c0c81d0f45c640c58185578bc9811456fe69cee395ae7758b26cf
+Agents,changed,modified,tracked,forven/agents/providers.py,f247f9b995fa2d49a6868812647af0c4b35abf93f54e55920a75f9c449de91a6
+Agents,changed,modified,tracked,forven/agents/runner.py,9cf3272be66fb41b8122c981561baeb7cf08e5aa67c00a0713eff0051030cc3d
+Agents,changed,modified,tracked,forven/agents/tool_definitions.py,3624192d3e8d88ed13c2e1d657d089e5e32f2dbedd9562eaa4bcc7add801e5c9
+Agents,changed,modified,tracked,forven/agents/tool_registry.py,e549ece911b45cbbb633de3e31d9247611e7e90cf34695a10077ef53b8084e39
+Agents,changed,modified,tracked,forven/agents/tools_assistant.py,06f8b3c286c727cbf42db2bbe942a3f53256ad7ccf3b19a484425bbbef3d206c
+Backend tests,changed,modified,tracked,tests/conftest.py,9d5549e689f47ccadce994a1daedc5774193c672904e9974c0c08d79989a427b
+Backend tests,changed,modified,tracked,tests/gauntlet_artifact_fixtures.py,ac750d7ff8fb190e90b2b6b231de16f3b0f0005add6a1b03e8bcc4d7711cd50a
+Backend tests,addition,existing,untracked,tests/pool_book.py,
+Backend tests,addition,existing,untracked,tests/pool_fixtures.py,
+Backend tests,addition,existing,untracked,tests/pool_order_fixtures.py,
+Backend tests,addition,existing,untracked,tests/pool_pilot.py,
+Backend tests,addition,existing,untracked,tests/pool_private.py,
+Backend tests,addition,existing,untracked,tests/pool_release.py,
+Backend tests,addition,existing,untracked,tests/pool_service.py,
+Backend tests,addition,existing,untracked,tests/pool_venue.py,
+Backend tests,addition,existing,untracked,tests/portfolio_fixtures.py,
+Backend tests,changed,modified,tracked,tests/test_agent_backtesting_tools.py,d3c429b380afa6119e9f2bffffc483a1e2615430dd8be7f91452ce934a1e1ed8
+Backend tests,addition,new,untracked,tests/test_agent_billing.py,
+Backend tests,changed,modified,tracked,tests/test_agent_execution_integrity.py,6eba40eb7600c01e5ed8fd6c7fd97140a8d117fd38ff5c081155a791d5da275f
+Backend tests,changed,modified,tracked,tests/test_all_trades_ledger.py,b7e38f2c8f23659372d473d0201a419ea22a52218e49e565ed7290b9a79acfb9
+Backend tests,changed,existing,tracked,tests/test_archive_settings.py,
+Backend tests,changed,existing,tracked,tests/test_archive_transfer.py,
+Backend tests,changed,modified,tracked,tests/test_baseline_hurdle.py,d539a9698b15ff96a7529c82521b3643901c09c90ef63e4cf4ef9bebedd80252
+Backend tests,changed,existing,tracked,tests/test_bot_live_open_integrity.py,
+Backend tests,changed,existing,tracked,tests/test_brain_keepalive.py,
+Backend tests,changed,modified,tracked,tests/test_claude_code_provider.py,d0236aa4db4a69b38b20cec5bf0cc541597d9ee953fcf92161c76ff2ebf55980
+Backend tests,addition,new,untracked,tests/test_close_emergency_ownership.py,
+Backend tests,changed,modified,tracked,tests/test_confirmation_gate_inputs.py,e2bb8490a7aa5a4d5618151c0caccd4f2fe794667db21fd658d6819f457827cb
+Backend tests,changed,modified,tracked,tests/test_confirmation_validation_binding.py,253d99889f185754d20c77305e11949f68f8a1b50bbd9ef9097f43a8004e904b
+Backend tests,changed,modified,tracked,tests/test_container_enhancements.py,2ef3846262afbe87ab59c28dc0242fdfb0aa62c066986adafc0122c110663bd4
+Backend tests,changed,existing,tracked,tests/test_daemon_recovery_writes.py,
+Backend tests,changed,modified,tracked,tests/test_daily_pnl_calendar.py,d7ce31bf2cf17e2b5332b5f7f93bee92f6b38195dffe860de1cc8c1c35ead310
+Backend tests,changed,modified,tracked,tests/test_data_job_ownership.py,6366e3dc625c29ca8d383547a00b94935f2c99ef553a88b65d082e0ff230afce
+Backend tests,changed,modified,tracked,tests/test_data_next_foundation.py,ae05eb0d321d825aa78295d21d0894887c5b2c12927c3769ddf6daba8c2f7da9
+Backend tests,changed,modified,tracked,tests/test_data_next_ops.py,763ebf65565c6165006db5743048d061a0bdf5c1eef6bdb353ae2b7e28ad9b92
+Backend tests,changed,modified,tracked,tests/test_data_provenance.py,4af15f407c6b8c6a45494ae326328506e5690bbe9064f299546e1b6a0c8c6f42
+Backend tests,changed,modified,tracked,tests/test_dataeng_revisions_reproducibility.py,279005fbdbc44c567ce92f3becff6062b8c7392e487d1c4e859778bc1f68cf66
+Backend tests,changed,existing,tracked,tests/test_db_kv_bootstrap.py,
+Backend tests,changed,modified,tracked,tests/test_deflated_sharpe.py,e78b0258086f886f22ba5be5751353553173d569b54eff7432c1241951b1cc0d
+Backend tests,addition,existing,untracked,tests/test_direct_backups.py,
+Backend tests,changed,existing,tracked,tests/test_direction_books.py,
+Backend tests,changed,modified,tracked,tests/test_discovery_agent_replay.py,51275a3d74014d2e2d55763c40d2c22ed3f13c28cb2cf1c0423d6083d907330c
+Backend tests,changed,existing,tracked,tests/test_discovery_feedback.py,
+Backend tests,changed,modified,tracked,tests/test_engine_audit_phase1.py,22db620e6d97f3769d7dafdcbf339d0932db93b41d9659c96d1c78c2fdf02fb1
+Backend tests,changed,modified,tracked,tests/test_enrich_backtest_frame.py,974087772cda7fc17c6521b3deb8cfa767415725dbaa628ab33cd10ae21811f5
+Backend tests,changed,modified,tracked,tests/test_enrichment_causality.py,131740ea3c4116ea31bf9344a531f275bae45e5b748a18fb8e0813064731ab9d
+Backend tests,changed,modified,tracked,tests/test_equity_sanity_guard.py,63f5ae04556e2d7ad88bbbc7350726954df8a3d45d182809075f8c2a0ae14f5c
+Backend tests,addition,existing,untracked,tests/test_execution_hardening.py,
+Backend tests,changed,existing,tracked,tests/test_execution_quality_watchdog.py,
+Backend tests,changed,modified,tracked,tests/test_execution_review.py,1b9fbf3d60aa1593f7f8fea9a6bd21050100da9da2fdd685bfa2fecc47685337
+Backend tests,changed,existing,tracked,tests/test_finish_api_core.py,
+Backend tests,changed,modified,tracked,tests/test_gate_plan.py,44f1cffb04d16b49e0e891177d9970948b021539f5807a96d0bc469dfedd8dd9
+Backend tests,changed,modified,tracked,tests/test_gauntlet_paper_bypass_fix.py,3bb76d15e2c7275de267359ffeafa8bd2caafa53966a88e3ca2efaca5b20ab91
+Backend tests,changed,modified,tracked,tests/test_harden_agents.py,2d0d79ddc315cdb13b5fa8b84d22f20b1820bda43032ea70a34ed085d8b2cb52
+Backend tests,changed,modified,tracked,tests/test_harden_gates.py,ff34a255bbc9e4f778abeddf6ab9bbaa1a999d17aa06d6515395c7e4f3b0a124
+Backend tests,changed,modified,tracked,tests/test_harden_money_path.py,176cee9bf4446f68bc92ee631454d9d7e3f5357b366a57e06c82977ff35a02d9
+Backend tests,addition,new,untracked,tests/test_idea_submissions.py,
+Backend tests,changed,existing,tracked,tests/test_liquidity_volume_parity.py,
+Backend tests,changed,modified,tracked,tests/test_live_fleet.py,2186e8578226246d275edcf64af2dc66438d5584d5b626a00c5a36586bbf0fb5
+Backend tests,changed,existing,tracked,tests/test_live_graduation.py,
+Backend tests,changed,modified,tracked,tests/test_live_netting.py,237e92254307809bfe02ab90a9ece4cb5094f6f50d126ac89ff8a92a4f0534f2
+Backend tests,changed,existing,tracked,tests/test_live_risk_clamp.py,
+Backend tests,changed,modified,tracked,tests/test_live_session_real_balance.py,56b652fe7235f90ddeb178491bf16e37b7f94175e880a8231bca116bf72fb937
+Backend tests,changed,existing,tracked,tests/test_live_ws_recovery.py,
+Backend tests,addition,new,untracked,tests/test_local_restore_rehearsal.py,
+Backend tests,changed,existing,tracked,tests/test_manual_reconcile_scope.py,
+Backend tests,changed,modified,tracked,tests/test_multi_coin_view.py,c80c2492a10b8e4b1c7624157a6cca341f7dcd977af969b2744af7254c2be88f
+Backend tests,addition,new,untracked,tests/test_netting_mismatch_ownership.py,
+Backend tests,changed,modified,tracked,tests/test_paper_contract.py,05e35a5769386cd205a299917d4a57f3b8116ad4603a464af0e1c292556e91f6
+Backend tests,addition,new,untracked,tests/test_paper_evidence.py,
+Backend tests,changed,modified,tracked,tests/test_paper_gate_inflight_and_deferral.py,5f17335c446b35ff0d397fb035093e3ed75d8f250252e9154dbf08a27d3299da
+Backend tests,changed,modified,tracked,tests/test_paper_no_global_halts.py,7bf47d8b665d60a902ae0a3cd599931a85ffb184a02e41e10de64dcdfe240aec
+Backend tests,addition,existing,untracked,tests/test_paper_policy_and_trial.py,
+Backend tests,changed,modified,tracked,tests/test_paper_retry.py,a07b671adcfff06041b378d0e543ab6538fa66b71fe44dfcb4203993e73f8915
+Backend tests,changed,modified,tracked,tests/test_paper_revalidation.py,42ddc78c3b77abd28a696bdc4a9bddd49cd50eb5698482b55ae5143d1c7b7a86
+Backend tests,changed,modified,tracked,tests/test_paper_summary.py,7c2a2c50cdb8a383937a7bad3773cb873ebcc7d5494579882a99cf2f48c95900
+Backend tests,changed,modified,tracked,tests/test_param_jitter_sweep.py,f1196a92495d8e2ce9289bb19421cfaf7dfd7892d0ef73ea22c21ee80b477a80
+Backend tests,addition,new,untracked,tests/test_phase0_agent_context.py,
+Backend tests,changed,modified,tracked,tests/test_pipeline_comparisons.py,0f27510a5a725e0cebc70d271487f01484f43db1f6a595a9cc7093cd327e3da9
+Backend tests,changed,modified,tracked,tests/test_pipeline_explain.py,86afc892d6cd31ba8fc0aa27967be479d51085ffaa7f7e25225078f76d40ff63
+Backend tests,changed,modified,tracked,tests/test_pipeline_hardening.py,729af62f21c6f9136afd1afce90ea9e94c87ef67f50f68b075a1d9f1835e0399
+Backend tests,changed,modified,tracked,tests/test_policy_gate_floor_wiring.py,dc081e1577e39a8e31909769d30d2a5386c66d3d712dda69786d33d485af1564
+Backend tests,addition,existing,untracked,tests/test_pool_account_view.py,
+Backend tests,addition,existing,untracked,tests/test_pool_adapter.py,
+Backend tests,addition,existing,untracked,tests/test_pool_boundaries.py,
+Backend tests,addition,existing,untracked,tests/test_pool_campaign.py,
+Backend tests,addition,existing,untracked,tests/test_pool_continuity.py,
+Backend tests,addition,existing,untracked,tests/test_pool_eligibility.py,
+Backend tests,addition,existing,untracked,tests/test_pool_engine.py,
+Backend tests,addition,existing,untracked,tests/test_pool_evidence.py,
+Backend tests,addition,existing,untracked,tests/test_pool_exits.py,
+Backend tests,addition,existing,untracked,tests/test_pool_inheritance.py,
+Backend tests,addition,existing,untracked,tests/test_pool_inventory.py,
+Backend tests,addition,existing,untracked,tests/test_pool_ledger.py,
+Backend tests,addition,existing,untracked,tests/test_pool_lifecycle.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_blueprint.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_capacity.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_cli.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_consent.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_custody.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_emergency.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_expansion.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_feed.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_forward.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_funding.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_observations.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_offsets.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_pilot.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_profile.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_renew.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_review.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_service.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_stream.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_unified.py,
+Backend tests,addition,existing,untracked,tests/test_pool_live_watchdog.py,
+Backend tests,addition,existing,untracked,tests/test_pool_observation.py,
+Backend tests,addition,existing,untracked,tests/test_pool_operator.py,
+Backend tests,addition,existing,untracked,tests/test_pool_orders.py,
+Backend tests,addition,modified,untracked,tests/test_pool_owner.py,17cb727e8cdd551b5e6abf9ec206ee16da034423b93861799675a2950ca0177a
+Backend tests,addition,existing,untracked,tests/test_pool_paper.py,
+Backend tests,addition,existing,untracked,tests/test_pool_priority.py,
+Backend tests,addition,existing,untracked,tests/test_pool_recovery.py,
+Backend tests,addition,existing,untracked,tests/test_pool_reference.py,
+Backend tests,addition,existing,untracked,tests/test_pool_register.py,
+Backend tests,addition,existing,untracked,tests/test_pool_rollout.py,
+Backend tests,addition,existing,untracked,tests/test_pool_study.py,
+Backend tests,addition,existing,untracked,tests/test_pool_upgrade.py,
+Backend tests,addition,existing,untracked,tests/test_portfolio_accounting.py,
+Backend tests,addition,existing,untracked,tests/test_portfolio_allocation.py,
+Backend tests,addition,existing,untracked,tests/test_portfolio_api.py,
+Backend tests,addition,existing,untracked,tests/test_portfolio_fit.py,
+Backend tests,addition,new,untracked,tests/test_portfolio_fit_evidence.py,
+Backend tests,addition,existing,untracked,tests/test_portfolio_observation.py,
+Backend tests,addition,modified,untracked,tests/test_portfolio_order_bounds.py,f5a1d9f1880951cb833b2bd0c50a0c5004cd11fd385c6c3e0a101ba330050aba
+Backend tests,addition,existing,untracked,tests/test_portfolio_replay.py,
+Backend tests,addition,existing,untracked,tests/test_portfolio_reservations.py,
+Backend tests,addition,existing,untracked,tests/test_portfolio_targets.py,
+Backend tests,addition,existing,untracked,tests/test_portfolio_upgrade.py,
+Backend tests,changed,modified,tracked,tests/test_probation.py,be1f8feb13570f998a53935b6e1c4f27f124d128b01cda8da9a24458b024c3ce
+Backend tests,changed,modified,tracked,tests/test_probation_deflated_sharpe.py,a33658fd3c59b07201c74e8b8e1430631e96a952a77ad482480d126d3af62b15
+Backend tests,changed,modified,tracked,tests/test_probation_journey.py,37971ec39b5851e27f6f94c6617c5534860cfd483668ae192ce010b0571b777c
+Backend tests,addition,existing,untracked,tests/test_propr_operations.py,
+Backend tests,changed,existing,tracked,tests/test_propr_page.py,
+Backend tests,addition,existing,untracked,tests/test_propr_paper_journey.py,
+Backend tests,changed,existing,tracked,tests/test_propr_venue.py,
+Backend tests,changed,modified,tracked,tests/test_readiness_checks.py,a7e56273b538d4f28036dfd1c471436c80c6f5b2abea75bc9de44b5e897936df
+Backend tests,changed,modified,tracked,tests/test_reason_code_drift.py,684585c59b1c267d74b1a2af53af38ee1f920cde0126b5f368a89d7949887701
+Backend tests,addition,new,untracked,tests/test_reporting_boundaries.py,
+Backend tests,changed,modified,tracked,tests/test_research_holdout.py,eb3b78e53c672f5e1e606ecf899eeb40778be0bf976b312ba4fb3261e45908ae
+Backend tests,changed,existing,tracked,tests/test_research_settings.py,
+Backend tests,changed,existing,tracked,tests/test_result_artifact_storage.py,
+Backend tests,changed,existing,tracked,tests/test_reviewed_position.py,
+Backend tests,changed,modified,tracked,tests/test_risk_bounds.py,ee42bbc97ec785ede8e4d7b84d6097fae09d81b721fc36df89e3aad84a87126e
+Backend tests,changed,modified,tracked,tests/test_risk_drawdown_math.py,265d7f44988313f2779e5f492b306636bf298b957dae9a10a2669fb38372047b
+Backend tests,changed,modified,tracked,tests/test_risk_effective.py,419c6581f19056c23ea958d0718d3bd12ce6ded18885ff63c8c2160d426a9ab0
+Backend tests,changed,modified,tracked,tests/test_risk_module.py,5ef6e272936a21e99c4e9d28d8fe2e2e2100081f155fc23e233b70b8ca0b5ee1
+Backend tests,addition,new,untracked,tests/test_risk_network_profiles.py,
+Backend tests,changed,modified,tracked,tests/test_robustness_router.py,36d5bd11dd7bdafb9e64fdda1cf65730138c0588dc4690bb5682880b7ca90458
+Backend tests,changed,existing,tracked,tests/test_runtime_gateway_reconnect.py,
+Backend tests,changed,existing,tracked,tests/test_runtime_health.py,
+Backend tests,changed,existing,tracked,tests/test_runtime_host.py,
+Backend tests,changed,modified,tracked,tests/test_scanner_midbar_skip.py,2890fa12c1f4dc0ddc44053c1523e5eadc64f5006b6c9720290fc65656e4189d
+Backend tests,addition,new,untracked,tests/test_scanner_pool_sizing.py,
+Backend tests,changed,modified,tracked,tests/test_scanner_time_budget.py,8105fc51aa59393f369ed9c81813af9cb4440fd3525ec96215c052a7d8d1ff8e
+Backend tests,changed,existing,tracked,tests/test_scheduler_background_jobs.py,
+Backend tests,addition,new,untracked,tests/test_scheduler_claim_ownership.py,
+Backend tests,changed,modified,tracked,tests/test_scheduler_scanner_split.py,2fcf322c7d5a046f64c9bc26dc2753d0f0ddcb157264c0331c7f34d81dd8fcb5
+Backend tests,changed,existing,tracked,tests/test_selfheal.py,
+Backend tests,addition,new,untracked,tests/test_shared_close_ownership.py,
+Backend tests,addition,existing,untracked,tests/test_shared_pool.py,
+Backend tests,changed,existing,tracked,tests/test_signal_execution_repairs.py,
+Backend tests,changed,existing,tracked,tests/test_sizing_handoff.py,
+Backend tests,changed,existing,tracked,tests/test_strategy_worker_lifetime_limits.py,
+Backend tests,changed,modified,tracked,tests/test_strict_robustness_flow.py,506c9b9b299a3860d4e50e439c2298fdc3b2510f5360f45b4f58ff1b12a92f84
+Backend tests,changed,modified,tracked,tests/test_trade_history_scale.py,5a46837225249399c7cffced253e29b33cc9d21cc7bbe955a04f5296a20bd5b3
+Backend tests,addition,new,untracked,tests/test_trade_report_accounting.py,
+Backend tests,changed,modified,tracked,tests/test_trading_journal.py,d6f42f3e6f9c201f051834ca046f7cb193814904686dac7bf291eacc1e2019fe
+Backend tests,changed,modified,tracked,tests/test_two_tier_gate.py,87d605de9b95234dea5f876cfe6afe5c2244d3f94e86d9f8b1bfa8d61526c194
+Backend tests,changed,existing,tracked,tests/test_unverified_exchange_snapshot.py,
+Bot Factory,changed,existing,tracked,forven/bot_factory/live_exec.py,
+Bot Factory,changed,existing,tracked,forven/bot_factory/runner.py,
+Browser and UI tests,addition,new,untracked,frontend/e2e/desk-net-measurement.spec.ts,
+Browser and UI tests,addition,new,intent to add,frontend/e2e/desk-portfolio.spec.ts,
+Browser and UI tests,changed,modified,tracked,frontend/e2e/desk-selection.spec.ts,d399ff1c593de2add610b72e69dee5370bc658b00d4a03152ce9f457f92f4b8c
+Browser and UI tests,addition,existing,untracked,frontend/e2e/direct-backup.spec.ts,
+Browser and UI tests,addition,modified,untracked,frontend/e2e/exchange-account.spec.ts,7dc77586a4731a1168000e7f97f3ba0972a1f3676bba2bac3d6616705d938ae8
+Browser and UI tests,changed,modified,tracked,frontend/e2e/operatorSafety.spec.ts,abf8e4f87db2efc14c35d8c9945e992f7be8e404c59641cfa1588d9a43727c4e
+Browser and UI tests,addition,existing,untracked,frontend/e2e/pilot.spec.ts,
+Browser and UI tests,addition,modified,untracked,frontend/e2e/pool.spec.ts,e92c612ded172cf90de197dfdfe39eb2c5832373c3ef691602498beb93212a94
+Browser and UI tests,addition,existing,untracked,frontend/e2e/portfolio.spec.ts,
+Browser and UI tests,changed,existing,tracked,frontend/e2e/propr.spec.ts,
+Browser and UI tests,addition,modified,untracked,frontend/e2e/risk.spec.ts,11fdfbef60f28ae054c2517d7dc9b73b0649144ee75b22c6e16d065eee118098
+Browser and UI tests,changed,modified,tracked,frontend/e2e/workflows.spec.ts,7d37b4d2d9ad04d3013bd567bb025046e8d0658d0b49ed6648921fa98864db1a
+Browser and UI tests,addition,new,untracked,frontend/journeys/idea-submission.spec.ts,
+Browser and UI tests,changed,modified,tracked,frontend/src/tests/agentsHubModel.test.ts,26573bb6600286dde1c99fc9e93b74f6a99ae2777eb44ddd835b8a2e858e3bb7
+Browser and UI tests,changed,existing,tracked,frontend/src/tests/deskAttention.test.ts,
+Browser and UI tests,addition,new,untracked,frontend/src/tests/deskNetMeasurement.test.ts,
+Browser and UI tests,addition,new,intent to add,frontend/src/tests/deskPortfolio.test.ts,
+Browser and UI tests,changed,modified,tracked,frontend/src/tests/deskSelection.test.ts,54142161c038d59f215bd34674d20ac7328ab069c13a9ffd792f95033f0c67f0
+Browser and UI tests,addition,existing,untracked,frontend/src/tests/exchangeAccount.test.ts,
+Browser and UI tests,changed,existing,tracked,frontend/src/tests/forgeModel.test.ts,
+Browser and UI tests,changed,modified,tracked,frontend/src/tests/gauntletReview.test.ts,b45228d2b76f316af8457d8ff8ceb581336b0b77a46f1e6775f5f4296800449d
+Browser and UI tests,changed,existing,tracked,frontend/src/tests/labRouteActivityFeed.test.ts,
+Browser and UI tests,addition,new,untracked,frontend/src/tests/netMeasurement.test.ts,
+Browser and UI tests,addition,existing,untracked,frontend/src/tests/pilot.test.ts,
+Browser and UI tests,addition,existing,untracked,frontend/src/tests/pilotFixture.ts,
+Browser and UI tests,changed,modified,tracked,frontend/src/tests/pnlCalendar.test.ts,4e00092ea9d803cc71e50bdbee97a44a3e32ef16fd51aff0c6e99f2a6fc46ff6
+Browser and UI tests,addition,existing,untracked,frontend/src/tests/pool.test.ts,
+Browser and UI tests,addition,modified,untracked,frontend/src/tests/portfolio.test.ts,1e9db24b9ae20523752db89061db8bd6ebba18824f4732762b6b7413e217d1fd
+Browser and UI tests,changed,existing,tracked,frontend/src/tests/probationPanel.test.ts,
+Browser and UI tests,changed,existing,tracked,frontend/src/tests/proprConnection.test.ts,
+Browser and UI tests,changed,existing,tracked,frontend/src/tests/proprPage.test.ts,
+Browser and UI tests,changed,existing,tracked,frontend/src/tests/proprVenue.test.ts,
+Browser and UI tests,addition,modified,untracked,frontend/src/tests/riskOverview.test.ts,b121448582b3d54a0535850fb1a235191dada1d055dae5057d8f9c2983e88256
+Browser and UI tests,changed,modified,tracked,frontend/src/tests/settingsBounds.test.ts,ecb1fdb7d578b510be68de6d65d30100ae29906890d654d78ff98e036cd3ba27
+Browser and UI tests,changed,existing,tracked,frontend/src/tests/setupWizardModal.test.ts,
+Browser and UI tests,changed,existing,tracked,frontend/src/tests/storageArchive.test.ts,
+Browser and UI tests,changed,modified,tracked,frontend/src/tests/strategyContainerModel.test.ts,a2f90b6662c581e9b55861d0582ba2580681132c73481d2896b7499a2b2741fb
+Browser and UI tests,changed,modified,tracked,frontend/src/tests/strategyDetailRoute.test.ts,05872c2c83d6ea11b245bf4afd06758c558372dbedc3fc2d4c6ac2a25789a788
+Browser and UI tests,changed,modified,tracked,frontend/src/tests/submitIdeaDialog.test.ts,1e6e07d9a02d48f777e00440858911a0fce7afe6aa6b255f3980968c2f6947f3
+Browser and UI tests,changed,modified,tracked,frontend/src/tests/tradingDesk.test.ts,2c2776f4d6bff7f72c1d46c16c55b94e3516b348830586caeb16d5d615f686fb
+Browser and UI tests,changed,existing,tracked,frontend/src/tests/walletsManager.test.ts,
+Core and shared modules,addition,new,untracked,forven/agent_billing.py,
+Core and shared modules,addition,new,untracked,forven/agent_billing_schema.py,
+Core and shared modules,addition,new,untracked,forven/agent_claims.py,
+Core and shared modules,addition,new,untracked,forven/agent_spend.py,
+Core and shared modules,changed,modified,tracked,forven/ai.py,4ab5b598d7af8acf629d1949e1582b47aff31be0e845e26127a23db7381816bf
+Core and shared modules,changed,existing,tracked,forven/api.py,
+Core and shared modules,changed,modified,tracked,forven/api_core.py,7950d9d4da7f35bd28c5bbfcb55208db7b79c99cb5e93614794604a1781b430b
+Core and shared modules,changed,modified,tracked,forven/assistant_session.py,168aa64cd06e6583e1fdcf32cf00966ba31ae7db73ff44e844d0c383d7e583eb
+Core and shared modules,changed,existing,tracked,forven/backtest_api.py,
+Core and shared modules,changed,existing,tracked,forven/backups.py,
+Core and shared modules,changed,modified,tracked,forven/billing_guard.py,8579ff60bd55bbe031d9eb40adf52009731624f7387c0edb6cdf5938635b7d67
+Core and shared modules,changed,modified,tracked,forven/bot.py,ba8205d569b2f3a35f0c288f38f5ffa501041c97bcb4facfdd349bfe1e4463fb
+Core and shared modules,changed,modified,tracked,forven/brain.py,07166a2a4cd8eabd61a91f0e2b593a367fb22ba7f07e6cb4515df3dd75d743d9
+Core and shared modules,changed,modified,tracked,forven/config.py,1d9f269fc93b3b9be7095f8cd2fe46834ce76d21455a6e517bbb1cbd3ab0a9f6
+Core and shared modules,changed,modified,tracked,forven/control_plane/approvals.py,a7bc88deacaaf39fd5f77cce7822d2fe8bd490244e8ea520f1d39c0ab65decda
+Core and shared modules,changed,existing,tracked,forven/control_plane/credentials.py,
+Core and shared modules,changed,existing,tracked,forven/control_plane/ops.py,
+Core and shared modules,addition,existing,untracked,forven/control_plane/propr_desk.py,
+Core and shared modules,changed,existing,tracked,forven/control_plane/propr_overview.py,
+Core and shared modules,changed,existing,tracked,forven/control_plane/propr_review.py,
+Core and shared modules,changed,modified,tracked,forven/control_plane/status.py,a4dea137db13e3ed3630b1c4bf80a0ec37573bb06c1e5d963c6c72bc40e6cee3
+Core and shared modules,changed,existing,tracked,forven/control_plane/storage.py,
+Core and shared modules,changed,existing,tracked,forven/creation_markets.py,
+Core and shared modules,changed,existing,tracked,forven/daemon.py,
+Core and shared modules,changed,modified,tracked,forven/data.py,6db4f5faed6671b54f97bde7f39fc529584bdb204eafe1e65990f3eccfa58bc3
+Core and shared modules,changed,modified,tracked,forven/data_provenance.py,3672795aa12117b052ee243bc08adf526aef6b2d77ff077b1e04cbc72a889649
+Core and shared modules,changed,modified,tracked,forven/db.py,6b90546b9fbf9780d698383f8bcb5ce1c20c805336dd1bec1d1196faefd7c39a
+Core and shared modules,changed,modified,tracked,forven/deepdive_session.py,99d046f01ee1957e7d6991a66f210589779762462563252838b8876df78c4f0f
+Core and shared modules,changed,modified,tracked,forven/engine_provenance.py,2bfb92fc949709814f3d54834e64cefc1bf11b09b58c10a31cc3926f72d64ede
+Core and shared modules,changed,existing,tracked,forven/evolution.py,
+Core and shared modules,changed,existing,tracked,forven/execution_observations.py,
+Core and shared modules,addition,new,untracked,forven/health_alerts.py,
+Core and shared modules,changed,modified,tracked,forven/health_monitor.py,822d64f767790bc8827439ec7b5da97ee4bd4e7b5d9a4700e426960015c4aa06
+Core and shared modules,changed,modified,tracked,forven/jobs/daily_learning.py,67623434e4cfb604a89c3df43d1c5990ff536563b5d794522faf2366c31add2e
+Core and shared modules,changed,modified,tracked,forven/jobs/overnight_summary.py,813ab6f0cebd15fd447d54a336eb9ef7741a3eebce14077aa59fd8937a048d97
+Core and shared modules,changed,modified,tracked,forven/lab_db.py,6b27ff01a771897585e369ab0818952bd1996cb8c6292b59454018575a707cc2
+Core and shared modules,changed,modified,tracked,forven/lab_matrix_engine.py,d2e1ed66f243654a24e79f74cb52d97a468ea7e80149b96861f6a41ffb2d5414
+Core and shared modules,changed,modified,tracked,forven/lab_models.py,a9acd0158a68d3e96578f49a2c6812020c0221b2411c8439af0a7712c8bb9f93
+Core and shared modules,changed,modified,tracked,forven/lab_worker_service.py,6784dca76857c646736ef9663b40cd7b9f90e44c62dec10d9ded38b05fe2f211
+Core and shared modules,changed,existing,tracked,forven/live_graduation.py,
+Core and shared modules,changed,modified,tracked,forven/live_netting.py,be77513fc1d16e281d35cc828c314391a15c991ef2ab8bf05a69a6a517dcbadd
+Core and shared modules,addition,existing,untracked,forven/live_pool.py,
+Core and shared modules,changed,existing,tracked,forven/market_data.py,
+Core and shared modules,changed,modified,tracked,forven/migrations.py,cecf0390db266694e6aa72d72316551addb060c506ae6766bb2f3c55b4cd7b83
+Core and shared modules,changed,existing,tracked,forven/monitoring.py,
+Core and shared modules,changed,modified,tracked,forven/multi_coin.py,1744acbe158cfc6f3be9f15eac67635dba5f52e3dbb91b246418b438b0a4edf6
+Core and shared modules,changed,modified,tracked,forven/paper_door.py,a1213c7e0aa329c1ba4b9c50caba254566b12c0fe845069bed1e94ecf264c9f3
+Core and shared modules,addition,existing,untracked,forven/paper_policy.py,
+Core and shared modules,changed,existing,tracked,forven/paper_pool.py,
+Core and shared modules,changed,existing,tracked,forven/paper_replay.py,
+Core and shared modules,changed,existing,tracked,forven/paper_revalidation.py,
+Core and shared modules,changed,existing,tracked,forven/pipeline_activity.py,
+Core and shared modules,changed,modified,tracked,forven/pipeline_explain.py,e8eb0f81ac9bfea055386cfd981bb68f034e9bee765b37228f32f8492a54682a
+Core and shared modules,changed,modified,tracked,forven/policy.py,22271e4c9934304d6da4ccc87ef7dc491b9498e6f6d6f4b6b0027191a6741b47
+Core and shared modules,changed,existing,tracked,forven/probation.py,
+Core and shared modules,changed,existing,tracked,forven/probation_rules.py,
+Core and shared modules,addition,existing,untracked,forven/propr_accounts.py,
+Core and shared modules,changed,existing,tracked,forven/propr_entries.py,
+Core and shared modules,changed,existing,tracked,forven/propr_mirror.py,
+Core and shared modules,addition,existing,untracked,forven/propr_runs.py,
+Core and shared modules,changed,existing,tracked,forven/propr_scorecard.py,
+Core and shared modules,changed,modified,tracked,forven/quant_skills_extractor.py,99e6f081d2cad1f40c1caca30c94699182560e8963512fb04138a6a08d130f74
+Core and shared modules,changed,modified,tracked,forven/readiness_checks.py,85f7ca9e6959700d3657cfd427f6eeb68f7fdf9f4d94d0b02d5d817595680e46
+Core and shared modules,changed,modified,tracked,forven/recall.py,b885a1529480db4d09ab24d272aae186972e9ba29edc16b9a9cc6cbad7906091
+Core and shared modules,changed,modified,tracked,forven/regime.py,a1f7b8dc8917a5c1d055f70b765ddca637eefe4f8af1733183d3758d4f6e0733
+Core and shared modules,addition,new,untracked,forven/regime_labels.py,
+Core and shared modules,changed,existing,tracked,forven/research_contract.py,
+Core and shared modules,changed,existing,tracked,forven/research_holdout.py,
+Core and shared modules,changed,existing,tracked,forven/result_artifacts.py,
+Core and shared modules,changed,modified,tracked,forven/risk_effective.py,654757622989a3e087b9c7616d9eebf634977a69fcc9e7beedca94588927819f
+Core and shared modules,changed,existing,tracked,forven/robustness/engine.py,
+Core and shared modules,changed,existing,tracked,forven/runtime_health.py,
+Core and shared modules,changed,existing,tracked,forven/runtime_host.py,
+Core and shared modules,changed,modified,tracked,forven/runtime_worker.py,bb0dac7f07b0818061c9b0cfb3782e971e5523f9b57fb337a4b19e8e9f31cbb7
+Core and shared modules,changed,existing,tracked,forven/sandbox/strategy_worker.py,
+Core and shared modules,changed,modified,tracked,forven/scanner.py,e2332fdb3896ac7b42f35e253e1b6ea914135c72eead4bc671105ffbf809420f
+Core and shared modules,changed,modified,tracked,forven/scheduler.py,84d66c7acc103fcf2425515a5798d14d00a7a1e60a1a7bdfc156613bda997313
+Core and shared modules,changed,existing,tracked,forven/secret_storage.py,
+Core and shared modules,changed,existing,tracked,forven/selfheal.py,
+Core and shared modules,addition,modified,untracked,forven/shared_pool.py,2ee5961cfc9713f01027e40ec927febfb7254dd06022e25d5752f29c22df02fa
+Core and shared modules,changed,existing,tracked,forven/storage_archive/codec.py,
+Core and shared modules,addition,existing,untracked,forven/storage_archive/direct.py,
+Core and shared modules,changed,existing,tracked,forven/storage_archive/jobs.py,
+Core and shared modules,addition,existing,untracked,forven/storage_archive/snapshot.py,
+Core and shared modules,changed,existing,tracked,forven/storage_archive/state.py,
+Core and shared modules,addition,existing,untracked,forven/storage_archive/store.py,
+Core and shared modules,changed,existing,tracked,forven/storage_archive/transfer.py,
+Core and shared modules,changed,existing,tracked,forven/storage_archive/usage.py,
+Core and shared modules,changed,modified,tracked,forven/strategy_creation.py,a89dcb2022282bbf27a422bc881c68b43784daa0aa0821116f8acd8ad0981037
+Core and shared modules,changed,modified,tracked,forven/strategy_lifecycle.py,f415fcad85f0fcf38892d8bc5fc637e7f5db7e0fb5bfc5f50cf42db63fca9d1b
+Core and shared modules,changed,existing,tracked,forven/system_pause.py,
+Core and shared modules,changed,modified,tracked,forven/task_progress.py,705b7d4a13157c69fee98343964ea26719b16facc4003d4d86e5fa3b7f906895
+Core and shared modules,changed,existing,tracked,forven/testnet_harness.py,
+Core and shared modules,changed,modified,tracked,forven/trade_accounting.py,9c4aa0f80c2a8a48e905c44641eadd353c7290a2584b2afdffb18a833f218a6c
+Core and shared modules,addition,existing,untracked,forven/trade_payload.py,
+Core and shared modules,changed,modified,tracked,forven/trade_state.py,ddf3ccdc90f41f35bbd2ae047f10f4312146af3d2bed57813e6393af8e74a0b9
+Core and shared modules,changed,existing,tracked,forven/trading_smoke.py,
+Data engineering,changed,modified,tracked,forven/dataeng/jobs.py,5d1fa257222310d5295d97602794aa6bb09662d2b98d1a85f29b2ec506e4f07d
+Data engineering,changed,modified,tracked,forven/dataeng/revisions.py,ff0559bf1164a348471a4f24f17ebc910081f0bf9e0d3ddf5db2b0ae5494d2b5
+Documentation and audit tools,addition,existing,untracked,docs/EXECUTION_POOL_LIVE.md,
+Documentation and audit tools,addition,existing,untracked,docs/EXECUTION_POOL_R8.md,
+Documentation and audit tools,addition,modified,untracked,docs/EXECUTION_UPGRADE.md,cc94ff7b6f2189b08eb35fcbb1c43bc58c154d8b90ccfa8611251717fd92b41e
+Documentation and audit tools,addition,existing,untracked,docs/PROPR.md,
+Documentation and audit tools,changed,existing,tracked,docs/README.md,
+Documentation and audit tools,changed,modified,tracked,docs/UPGRADE.md,556c64a0a51eb18a0135e0dad4064c4de041769540b4d7eff421109235f29909
+Documentation and audit tools,changed,existing,tracked,docs/USER_MANUAL.md,
+Documentation and audit tools,addition,existing,untracked,docs/agent-research-implementation-plan.md,
+Documentation and audit tools,addition,new,untracked,docs/agent-research/agent-billing-recovery.md,
+Documentation and audit tools,addition,existing,untracked,docs/agent-research/phase-1-directed-missions.md,
+Documentation and audit tools,addition,existing,untracked,docs/agent-research/phase-2-experiment-review.md,
+Documentation and audit tools,addition,existing,untracked,docs/agent-research/phase-3-memory-and-discovery.md,
+Documentation and audit tools,addition,existing,untracked,docs/agent-research/phase-4-coordination.md,
+Documentation and audit tools,addition,existing,untracked,docs/agent-research/release-readiness.md,
+Documentation and audit tools,addition,existing,untracked,docs/audits/phase-0/README.md,
+Documentation and audit tools,addition,existing,untracked,docs/audits/phase-0/backend-failures.txt,
+Documentation and audit tools,addition,new,untracked,docs/audits/phase-0/export_candidate.py,
+Documentation and audit tools,addition,existing,untracked,docs/audits/phase-0/observations.json,
+Documentation and audit tools,addition,existing,untracked,docs/audits/phase-0/probes.py,
+Documentation and audit tools,addition,existing,untracked,docs/audits/phase-0/verification.md,
+Documentation and audit tools,addition,existing,untracked,docs/media/forven-first-backtest-narrated.mp4,
+Documentation and audit tools,addition,existing,untracked,docs/media/forven-first-backtest.mp4,
+Documentation and audit tools,addition,modified,untracked,docs/phase-0-implementation-plan.md,9b616792f7f53048f8c7c36c29ce3dadfe460348f383f21bc8d586dbaac33401
+Documentation and audit tools,addition,existing,untracked,docs/portfolio-manager-implementation.md,
+Documentation and audit tools,addition,existing,untracked,docs/portfolio-manager-plan.md,
+Documentation and audit tools,addition,existing,untracked,docs/portfolio-manager-preview.html,
+Documentation and audit tools,addition,existing,untracked,docs/portfolio-manager-rehearsal.json,
+Documentation and audit tools,changed,modified,tracked,docs/release-notes/v1.0.0.md,b5bfedfaebfb85fae29844e1bf45968420e4d39e93ef25f4360e9cd2af968721
+Documentation and audit tools,addition,existing,untracked,docs/risk-preview.html,
+Exchange,addition,existing,untracked,forven/exchange/entry_guard.py,
+Exchange,changed,modified,tracked,forven/exchange/hyperliquid.py,512b7f3548e1890441f11838a04bd624e14bd5908b796ee28bbed6ac4017ff1b
+Exchange,changed,existing,tracked,forven/exchange/liquidity.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_adapter.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/__init__.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/__main__.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/account_info.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/account_stream.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/artifacts.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/authority.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/blueprint.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/capacity.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/cli.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/collect.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/controls.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/coordinator.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/coverage.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/custody.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/display.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/facts.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/feed.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/forward.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/gateway.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/journal.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/operator.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/profile.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/readiness.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/reconcile.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/relay.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/review.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/session.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/settlement.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/signals.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/stream.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/supervisor.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/ticker.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/transport.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/unified.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/watchdog.py,
+Exchange,addition,existing,untracked,forven/exchange/pool_live/wire.py,
+Exchange,changed,existing,tracked,forven/exchange/propr.py,
+Exchange,changed,modified,tracked,forven/exchange/risk.py,e9cba96b0f57c309e98f08a4923a647a3777f1be15ec88bf46cef535a23e5643
+Exchange,changed,existing,tracked,forven/exchange/subaccounts.py,
+HTTP routes,changed,modified,tracked,forven/routers/agents.py,31570030710fd79d18edf555cc65076e7347d8c52f67ca6f12fcca609b363436
+HTTP routes,changed,modified,tracked,forven/routers/ideas.py,629b65301c1f0b3278d9a6d909aefbc938d7059f0390ab26ed707f0c8f55cdc9
+HTTP routes,changed,existing,tracked,forven/routers/live_netting.py,
+HTTP routes,addition,existing,untracked,forven/routers/portfolio.py,
+HTTP routes,changed,existing,tracked,forven/routers/probation.py,
+HTTP routes,changed,existing,tracked,forven/routers/propr.py,
+HTTP routes,changed,modified,tracked,forven/routers/strategies.py,634a12eec7d7fdb798a4899909b269260b8ec3e557eaff7063868cc664e4e05d
+Packaging,changed,existing,tracked,packaging/requirements-frozen.txt,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/__init__.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/accounting.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/allocation.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/authority.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/benchmark.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/binding.py,
+Portfolio and execution,addition,modified,untracked,forven/portfolio/book.py,8653029946aebf537cfa2c84bb2c39aa5db74b239efd1cc6813b8b43e13fe7db
+Portfolio and execution,addition,existing,untracked,forven/portfolio/carry.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/confirmation.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/coverage_watch.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/dispatch.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/evidence.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/examples.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/execution.py,
+Portfolio and execution,addition,modified,untracked,forven/portfolio/execution_view.py,3f00a637b2a7172072bda3a4883539f653333f7bfd96afd46e1b601d6d6b353f
+Portfolio and execution,addition,modified,untracked,forven/portfolio/guards.py,45775b4c2873dbd875b7608a3bb37eb06c7b707a549c0269e195d884c1935a53
+Portfolio and execution,addition,existing,untracked,forven/portfolio/history.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/ledger.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/limits.py,
+Portfolio and execution,addition,new,untracked,forven/portfolio/maker_close.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/models.py,
+Portfolio and execution,addition,modified,untracked,forven/portfolio/observation.py,0d7ce32c8c525bc315649eb2528edcb0f0e0cb181b20998e56273a06184c148c
+Portfolio and execution,addition,existing,untracked,forven/portfolio/ownership.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/paper_windows.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/policy.py,
+Portfolio and execution,addition,modified,untracked,forven/portfolio/pool_access.py,aa307d89c526da591cdececa4091da7c9f8c8a93be37308106484893120687b8
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_account.py,
+Portfolio and execution,addition,new,untracked,forven/portfolio/pool_adoption.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_campaign.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_commands.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_continuity.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_drill.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_eligibility.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_emergency.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_engine.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_example.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_exits.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_health.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_inheritance.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_ledger.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_lifecycle.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_maintenance.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_markets.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_models.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_observation.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_operator.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_orders.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_paper.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_path.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_preview.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_priority.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_protection.py,
+Portfolio and execution,addition,new,untracked,forven/portfolio/pool_receipts.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_restore.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_risk.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_rollout.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_settle.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_signals.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_status.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_study.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_trial.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_upgrade.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/pool_watch.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/profiles.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/protection.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/quality.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/read_model.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/rehearse.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/replay.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/research.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/reservations.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/retired.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/rollout.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/scanner_reporting.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/scenarios.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/schema.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/scorecard.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/settlement.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/shared_stress.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/sizing.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/snapshot.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/statements.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/stop_change.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/targets.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/timeline.py,
+Portfolio and execution,addition,existing,untracked,forven/portfolio/trials.py,
+Project files,changed,existing,tracked,pyproject.toml,
+Project files,changed,existing,tracked,requirements-ci.txt,
+Release and verification scripts,addition,existing,untracked,scripts/benchmark_portfolio_history.py,
+Release and verification scripts,changed,existing,tracked,scripts/release_recovery.py,
+Release and verification scripts,addition,existing,untracked,scripts/verify_portfolio_bounds.py,
+Release and verification scripts,changed,existing,tracked,scripts/verify_release_install.py,
+Routes,changed,modified,tracked,frontend/src/routes/agents/+page.svelte,f17b08a5ce1278ae60680f043de5b43116274364979c1b9e63a0c7f3b17bf946
+Routes,changed,modified,tracked,frontend/src/routes/all-trades/+page.svelte,2b3b04a73d1fab4d1abc8d55f4f0ab5547f1284a03b8d085e2fba5c7d55c0162
+Routes,changed,existing,tracked,frontend/src/routes/lab/+page.svelte,
+Routes,changed,modified,tracked,frontend/src/routes/lab/strategy/[id]/+page.svelte,a6c78228dc2a03d67916d608399b71021945e72d2d07ce06aa4aed3af4e5cda0
+Routes,changed,existing,tracked,frontend/src/routes/live-trades/+page.svelte,
+Routes,changed,modified,tracked,frontend/src/routes/pnl-calendar/+page.svelte,50647958fcc172d60dfc23faaf8dcf58dde268f622e97586513a08cf2a1a0792
+Routes,changed,existing,tracked,frontend/src/routes/propr/+page.svelte,
+Routes,changed,modified,tracked,frontend/src/routes/risk/+page.svelte,d55d996f9371e75966d924187737885de50915719ee0ab5291b41dcb814a8e0b
+Routes,changed,modified,tracked,frontend/src/routes/tasks/[id]/+page.svelte,897a22c67c3383073f5f523efea07bb27473bd74d8e217d0f914d827cb5d15e3
+Strategy engine,changed,modified,tracked,forven/strategies/backtest.py,6447d685acef002c7db1afa9fe3eb4bb271dbad5d1529b911773f9b4e53d88a9
+Strategy engine,changed,existing,tracked,forven/strategies/candidate_checks.py,
+Strategy engine,changed,modified,tracked,forven/strategies/custom_catalog.py,b69cdbfa875b723577efd22ba34b03bc3b35bd5483c931b6f2ce4bd0b64b362b
+Strategy engine,changed,existing,tracked,forven/strategies/execution_contract.py,
+Strategy engine,changed,modified,tracked,forven/strategies/execution_kernel.py,479ea8df399707a3c656427df8f0732e77b31e4bae236de8a91f8d0ba6f26ab8
+Strategy engine,changed,modified,tracked,forven/strategies/live_revalidation.py,692672f5a1cd7497cb8333d27e39732c3a8b7961ab005cab74949abe1221ea47
+Strategy engine,changed,modified,tracked,forven/strategies/registry.py,a527053e5996beddda11bb271642d38d59476462135bb589dfa3f00003eba0b8
+Strategy engine,changed,modified,tracked,forven/strategies/source_lookahead.py,5600bd8e55b4d28796105c73a028190d45e48dd828e190cdfe201b9542731e99
+UI clients and models,changed,modified,tracked,frontend/src/lib/api/agentsHub.ts,285c618cee202e27832f47302792b3752fe9eeb492763ee81333c86c5c3297a4
+UI clients and models,changed,modified,tracked,frontend/src/lib/api/dashboard.ts,39fc7870d2068d65fa5ea79fed7355c15e5d3a7b8d375492e84117dcc02a0a63
+UI clients and models,changed,modified,tracked,frontend/src/lib/api/desk.ts,ef6b2210fdc180fcec31e942b8f6e9700fefe169afbef38a1faa3678ba12f848
+UI clients and models,addition,existing,untracked,frontend/src/lib/api/exchangeAccount.ts,
+UI clients and models,changed,modified,tracked,frontend/src/lib/api/forven.ts,47beb15ede0e36863524e56ac318302d8f46e8ce7d9ba91ba4c3455fa0d85fa1
+UI clients and models,changed,modified,tracked,frontend/src/lib/api/ideas.ts,0acb3353053a9472613e3c74364a90abacca2502eee845801fd0605851ea6604
+UI clients and models,changed,modified,tracked,frontend/src/lib/api/lifecycle.ts,f358443c237962b6e9109798260d9f3ff4865642bb715ba80102ae1566248942
+UI clients and models,changed,existing,tracked,frontend/src/lib/api/liveNetting.ts,
+UI clients and models,changed,modified,tracked,frontend/src/lib/api/multiCoin.ts,32a9c4afb3a94a90137b7d5cab4e948faba5685b8ab0c136e862d42d6fde1ecb
+UI clients and models,addition,new,untracked,frontend/src/lib/api/netMeasurement.ts,
+UI clients and models,changed,modified,tracked,frontend/src/lib/api/paper.ts,ac2a87e06342cbf82179fbb032245cbe08ae31ac1d957365cc28ff5bb670f0f2
+UI clients and models,addition,existing,untracked,frontend/src/lib/api/pool.ts,
+UI clients and models,addition,existing,untracked,frontend/src/lib/api/portfolio.ts,
+UI clients and models,changed,existing,tracked,frontend/src/lib/api/probation.ts,
+UI clients and models,changed,existing,tracked,frontend/src/lib/api/propr.ts,
+UI clients and models,changed,existing,tracked,frontend/src/lib/api/storage.ts,
+UI clients and models,changed,modified,tracked,frontend/src/lib/settings/backendDefaults.generated.json,7163a1e6b33b28300fc8a686c19c4d9125926636074239125b39fd60677e5872
+UI clients and models,changed,modified,tracked,frontend/src/lib/settings/bounds.ts,963d96695d2c0d194ab0a76c0a50f7876182bc29c86503a269eece70ea152261
+UI clients and models,changed,modified,tracked,frontend/src/lib/settings/manifest.ts,72fa7ae3eae48df271604dcbc4da94bb49a5f64e208c19caa7e4329d7b7eaf82
+UI clients and models,changed,existing,tracked,frontend/src/lib/settings/storage.ts,
+UI clients and models,addition,existing,untracked,frontend/src/lib/stores/exchangeAccount.ts,
+UI clients and models,changed,existing,tracked,frontend/src/lib/stores/operatorReview.ts,
+UI clients and models,addition,existing,untracked,frontend/src/lib/stores/pilot.ts,
+UI clients and models,addition,existing,untracked,frontend/src/lib/stores/portfolio.ts,
+UI clients and models,changed,modified,tracked,frontend/src/lib/utils/agentsHub/format.ts,b9d5fe03f6c00dc08fdb60883304f13b69195c5347abb2a49f9650824dc9c1bf
+UI clients and models,changed,modified,tracked,frontend/src/lib/utils/agentsHub/headline.ts,398f0a49758c06ed92e98d36acdf7ee0c2e421395bc691aacccedd32e8d1436e
+UI clients and models,changed,modified,tracked,frontend/src/lib/utils/agentsHub/yield.ts,b696d2c49307e8ea0cd7738c1002f836325ea642695e0405566517408bec287c
+UI clients and models,changed,modified,tracked,frontend/src/lib/utils/forge/forward.ts,e9bc08e7ae375d2952403bd8d66fde4c54396fac9a98a593e1035cd94906749b
+UI clients and models,changed,existing,tracked,frontend/src/lib/utils/forge/status.ts,
+UI clients and models,addition,new,untracked,frontend/src/lib/utils/netMeasurement.ts,
+UI clients and models,changed,modified,tracked,frontend/src/lib/utils/pnlCalendar.ts,869c914e7a18922a4651396e03542e162030ed5f16cfe9f6160e5d2dbce0fa0e
+UI clients and models,changed,modified,tracked,frontend/src/lib/utils/strategyContainer/evidence.ts,960b5a9c320748c955252b18cbb2c38453b7c390c0cdac0acec6a44d9514321e
+UI clients and models,changed,modified,tracked,frontend/src/lib/utils/strategyContainer/ladder.ts,c0eb876c729be296c8a4e6ffd57453963c6b1514de58baca2c958acb8c056809
+UI clients and models,addition,new,untracked,frontend/src/lib/utils/strategyContainer/paperChecks.ts,
+UI clients and models,changed,existing,tracked,frontend/src/lib/utils/tradingDesk/attention.ts,
+UI clients and models,changed,existing,tracked,frontend/src/lib/utils/tradingDesk/describe.ts,
+UI clients and models,changed,modified,tracked,frontend/src/lib/utils/tradingDesk/fills.ts,6c501096256d40f0c321a78ef0f40780d55e20a8bde68e889d0a5ecc624495e6
+UI clients and models,changed,existing,tracked,frontend/src/lib/utils/tradingDesk/gates.ts,
+UI clients and models,changed,modified,tracked,frontend/src/lib/utils/tradingDesk/performance.ts,d3b6a6cd60d56d9c4b3c5052cbc294fe61619ed34e36af48949fa6c9ca1a11e9
+UI clients and models,addition,new,intent to add,frontend/src/lib/utils/tradingDesk/portfolio.ts,
+UI clients and models,changed,modified,tracked,frontend/src/lib/utils/tradingDesk/rows.ts,ef7d32719403a4e7a7dd04c9bcb85f240336dec7698047028b7142cf48f7c846
+UI clients and models,changed,modified,tracked,frontend/src/lib/utils/tradingDesk/stats.ts,fbb301ca3d473710ec895f4822c0dd898a0f3915724567637a452e38fe9b2bb3
+UI components,addition,existing,untracked,frontend/src/lib/components/HyperliquidReferral.svelte,
+UI components,changed,modified,tracked,frontend/src/lib/components/agents/ActivityFeed.svelte,1b6a490ffd51baa23ef082724232ff4f8d3fb7742d34decae165c1986d0a1ae4
+UI components,changed,modified,tracked,frontend/src/lib/components/agents/AgentDrawer.svelte,43aedf053c5f7ed0933e00c25ea79cbf883e34d7778a3d8d1021b3a95c7150bf
+UI components,changed,modified,tracked,frontend/src/lib/components/agents/AgentRoster.svelte,54482c3ecec407086cb39d70c687e3a7aebcaf0435cb8d5b54dfecd1ff5b513c
+UI components,changed,modified,tracked,frontend/src/lib/components/agents/RunsView.svelte,3b87473a1e435335a94034d1d9824a55a4bc2ce48f16eed0afb1cf2da03b5983
+UI components,changed,modified,tracked,frontend/src/lib/components/agents/YieldPanel.svelte,ddd5fb05efd47a475a8c5c969adacc78387a30ceca262b3601595b092cbecb04
+UI components,changed,modified,tracked,frontend/src/lib/components/chart/ChartWorkspace.svelte,3c4b569537472079785ad8c93067fd0b3e67ff3255c677b23f8ec4098979667b
+UI components,changed,modified,tracked,frontend/src/lib/components/dashboard/AccountTiles.svelte,5d80395a96f04f8a70d4d1fc571979070a0f32bf3313d474d20c44bc19bc6349
+UI components,changed,modified,tracked,frontend/src/lib/components/dashboard/LivePnlPanel.svelte,813fb4849c5f16972612efb558072537c3379b0bf9d912748c5303d89eac2c65
+UI components,changed,modified,tracked,frontend/src/lib/components/dashboard/LiveStrategiesTable.svelte,b46a245b7576125c4a6e955c8e4dfec2ab87a3c456272dec802a96ce85fa8b43
+UI components,changed,modified,tracked,frontend/src/lib/components/dashboard/OpsFooter.svelte,487fe79c99556b9cde90e4bbcd44c8e6c34ed65cea23f3a4076f115a680cdbb7
+UI components,changed,modified,tracked,frontend/src/lib/components/dashboard/RecentFills.svelte,218b0c486c7e562d45bac1e65e5fdb7a421356a557e4664d2253efa760757d1e
+UI components,changed,modified,tracked,frontend/src/lib/components/forge/ForwardCell.svelte,ec385cf62c443a5cf60a72f629a2c633aeb6731d98b7e7600751992af33a8d82
+UI components,changed,modified,tracked,frontend/src/lib/components/forge/PipelineRail.svelte,5cfb79e1ca1732754d147c7dff57d8db2bc1cdfb72f9ea9704d22247f0122ba3
+UI components,changed,existing,tracked,frontend/src/lib/components/forge/StatusCell.svelte,
+UI components,changed,modified,tracked,frontend/src/lib/components/forge/StrategyPeek.svelte,0cbbbd98c5b7b0d8b2c223b9cf5c94383242d3c08f96074366d7af368002c8b3
+UI components,changed,existing,tracked,frontend/src/lib/components/forven/GlobalControlStrip.svelte,
+UI components,changed,existing,tracked,frontend/src/lib/components/forven/OperatorReview.svelte,
+UI components,changed,modified,tracked,frontend/src/lib/components/lab/SubmitIdeaDialog.svelte,034b1cfb313ec73ef25a20a34b5abebf76de1a0c2aece03303381b647dc40e27
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/AdmissionHistory.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/AllocationReceipt.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/DecisionFeed.svelte,
+UI components,addition,modified,untracked,frontend/src/lib/components/portfolio/ExchangeAccount.svelte,d830e4046711f21b268acffd2e48f364001c0f7a69a84191849080b1248c04b5
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/ExposureBreakdown.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/MarketInspection.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/MinimumChecks.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/OrderHistory.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/OrderQuality.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/PerformanceAudit.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/PilotPanel.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/PolicyReview.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/PoolCompetition.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/PoolDecision.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/PoolDrill.svelte,
+UI components,addition,modified,untracked,frontend/src/lib/components/portfolio/PoolOverview.svelte,5398a8d31f8554c029a7593e822b52b1e1d7f3f1a71ccbbf598b2da563aa4f18
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/PoolQueue.svelte,
+UI components,addition,modified,untracked,frontend/src/lib/components/portfolio/PoolSandbox.svelte,b0fee6ef600b28267efd448e9ff3c89577d3d70832c7fd6c0a2a349c0416fc4e
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/PoolSignals.svelte,
+UI components,addition,modified,untracked,frontend/src/lib/components/portfolio/PortfolioBudgetStrip.svelte,666dcfda0491e2f3a9d0ce4235924a3b6bcb439f87296f4678876479a5f4e49a
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/PortfolioPanel.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/QuoteTimeline.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/RehearsalPanel.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/ReplayPanel.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/ResearchScorecard.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/ReturnHistory.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/StrategyAllocation.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/TradeTiming.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/TrialPanel.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/UpgradeReview.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/WalletAudit.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/display.ts,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/pilotDisplay.ts,
+UI components,addition,existing,untracked,frontend/src/lib/components/portfolio/poolDisplay.ts,
+UI components,changed,existing,tracked,frontend/src/lib/components/probation/DeskProbation.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/probation/PaperPolicyPanel.svelte,
+UI components,changed,existing,tracked,frontend/src/lib/components/probation/ProbationPanel.svelte,
+UI components,changed,existing,tracked,frontend/src/lib/components/propr/ProprChallenge.svelte,
+UI components,changed,existing,tracked,frontend/src/lib/components/propr/ProprConnection.svelte,
+UI components,changed,existing,tracked,frontend/src/lib/components/propr/ProprMirrorPanel.svelte,
+UI components,changed,existing,tracked,frontend/src/lib/components/propr/ProprPerformance.svelte,
+UI components,changed,existing,tracked,frontend/src/lib/components/propr/ProprVenue.svelte,
+UI components,addition,existing,untracked,frontend/src/lib/components/propr/desk.ts,
+UI components,changed,existing,tracked,frontend/src/lib/components/propr/format.ts,
+UI components,changed,existing,tracked,frontend/src/lib/components/propr/proprReader.ts,
+UI components,addition,modified,untracked,frontend/src/lib/components/risk/LiveBudget.svelte,3255d5dc8410414995a89d25317324446c4ef221d0e286fd6c25fffbf70e3637
+UI components,changed,existing,tracked,frontend/src/lib/components/risk/LiveNettingPanel.svelte,
+UI components,addition,modified,untracked,frontend/src/lib/components/risk/RiskActivity.svelte,e348cde36c2f7fb277651926e4f8d09c049f4bccc0072eefcaa1db469c70cac2
+UI components,addition,existing,untracked,frontend/src/lib/components/risk/RiskIcon.svelte,
+UI components,addition,modified,untracked,frontend/src/lib/components/risk/RiskOverview.svelte,ee82408fefbd582020ef40c1fb26865ee437dcfe931a7dd21391ec9f35be17c0
+UI components,addition,modified,untracked,frontend/src/lib/components/risk/RiskPositions.svelte,64ced5e2acee65aa67899de3bd78cab26fe811abd3de3680381b95bcb390f577
+UI components,addition,existing,untracked,frontend/src/lib/components/risk/SharedPoolSettingsPanel.svelte,
+UI components,addition,modified,untracked,frontend/src/lib/components/risk/overview.ts,f5834b1627ece52e556bb3f0beb2c95dc25e810fcc39f59330b61808f07fceaf
+UI components,changed,modified,tracked,frontend/src/lib/components/robustness/GauntletStatusCard.svelte,8033502012357fb31b3efaf0fa89e229496485e3695533236a47ed5660754e77
+UI components,changed,existing,tracked,frontend/src/lib/components/settings/blocks/StorageArchiveBlock.svelte,
+UI components,changed,existing,tracked,frontend/src/lib/components/settings/blocks/WalletsBlock.svelte,
+UI components,changed,modified,tracked,frontend/src/lib/components/trading/PnlCalendar.svelte,a4deb82ad36a9a469f50df9b1c4f27be5478f7135bab4e39f23b73cff48feacf
+UI components,changed,modified,tracked,frontend/src/lib/components/trading/desk/DeskAccountStrip.svelte,fcc69b77effffc0f6271a516ed561c5df0927d7f4dcff4daf26e760f5cc8f0e2
+UI components,changed,modified,tracked,frontend/src/lib/components/trading/desk/DeskBlotter.svelte,7bea81ad8aa5fc1bc10ad2827b741d9d79b1466d47574234495d002db1002b89
+UI components,changed,modified,tracked,frontend/src/lib/components/trading/desk/DeskChart.svelte,91b0c9a19b33e752d46a65a52c1745862d4f1a10d80fa2289e03019429a1907b
+UI components,addition,new,intent to add,frontend/src/lib/components/trading/desk/DeskCoin.svelte,
+UI components,changed,modified,tracked,frontend/src/lib/components/trading/desk/DeskDailyBars.svelte,b6565c031d22ad46982fbe8f3ef5ceb22135c51ddf39f82a0f1383f0cb192289
+UI components,changed,existing,tracked,frontend/src/lib/components/trading/desk/DeskDetailsPanel.svelte,
+UI components,changed,modified,tracked,frontend/src/lib/components/trading/desk/DeskEquityChart.svelte,9fcba0bd5d4e941675890db5d9215652679863339ab0ebf44b74a1df6917107a
+UI components,changed,modified,tracked,frontend/src/lib/components/trading/desk/DeskExpectationPanel.svelte,cda7b0b86239998f952f0dfcd1543fedc67ba927fd8247c558be9c66dced8846
+UI components,changed,modified,tracked,frontend/src/lib/components/trading/desk/DeskFillsTable.svelte,cf63ab6508c932d93e740424f01414588ea8647ca992f234c5f244063d3978ed
+UI components,addition,new,intent to add,frontend/src/lib/components/trading/desk/DeskIcon.svelte,
+UI components,changed,modified,tracked,frontend/src/lib/components/trading/desk/DeskJournalList.svelte,e59e76d1c6ba392ef9b5f6a8b08eb5e641e31f4bc5e2838ac7822bbef563b686
+UI components,changed,modified,tracked,frontend/src/lib/components/trading/desk/DeskPerformance.svelte,52ecafb99d51255d5af5e0a260609e3ff64cc598ea167f7738a0f811fce41edb
+UI components,addition,new,intent to add,frontend/src/lib/components/trading/desk/DeskPortfolioHistory.svelte,
+UI components,addition,new,intent to add,frontend/src/lib/components/trading/desk/DeskPortfolioRisk.svelte,
+UI components,changed,modified,tracked,frontend/src/lib/components/trading/desk/DeskPositionCard.svelte,2399be4149603bf4713fa6009799be5fa0e88a9056ee53df3253caa8027d5d35
+UI components,changed,existing,tracked,frontend/src/lib/components/trading/desk/DeskRiskPanel.svelte,
+UI components,changed,existing,tracked,frontend/src/lib/components/trading/desk/DeskSlots.svelte,
+UI components,changed,modified,tracked,frontend/src/lib/components/trading/desk/DeskSparkline.svelte,5e62a2b4e777f1b1bf7cc5a149020dfaa0b1ef219350fff1fd069677edb2d765
+UI components,changed,existing,tracked,frontend/src/lib/components/trading/desk/DeskStatusLine.svelte,
+UI components,changed,modified,tracked,frontend/src/lib/components/trading/desk/DeskStrategyPerformance.svelte,4d9177994f0b6f8c7d1b40da9eea87d16cdd2063df280d9fcd394cf9328b02e6
+UI components,changed,modified,tracked,frontend/src/lib/components/trading/desk/DeskStrategyRail.svelte,f93bf300260043078f73974fcce0cfef0008ab2c876e9518053f5d2b6d3f0985
+UI components,changed,existing,tracked,frontend/src/lib/components/trading/desk/DeskWhyPanel.svelte,
+UI components,changed,modified,tracked,frontend/src/lib/components/trading/desk/TradingDesk.svelte,6a2409bfb92f1c8bb577793023ddffe85d4aa496736b738c0c4f56679dbed0a5
+UI components,changed,existing,tracked,frontend/src/lib/components/wizard/steps/TradingModeStep.svelte,
+Validation,changed,modified,tracked,forven/gauntlet/engine.py,152a1cbfdef6fa2f242a2a32bb5cf7f72c79be1bc7cf3a2a748d9fb406cfdcad
+Validation,addition,new,untracked,forven/gauntlet/paper_evidence.py,
+Validation,addition,modified,untracked,forven/gauntlet/portfolio_fit.py,f3aeb6ac1ee1de4eed08689bd09a7780ab6ac807c6402132e2b15524bd34c3b9
+Validation,addition,new,untracked,forven/gauntlet/portfolio_series.py,
+Validation,changed,existing,tracked,forven/gauntlet/preview.py,
+Validation,changed,modified,tracked,forven/gauntlet/status.py,567955799d5c54ed5d10899ac8cff320333c2fce4097bf9bcc96c54376d1cf97

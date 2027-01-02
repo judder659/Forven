@@ -67,7 +67,7 @@ def negative_shift_reason(lines: list[int]) -> str | None:
 def imported_runtime_negative_shift_reason(runtime_type: object) -> str | None:
     """The look-ahead reason for an imported strategy's module file, or None."""
     from forven.strategies import imported as imported_pkg
-    from forven.strategies.registry import IMPORTED_TYPE_PREFIX
+    from forven.strategies.custom_catalog import IMPORTED_TYPE_PREFIX
 
     name = str(runtime_type or "").strip()
     if not name.startswith(IMPORTED_TYPE_PREFIX):

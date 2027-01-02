@@ -19,7 +19,11 @@ from pathlib import Path
 from types import CodeType, ModuleType
 
 from forven.strategies.base import BaseStrategy
-from forven.strategies.custom_catalog import custom_strategy_status, include_archived_custom_strategies
+from forven.strategies.custom_catalog import (
+    IMPORTED_TYPE_PREFIX,
+    custom_strategy_status,
+    include_archived_custom_strategies,
+)
 from forven.strategies.identity import source_ref_stem
 from forven.strategies.params import canonicalize_params_with_metadata, resolve_strategy_family
 
@@ -32,12 +36,6 @@ _registry: dict[str, BaseStrategy] = {}
 _TYPE_MAP: dict[str, type[BaseStrategy]] = {}
 _DYNAMIC_REGIME_CLASS: dict[type, type] = {}
 _ARCHIVED_CUSTOM_MODULES: dict[str, str] = {}
-
-# Reserved runtime-type prefix for untrusted-origin (imported, sandbox-only)
-# strategies. Their runtime type is ``imported__<module>`` — keyed by MODULE NAME,
-# never the module's self-declared TYPE_NAME — so an import can never shadow a real
-# builtin/custom type. Only the worker's _TYPE_MAP ever holds these keys.
-IMPORTED_TYPE_PREFIX = "imported__"
 
 # Custom modules that failed to import — memoized so repeated discover() calls
 # (after a reset, or across the many backtests in a long-lived process) do not
@@ -367,7 +365,7 @@ def discover(include_custom: bool = True) -> None:
         _discover(include_custom=include_custom)
 
 
-def load_custom_module(modname: str, package: str = "custom") -> None:
+def load_custom_module(modname: str, package: str = "custom") -> dict[str, BaseStrategy]:
     """Import and register ONE custom module without clearing the registry.
 
     REG-RACE-1: reset() + discover() emptied the registry for every live strategy
@@ -376,9 +374,28 @@ def load_custom_module(modname: str, package: str = "custom") -> None:
     with _DISCOVERY_LOCK:
         _discover(include_custom=True)
         try:
-            _load_custom_strategy_module(modname, package=package)
+            instances = _load_custom_strategy_module(modname, package=package)
         except SystemExit as exc:
             raise RuntimeError(f"custom module {modname} exited during import") from exc
+        invalidate_active_cache()
+        return instances
+
+
+def discard_custom_registration(
+    modname: str, type_name: str, cls: type[BaseStrategy], instances: Mapping[str, BaseStrategy],
+) -> None:
+    """Remove a rejected manual module's type and the named instances it registered."""
+    with _DISCOVERY_LOCK:
+        if _TYPE_MAP.get(type_name) is not cls:
+            return
+        _TYPE_MAP.pop(type_name)
+        for strategy_id, instance in instances.items():
+            if _registry.get(strategy_id) is instance:
+                _registry.pop(strategy_id)
+        module_name = f"forven.strategies.custom.{modname}"
+        if cls.__module__ == module_name:
+            _DYNAMIC_REGIME_CLASS.pop(cls, None)
+        sys.modules.pop(module_name, None)
         invalidate_active_cache()
 
 
@@ -950,7 +967,7 @@ def assert_custom_module_safe(
     return text if return_source else None
 
 
-def _load_custom_strategy_module(modname: str, package: str = "custom") -> None:
+def _load_custom_strategy_module(modname: str, package: str = "custom") -> dict[str, BaseStrategy]:
     assert_custom_module_safe(modname, package=package)
     module = importlib.import_module(f"forven.strategies.{package}.{modname}")
     # Build the complete set off-registry. A later constructor or TYPE_NAME
@@ -966,6 +983,7 @@ def _load_custom_strategy_module(modname: str, package: str = "custom") -> None:
     if instances:
         _registry.update(instances)
         invalidate_active_cache()
+    return instances
 
 
 def _load_archived_custom_runtime_type(runtime_name: str) -> bool:

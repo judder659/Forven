@@ -76,7 +76,7 @@ def _reply(inputs: dict) -> dict:
         "reason_code": "passed", "admitted": True, "result_id": "private-confirmation",
         "fingerprint": queue._fingerprint(inputs),
         "contract": {**inputs["contract"], "engine_version": BACKTEST_ENGINE_VERSION},
-        "required": ["walk_forward", "param_jitter"],
+        "required": ["walk_forward", "param_jitter", "monte_carlo", "cost_stress"],
         "tests": tests,
     }
 
@@ -336,9 +336,26 @@ def test_replay_preserves_recorded_failures_and_parameterless_strategies() -> No
             }
             proof = _reply(inputs)
             proof["tests"]["param_jitter"]["verdict"] = "NOT_APPLICABLE"
-            proof["required"].append("regime_split")
+            proof["required"] = ["walk_forward", "param_jitter", "regime_split"]
             proof["tests"]["regime_split"]["verdict"] = "FAIL"
             assert queue._verified(inputs, proof, valid_paper_replay_tests) is accepted
+
+
+@pytest.mark.parametrize("kind", ["monte_carlo", "cost_stress"])
+@pytest.mark.parametrize("change", ["old_list", "missing", "failed"])
+def test_default_replay_cannot_renew_with_an_incomplete_or_failed_grade(kind: str, change: str) -> None:
+    with get_db() as c:
+        claim, inputs = _claim(c)
+        proof = _reply(inputs)
+        if change == "old_list":
+            proof["required"] = ["walk_forward", "param_jitter"]
+        elif change == "missing":
+            del proof["tests"][kind]
+        else:
+            proof["tests"][kind]["verdict"] = "FAIL"
+        assert queue.finish(c, claim, inputs, proof, divergence_key, valid_paper_replay_tests) == "unverified_test"
+        assert queue.state_by_strategy(c)["S01"]["status"] == "held"
+        assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("change,expected", [
@@ -356,7 +373,7 @@ def test_paper_replay_verifies_walk_forward_against_frozen_thresholds(change: di
     with get_db() as c:
         _, inputs = _claim(c)
         inputs["policy"]["forven:pipeline_thresholds"] = {
-            "paper_door": {"mode": "research"},
+            "paper_door": {"mode": "research", "walk_forward": "observe"},
             "robustness_thresholds": {"wfa_fold_pass_rate_min": .4},
             "safety_floors": {"wfa_fold_pass_rate_min": .6},
         }
@@ -775,3 +792,150 @@ def test_parallel_pass_claims_once_and_keeps_both_leases_until_publication(
     assert worker.runtime_status()["active_steps"] == concurrency.active_backtest_subprocess_slots() == 0
     with get_db() as c:
         assert queue.overview(c)["counts"]["passed"] == 3
+
+
+def test_scheduled_paper_pass_finishes_claim_but_pauses_new_work_in_manual_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import threading
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from forven import system_pause
+    from forven.gauntlet import peer_replay
+
+    monkeypatch.setattr(queue, "_PASS_LOCK", threading.Lock())
+    monkeypatch.setattr(queue, "_extra_replay_headroom", lambda: False)
+    system_pause.set_system_mode("auto")
+    with get_db() as c:
+        _seed(c, "S01")
+        _seed(c, "S02")
+
+    papers: list[str] = []
+    peers: list[str] = []
+    monkeypatch.setattr(peer_replay, "pending", lambda conn: ["SP01"])
+    peer_worker = SimpleNamespace(repair_one=lambda db, path, sid: peers.append(sid))
+
+    def replay(inputs: dict, *_: object) -> dict:
+        papers.append(inputs["strategy_id"])
+        system_pause.set_system_mode("manual")
+        return _reply(inputs)
+
+    def dispatch(scheduled: bool) -> None:
+        queue.start_pass(
+            get_db, tmp_path, divergence_key, valid_paper_replay_tests, lambda: None,
+            replay_slot=lambda _: nullcontext(True), peer_replays=peer_worker, scheduled=scheduled,
+        )
+        assert queue._PASS_LOCK.acquire(timeout=10)
+        queue._PASS_LOCK.release()
+
+    monkeypatch.setattr(queue, "_run_isolated", replay)
+    dispatch(scheduled=True)
+    with get_db() as c:
+        checked = queue.state_by_strategy(c)
+        assert checked["S01"]["status"] == "passed"
+        assert checked["S02"]["status"] == "queued" and checked["S02"]["attempts"] == 0
+        assert "Manual mode pauses automatic paper rechecks" in checked["S02"]["action"]
+        assert queue.overview(c, status="queued")["items"] == [checked["S02"]]
+    assert papers == ["S01"]
+    assert peers == []
+
+    dispatch(scheduled=False)
+    assert papers == ["S01", "S02"]
+    assert peers == ["SP01"]
+    with get_db() as c:
+        assert queue.overview(c)["counts"]["passed"] == 2
+
+
+def test_scheduled_peer_pass_rechecks_manual_mode_between_candidates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import threading
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from forven import system_pause
+    from forven.gauntlet import peer_replay
+
+    monkeypatch.setattr(queue, "_PASS_LOCK", threading.Lock())
+    monkeypatch.setattr(peer_replay, "pending", lambda conn: ["SP01", "SP02"])
+    system_pause.set_system_mode("auto")
+    peers: list[str] = []
+
+    def repair(db: object, path: Path, sid: str) -> None:
+        peers.append(sid)
+        system_pause.set_system_mode("manual")
+
+    queue.start_pass(
+        get_db, tmp_path, divergence_key, valid_paper_replay_tests, lambda: None,
+        replay_slot=lambda _: nullcontext(True), peer_replays=SimpleNamespace(repair_one=repair), scheduled=True,
+    )
+    assert queue._PASS_LOCK.acquire(timeout=10)
+    queue._PASS_LOCK.release()
+    assert peers == ["SP01"]
+
+
+def test_manual_waiting_guidance_preserves_paper_retry_time_for_later() -> None:
+    from forven import system_pause
+
+    system_pause.set_system_mode("auto")
+    with get_db() as c:
+        claim, _ = _claim(c)
+        queue._reschedule(c, claim, "open_position")
+        running_time = queue.state_by_strategy(c, "S01")["S01"]["next_attempt_at"]
+        assert running_time
+    system_pause.set_system_mode("manual")
+    with get_db() as c:
+        item = queue.state_by_strategy(c, "S01")["S01"]
+        assert item["reason_code"] == "open_position" and item["status"] == "retry"
+        assert item["automatic_paused"] is True
+        assert item["next_attempt_at"] == running_time
+        assert "Settings → Automation" in item["action"]
+        assert queue.overview(c, status="retry")["items"] == [item]
+    system_pause.set_system_mode("auto")
+    with get_db() as c:
+        item = queue.state_by_strategy(c, "S01")["S01"]
+        assert item["next_attempt_at"] == running_time
+        assert item["automatic_paused"] is False
+        assert "Manual mode" not in item["action"]
+
+
+def test_scheduler_distinguishes_automatic_paper_check_from_run_now(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from forven import scheduler
+
+    origins: list[bool] = []
+
+    def start(*args: object, scheduled: bool, **kwargs: object) -> None:
+        origins.append(scheduled)
+
+    async def tick(*args: object, **kwargs: object) -> dict:
+        return {"ok": True}
+
+    monkeypatch.setattr(queue, "start_pass", start)
+    monkeypatch.setattr(scheduler, "_run_sync_job", tick)
+    job = {
+        "id": "forven-gauntlet-step-loop", "name": "Gauntlet Workflow Advancer",
+        "command": "gauntlet-step-loop", "payload": '{"kind":"gauntlet_step_loop"}',
+    }
+    assert asyncio.run(scheduler.run_job({**job, "_scheduled_due": "2026-12-31T20:00:00Z"})) == ("ok", None)
+    assert asyncio.run(scheduler.run_job(job)) == ("ok", None)
+    assert origins == [True, False]
+
+
+@pytest.mark.parametrize(("saved", "expected"), [
+    ({}, "manual"),
+    ({"paused": True}, "auto"),
+    ({"generation_paused": "true"}, "semi_auto"),
+    ({"system_mode": " Manual ", "generation_paused": False}, "manual"),
+    ({"system_mode": "semi-auto"}, "semi_auto"),
+])
+def test_recheck_reader_matches_saved_and_legacy_autonomy(saved: dict, expected: str) -> None:
+    from forven.db import kv_set
+    from forven.system_mode_state import read_system_mode
+    from forven.system_pause import get_system_mode
+
+    kv_set("system_state", saved)
+    with get_db() as c:
+        assert read_system_mode(c) == get_system_mode() == expected

@@ -14,6 +14,7 @@ from typing import Any, AsyncIterator
 
 import httpx
 from forven.ai import build_provider_timeout
+from forven.agent_billing import admitted_local_endpoint
 from forven.auth.store import get_profile
 from forven.codex_responses import call_codex, is_openai_oauth_token, stream_codex
 from forven.openai_responses import call_openai_responses, stream_openai_responses
@@ -75,6 +76,9 @@ class ToolCallProvider:
     #: Provider id this adapter speaks for; set by get_provider(). Drives the
     #: spend-safety gate installed on the instance's call/stream.
     provider_name: str = ""
+    # A nested, tool-free turn keeps the text caller's smaller generation
+    # budget. Set only on the one-shot adapter constructed for that request.
+    text_options: dict | None = None
 
     async def call(
         self,
@@ -522,9 +526,10 @@ class OpenAIProvider(ToolCallProvider):
         body = {
             "model": model_id,
             "messages": openai_messages,
-            **chat_generation_params(self.PROVIDER, model_id, _AGENT_MAX_TOKENS, 0.7),
-            "tools": self._openai_tools,
-            "tool_choice": "auto",
+            **(self.text_options or {
+                **chat_generation_params(self.PROVIDER, model_id, _AGENT_MAX_TOKENS, 0.7),
+                "tools": self._openai_tools, "tool_choice": "auto",
+            }),
         }
 
         async with httpx.AsyncClient(timeout=build_provider_timeout()) as client:
@@ -762,7 +767,7 @@ class LMStudioProvider(ToolCallProvider):
             "max_tokens": _AGENT_MAX_TOKENS, "temperature": 0.7,
             "tools": self._openai_tools, "tool_choice": "auto",
         }
-        endpoint = f"{self._get_base_url()}/v1/chat/completions"
+        endpoint = f"{admitted_local_endpoint() or self._get_base_url()}/v1/chat/completions"
         async for ev in _stream_openai_chat(endpoint, headers, body, include_usage=False, local=True):
             yield ev
 
@@ -779,12 +784,12 @@ class LMStudioProvider(ToolCallProvider):
         body = {
             "model": model_id,
             "messages": openai_messages,
-            "max_tokens": _AGENT_MAX_TOKENS,
-            "temperature": 0.7,
-            "tools": self._openai_tools,
-            "tool_choice": "auto",
+            **(self.text_options or {
+                "max_tokens": _AGENT_MAX_TOKENS, "temperature": 0.7,
+                "tools": self._openai_tools, "tool_choice": "auto",
+            }),
         }
-        endpoint = f"{self._get_base_url()}/v1/chat/completions"
+        endpoint = f"{admitted_local_endpoint() or self._get_base_url()}/v1/chat/completions"
 
         async with httpx.AsyncClient(timeout=build_provider_timeout(local=True)) as client:
             resp = await client.post(endpoint, json=body, headers=headers)

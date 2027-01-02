@@ -2,31 +2,25 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
 from filelock import FileLock
 
-from forven import config, result_artifacts as results
+from forven import config
+from forven import result_artifacts as results
 from forven.backups import MIN_FREE_SPACE_RESERVE_BYTES, _is_managed_backup
 from forven.db import get_db_best_effort
-from forven.storage_archive import codec, sources, state
+from forven.storage_archive import codec, sources, state, store
 from forven.storage_archive.codec import ArchiveError, Receipt
 from forven.storage_archive.sources import Source
-
-CHANGED = "A file changed during verification. Keep your originals and preview the transfer again."
-
-
-def _version(path: Path) -> tuple:
-    info = path.lstat()
-    if not results._single_file(info):
-        raise ArchiveError(CHANGED)
-    return info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size, info.st_mtime_ns
+from forven.storage_archive.store import FILE_CHANGED as CHANGED
+from forven.storage_archive.store import file_version as _version
 
 
 def _digest(path: Path) -> str:
@@ -46,20 +40,6 @@ class Verified:
             raise ArchiveError(CHANGED)
 
 
-def _record(copy: Verified) -> None:
-    # Store the recovery index only in the private local profile. No result
-    # names, strategy identifiers or profile paths in clear text on the share.
-    index = state.local() / "catalog.jsonl"
-    if not os.path.lexists(index):
-        index.touch(mode=0o600, exist_ok=False)
-    entry = {"archive": copy.path.parent.name, "file": copy.path.name, "original": copy.receipt.name,
-             "bytes": copy.receipt.size, "sha256": copy.receipt.sha256}
-    with open(index, "ab", opener=results.open_result_file) as out:
-        out.write(json.dumps(entry).encode() + b"\n")
-        out.flush()
-        os.fsync(out.fileno())
-
-
 def send(source: Source, settings: dict, key: bytes) -> Verified:
     state.current(settings["revision"])
     if not source.unchanged():
@@ -75,15 +55,15 @@ def send(source: Source, settings: dict, key: bytes) -> Verified:
         if state.target(settings) != root or os.path.lexists(target) or not source.unchanged():
             raise ArchiveError(CHANGED)
         pending.rename(target)
-        state.sync_directory(root)
+        store.sync_directory(root)
     else:
         receipt = Receipt(source.path.name, source.file.size, _digest(source.path))
-    before = _version(target)
+    before = store.readback_version(target)
     if codec.verify(target, key=key) != receipt or not source.unchanged() or before != _version(target):
         raise ArchiveError(CHANGED)
     copy = Verified(source, target, before, receipt)
     state.current(settings["revision"])
-    _record(copy)
+    state.profile().record_receipt(copy.path, copy.receipt)
     return copy
 
 
@@ -127,7 +107,7 @@ def _cache_snapshot(copy: Verified, settings: dict, key: bytes) -> int:
             if (_version(target) if os.path.lexists(target) else None) != original:
                 raise ArchiveError(CHANGED)
             os.replace(stage, target)
-            state.sync_directory(directory)
+            store.sync_directory(directory)
     return size - (original[3] if original else 0)
 
 
@@ -151,7 +131,9 @@ def _remove_detached(paths: list[Path], copies: list[Verified]) -> int:
 def retire_snapshot(copy: Verified, settings: dict, key: bytes) -> int | None:
     if not settings["remove_local"] or not copy.source.backup:
         return None
-    cache_growth = _cache_snapshot(copy, settings, key)
+    # An operator-confirmed move of legacy files on a direct route must
+    # not silently stage another database-sized file on the source volume.
+    cache_growth = 0 if store.direct_backups(settings) else _cache_snapshot(copy, settings, key)
     copy.recheck(state.target(settings))
     directory = copy.source.path.parent
     with FileLock(str(directory / ".database-backup.lock"), timeout=0), state.settings_lock():
@@ -174,11 +156,20 @@ def retire_results(copies: list[Verified], settings: dict) -> tuple[int, int]:
         copy.recheck(root)
     paths: list[Path] = []
     with get_db_best_effort() as conn:
-        version = conn.execute("PRAGMA data_version").fetchone()[0]
-        eligible = sources.eligible(conn, [c.source for c in copies], settings["minimum_days"])
+        watermark = results.capture_ownership_watermark(conn)
+        days = settings["minimum_days"]
+        cutoff = time.time() - days * 86400
+        eligible = sources.eligible(conn, [c.source for c in copies], days)
+        eligible_keys = {s.file.key for s in eligible}
         with state.settings_lock():
             state.current(settings["revision"])
             conn.execute("BEGIN IMMEDIATE")
-            if conn.execute("PRAGMA data_version").fetchone()[0] == version:
-                paths = results._quarantine(directory, [s.file for s in eligible if s.unchanged()])
+            verified_keys = results.reverify_eligible_keys(
+                conn, watermark, eligible_keys, created_before=cutoff,
+            )
+            if verified_keys:
+                paths = results._quarantine(
+                    directory,
+                    [s.file for s in eligible if s.file.key in verified_keys and s.unchanged()],
+                )
     return _remove_detached(paths, copies), len(copies) - len(paths)

@@ -14,6 +14,7 @@ const api = vi.hoisted(() => ({
 	updateSettingsSection: vi.fn(),
 }));
 vi.mock('$lib/api', () => api);
+vi.mock('$lib/api/mainnetResearch', () => ({ getMainnetResearch: vi.fn().mockResolvedValue({ enabled: false }) }));
 vi.mock('$lib/stores/processTracker', () => ({ addToast: vi.fn() }));
 
 import SetupAgentModels from '$lib/components/agents/setup/SetupAgentModels.svelte';
@@ -106,34 +107,39 @@ describe('Setup · Agent models', () => {
 		const values = [...picker.querySelectorAll('option')].map((option) => option.value);
 		expect(values).toEqual([OPUS, SONNET, LUNA]);
 		expect(picker.value).toBe(SONNET);
-		expect(target.querySelectorAll('[data-testid="setup-agent-row"]')).toHaveLength(2);
+		expect(target.querySelectorAll('[data-testid="setup-agent-row"]')).toHaveLength(3);
 	});
 
 	it('sets every agent to one model, then saves only the agents that changed', async () => {
 		instance = mount(SetupAgentModels, { target, props: {} });
 		await flush();
 
+		button('Edit all agents').click();
+		await flush();
 		await choose('Model for every agent', OPUS);
 		button('Apply to all').click();
 		await flush();
-		expect(target.querySelector('[data-testid="setup-review"]')?.textContent).toContain('1 unsaved change');
+		expect(target.querySelector('[data-testid="setup-review"]')?.textContent).toContain('2 unsaved changes');
 
 		button('Save changes').click();
 		await flush();
 
 		expect(api.updateForvenAgentModel).toHaveBeenCalledTimes(1);
 		expect(api.updateForvenAgentModel).toHaveBeenCalledWith('alpha', { model: 'anthropic', model_id: 'claude-opus-4-8' });
+		expect(api.updateForvenModelPolicy).toHaveBeenCalledWith(
+			expect.objectContaining({ skeptic: { provider: 'anthropic', model_id: 'claude-opus-4-8' } }),
+		);
 	});
 
 	it('adds a fallback on another provider and writes it under the agent’s own slot', async () => {
 		instance = mount(SetupAgentModels, { target, props: {} });
 		await flush();
-		expect(target.textContent).toContain('2 of 2 agents stop if Anthropic goes down');
+		expect(target.textContent).toContain('No alternate provider for 3 agents.');
 
 		await choose('Alpha fallback', LUNA);
 		expect(target.textContent).toContain('falls back to gpt-6-luna');
-		// The Brain still has no fallback of its own, and the backup is off.
-		expect(target.textContent).toContain('1 of 2 agents stop if Anthropic goes down');
+		// The Brain and Skeptic still have no fallback of their own, and the backup is off.
+		expect(target.textContent).toContain('No alternate provider for 2 agents.');
 		button('Save changes').click();
 		await flush();
 
@@ -145,17 +151,66 @@ describe('Setup · Agent models', () => {
 	});
 
 	it('counts a backup on another provider as failover for every agent, the Brain included', async () => {
+		api.getForvenModelPolicy.mockResolvedValue({ ...POLICY, skeptic: { provider: 'anthropic', model_id: 'claude-sonnet-5' } });
+		await agentsConfig.load();
 		instance = mount(SetupAgentModels, { target, props: {} });
 		await flush();
 		expect(target.querySelector('select[aria-label="Backup fallback"]')).toBeNull();
 
 		await choose('Backup model', LUNA);
 		expect(target.textContent).toContain('Every agent can move to another provider.');
-		expect(target.querySelector('[data-testid="setup-backup-note"]')?.textContent).toContain('The only way out for 2 of 2 agents');
+		expect(target.querySelector('[data-testid="setup-backup-note"]')?.textContent).toContain('Backup for 3 of 3 agents');
 		button('Save changes').click();
 		await flush();
 
 		expect(api.updateSettingsSection).toHaveBeenCalledWith('agents', { backup_ai_provider: 'openai', backup_ai_model: 'gpt-6-luna' });
+	});
+
+	it('edits Skeptic model and fallback inside the main Agent models table and saves via model policy', async () => {
+		instance = mount(SetupAgentModels, { target, props: {} });
+		await flush();
+
+		await choose('Skeptic model', OPUS);
+		await choose('Skeptic fallback', LUNA);
+		button('Save changes').click();
+		await flush();
+
+		expect(api.updateForvenAgentModel).not.toHaveBeenCalled();
+		const payload = api.updateForvenModelPolicy.mock.calls[0][0];
+		expect(payload.skeptic).toEqual({ provider: 'anthropic', model_id: 'claude-opus-4-8' });
+		expect(payload.fallback_chains['agent:@skeptic']).toEqual([{ provider: 'openai', model_id: 'gpt-6-luna' }]);
+	});
+
+	it('groups disconnected routes, previews removal and restores every saved assignment on discard', async () => {
+		const offline = { provider: 'zai', model_id: 'glm-5' };
+		const online = { provider: 'openai', model_id: 'gpt-6-luna' };
+		api.getForvenModelPolicy.mockResolvedValue({ ...POLICY, fallback_chains: {
+			'agent:alpha': [offline, online], 'agent:brain': [offline], 'aux:recall': [offline],
+		} });
+		api.getSettings.mockResolvedValue({ backup_ai_provider: 'zai', backup_ai_model: 'glm-5' });
+		await agentsConfig.load();
+		instance = mount(SetupAgentModels, { target, props: {} });
+		await flush();
+		const groups = () => target.querySelectorAll('[data-testid="offline-routes"]');
+		expect(groups()).toHaveLength(1);
+		expect(groups()[0]).toHaveTextContent('3 fallback lists and the shared backup');
+		button('Remove from draft').click();
+		await flush();
+		expect(groups()).toHaveLength(0);
+		expect(select('Backup model').value).toBe('');
+		expect(select('Alpha model').value).toBe(SONNET);
+		expect(target.querySelector('[aria-label="Alpha fallback order"]')).toHaveTextContent('gpt-6-luna');
+		expect(target.querySelector('[data-testid="setup-review"]')).toHaveTextContent('4 unsaved changes');
+		button('Discard').click();
+		await flush();
+		expect(groups()).toHaveLength(1);
+		expect(select('Backup model').value).toBe('zai:glm-5');
+		expect(target.querySelector('[aria-label="Alpha fallback order"]')).toHaveTextContent('glm-5');
+		expect(target.querySelector('[data-testid="setup-review"]')).toBeNull();
+		expect(api.updateForvenAgentModel).not.toHaveBeenCalled();
+		expect(api.updateSettingsSection).not.toHaveBeenCalled();
+		expect(api.updateForvenModelPolicy).not.toHaveBeenCalled();
+		expect(api.updateBrainAuxiliary).not.toHaveBeenCalled();
 	});
 
 	it('waits for a config load in flight instead of seeding every chain empty', async () => {

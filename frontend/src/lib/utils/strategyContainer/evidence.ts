@@ -10,7 +10,8 @@
 
 import { getRobustnessResult, getHoldoutSummary, type HoldoutSummary, type PersistedRobustnessResult } from '$lib/api/backtesting';
 import { explainStrategy, getGauntletStatus, type GauntletStatus, type GauntletTestEntry, type GauntletTestKey } from '$lib/api/lifecycle';
-import { alphaUncertainty, fmtDateUtc, isNum, toNumber } from './format';
+import { paperCheckDetail, paperVerdict, peerCoverage } from './paperChecks';
+import { alphaUncertainty, fmtDateUtc, fmtFraction, isNum, toNumber } from './format';
 import { backtestConfidence } from './confidence';
 
 type Bag = Record<string, unknown>;
@@ -187,6 +188,7 @@ export function readHeldBack(summary: HoldoutSummary | null | undefined): HeldBa
 		pass: ['Pass', 'Passed on the sealed data.'],
 		fail: ['Fail', 'The strategy failed on the sealed data.'],
 		review: ['Review needed', 'Keep this sample sealed. An operator must verify the original result and parameters.'],
+		configuration_hold: ['Check settings', summary.reason ?? 'Verify the protected cutoff in Research settings.'],
 		read_only: ['Sealed', 'This supervised paper session cannot run a new held-back test.'],
 		budget_exhausted: ['Quota reached', 'Wait for the next held-back testing allowance for this strategy family.'],
 		errored: ['Check failed', 'Review the failed test in Diagnostics.'],
@@ -260,9 +262,9 @@ const numText = (value: number, digits = 2) => (value < 0 ? `−${Math.abs(value
 
 function toneFor(verdict: string, weak: boolean, stale: boolean): EvidenceTone {
 	const v = verdict.toUpperCase();
-	if (v === 'NOT RUN') return 'idle';
+	if (['NOT RUN', 'NOT APPLICABLE', 'UNAVAILABLE'].includes(v)) return 'idle';
 	if (v === 'FAIL') return 'fail';
-	if (v === 'LOW') return 'caution';
+	if (v === 'LOW' || v === 'HIGH' || v === 'REPLACE') return 'caution';
 	return weak || stale ? 'caution' : 'ok';
 }
 
@@ -429,6 +431,88 @@ export function buildStressRows(evidence: ContainerEvidence, limits: StressLimit
 		});
 	}
 
+	// Edge vs. trading costs: gross average trade as a multiple of round-trip costs.
+	if (evidence.gauntlet?.cost_coverage) {
+		const cc = evidence.gauntlet.cost_coverage;
+		const coverage = toNumber(cc.coverage);
+		const minCov = toNumber(cc.min_coverage) ?? 2.0;
+		const avgTrade = toNumber(cc.avg_trade_pct);
+		const rtCost = toNumber(cc.round_trip_cost) ?? 0.0013;
+		const minNet = toNumber(cc.min_net_trade_pct) ?? (minCov - 1) * rtCost;
+		const enforced = cc.enforced !== false;
+		const verdict = paperVerdict(cc);
+		const top = Math.max(5, minCov * 2, (coverage ?? 0) * 1.15);
+		const avgText = avgTrade === null ? '' : ` (${fmtFraction(avgTrade, 2)} net/trade)`;
+		rows.push({
+			key: 'cost_coverage',
+			label: 'Gross cost coverage',
+			question: 'Does the average trade clear round-trip trading costs with margin?',
+			value: coverage === null ? '—' : `${numText(coverage, 2)}× costs${avgText}`,
+			bullet: coverage === null || minCov <= 0 ? null : { min: 0, max: top, value: Math.max(0, coverage), threshold: minCov, direction: 'ge' },
+			thresholdText: cc.enforced === null ? 'Policy unavailable' : minCov > 0 ? `≥ ${minCov.toFixed(1)}× costs (≥ ${fmtFraction(minNet, 2)} net/trade)` : 'No minimum multiple',
+			verdict,
+			tone: toneFor(verdict, false, false),
+			evidence: cc.enforced === null ? paperCheckDetail(cc) : `${coverage === null ? paperCheckDetail(cc) + ' · ' : ''}${fmtFraction(rtCost, 2, false)} reference round trip · ${enforced ? 'enforced at paper door' : 'advisory at paper door'}`,
+			weak: verdict === 'LOW',
+			stale: false,
+			resultId: cc.result_id ?? null,
+			testKey: null,
+		});
+	}
+
+	// Portfolio fit: peer return correlation + Markowitz marginal portfolio contribution.
+	if (evidence.gauntlet?.portfolio_fit) {
+		const pf = evidence.gauntlet.portfolio_fit;
+		const corr = toNumber(pf.max_peer_corr);
+		const limit = toNumber(pf.max_corr_limit) ?? 0.60;
+		const enforced = pf.enforced !== false;
+		const verdict = paperVerdict(pf);
+		const replacement = pf.min_replacement_sharpe_lift;
+		const peerTxt = pf.peer_id ? ` vs ${pf.peer_id}${pf.peer_asset ? ` (${pf.peer_asset})` : ''}` : '';
+		const liftTxt = pf.adds_portfolio_value === true ? ' · lifts portfolio Sharpe' : pf.adds_portfolio_value === false ? ' · below portfolio Sharpe hurdle' : '';
+		const ovTxt = pf.trade_overlap != null ? ` · ${(Number(pf.trade_overlap) * 100).toFixed(0)}% trade overlap` : '';
+		const ddTxt = pf.drawdown_corr != null ? ` · ${Number(pf.drawdown_corr).toFixed(2)} DD corr` : '';
+		rows.push({
+			key: 'portfolio_fit',
+			label: 'Portfolio fit',
+			question: 'Is this strategy genuinely distinct from your existing book and additive to portfolio Sharpe?',
+			value: corr === null ? '—' : `ρ ${corr.toFixed(2)}${peerTxt}`,
+			bullet: corr === null ? null : { min: 0, max: 1, value: Math.max(0, Math.min(1, corr)), threshold: limit, direction: 'le' },
+			thresholdText: pf.enforced === null ? 'Policy unavailable' : `< ${limit.toFixed(2)} peer corr${replacement != null ? ` (or ${replacement}× Sharpe for review)` : ''}`,
+			verdict,
+			tone: toneFor(verdict, false, false),
+			evidence: pf.enforced === null ? paperCheckDetail(pf) : `${peerCoverage(pf)}${pf.status === 'unavailable' || pf.status === 'error' ? ' · ' + paperCheckDetail(pf) : ''}${ovTxt}${ddTxt}${liftTxt} · ${enforced ? 'enforced at paper door' : 'advisory'}`,
+			weak: verdict === 'HIGH',
+			stale: false,
+			resultId: pf.result_id ?? null,
+			testKey: null,
+		});
+
+		const side = pf.side_expectancy;
+		if (side) {
+			const sideVerdict = paperVerdict(side);
+			const sideEnforced = side.enforced !== false;
+			const lRet = toNumber(side.long?.return_pct);
+			const sRet = toNumber(side.short?.return_pct);
+			const fmtLeg = (n: number | null | undefined, r: number | null) => `${n ?? '—'}t ${fmtFraction(r)}`;
+			rows.push({
+				key: 'side_expectancy',
+				label: 'Side balance',
+				question: 'Do both Long and Short legs pull their weight without a persistently losing side?',
+				value: side.bidirectional ? `L ${fmtLeg(side.long?.trades, lRet)} · S ${fmtLeg(side.short?.trades, sRet)}` : '—',
+				bullet: null,
+				thresholdText: side.enforced === null ? 'Policy unavailable' : 'no persistent losing leg (IS+OOS < 0 or ≥20t PF < 0.85)',
+				verdict: sideVerdict,
+				tone: toneFor(sideVerdict, false, false),
+				evidence: side.enforced === null ? paperCheckDetail(side) : `${sideVerdict === 'PASS' ? 'Both legs clear persistence floor' : paperCheckDetail(side)} · ${sideEnforced ? 'enforced at paper door' : 'advisory'}`,
+				weak: false,
+				stale: false,
+				resultId: side.result_id ?? null,
+				testKey: null,
+			});
+		}
+	}
+
 	// Regime split: share of scored regimes that made money.
 	{
 		const entry = tests.regime_split;
@@ -474,7 +558,8 @@ export function buildStressRows(evidence: ContainerEvidence, limits: StressLimit
 			bullet: null,
 			thresholdText: 'one shot per configuration',
 			verdict,
-			tone: verdict === 'PASS' ? 'ok' : verdict === 'FAIL' ? 'fail' : held?.state === 'review' ? 'caution' : 'idle',
+			tone: verdict === 'PASS' ? 'ok' : verdict === 'FAIL' ? 'fail'
+				: held?.state === 'review' || held?.state === 'configuration_hold' ? 'caution' : 'idle',
 			evidence: held?.start ? `${trades ?? '—'} trades · ${fmtDateUtc(held.start)} – ${fmtDateUtc(held.end)}` : held?.guidance ?? 'Refresh the held-back status.',
 			weak: false,
 			stale: false,
@@ -535,7 +620,9 @@ export function buildStressRows(evidence: ContainerEvidence, limits: StressLimit
 
 /** The short verdict label a stress row shows. */
 export function stressVerdictText(row: StressRow): string {
-	if (row.tone === 'idle') return row.verdict === 'NOT RUN' ? 'Not run' : row.verdict.charAt(0) + row.verdict.slice(1).toLowerCase();
+	if (row.verdict === 'REPLACE') return 'Review';
+	if (row.verdict === 'HIGH') return 'High';
+	if (row.tone === 'idle' || (row.verdict !== 'LOW' && !['PASS', 'PASS*', 'FAIL'].includes(row.verdict))) return row.verdict === 'NOT RUN' ? 'Not run' : row.verdict.charAt(0) + row.verdict.slice(1).toLowerCase();
 	if (row.tone === 'fail') return 'Fail';
 	if (row.tone === 'caution') return row.verdict === 'LOW' ? 'Low' : row.stale ? 'Pass · stale' : 'Pass · thin';
 	return row.verdict === 'PASS*' ? 'Pass*' : 'Pass';

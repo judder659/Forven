@@ -1,19 +1,24 @@
 <script lang="ts">
+	import type { DataJob } from '$lib/api/dataManagerTypes';
 	import { providerLabel } from '$lib/utils/agentsHub/agents';
 
 	export let tradingMode: 'paper' | 'hyperliquid' = 'paper';
 	export let hyperliquidConfigured = false;
-	export let hyperliquidTestnet = true;
+	export let hyperliquidTestnet: boolean | null = true;
 	export let connectedProviderIds: string[] = [];
 	export let datasetCount = 0;
-	export let activeDownloadJobs = 0;
-	export let starterDataStarted = false;
+	export let starterJobs: DataJob[] = [];
+	export let starterStatusUnavailable = false;
 	export let finishing = false;
 	export let onJumpToStep: (index: number) => void;
 	export let onLaunchRoute: (href: string) => void;
 
 	$: aiReady = connectedProviderIds.length > 0;
-	$: dataReady = datasetCount > 0 && activeDownloadJobs === 0;
+	$: queued = starterJobs.filter(job => job.status === 'queued').length;
+	$: running = starterJobs.filter(job => job.status === 'running').length;
+	$: completed = starterJobs.filter(job => job.status === 'succeeded').length;
+	$: stopped = starterJobs.length - queued - running - completed;
+	$: dataReady = starterJobs.length ? !starterStatusUnavailable && completed === starterJobs.length : datasetCount > 0;
 
 	$: connectedNames = connectedProviderIds.map((id) => providerLabel(id)).join(', ');
 
@@ -25,8 +30,8 @@
 			description: 'Try a built-in strategy with local or bundled BTC history. No AI provider or exchange account required.',
 		},
 		...(!dataReady ? [{
-			href: activeDownloadJobs || starterDataStarted ? '/data/jobs' : '/data/setup',
-			title: activeDownloadJobs || starterDataStarted ? 'Check download progress' : 'Set up market data',
+			href: starterJobs.length ? '/data/jobs' : '/data/setup',
+			title: starterJobs.length ? 'Check download progress' : 'Set up market data',
 			badge: 'More markets',
 			description: 'Choose a market data preset or check your active downloads.',
 		}] : []),
@@ -79,7 +84,9 @@
 					<div class="min-w-0">
 						<p class="text-[12.5px] font-medium text-sc-ink">Trading mode</p>
 						<p class="text-xs leading-relaxed text-sc-ink2">
-							{#if hyperliquidConfigured}
+							{#if hyperliquidTestnet === null}
+								<strong class="text-amber-300">Network not confirmed. Check Settings → Exchange.</strong>
+							{:else if hyperliquidConfigured}
 								{tradingMode === 'paper' ? 'Paper guide · saved network unchanged' : 'Hyperliquid credentials saved'}
 								<strong class={hyperliquidTestnet ? 'text-emerald-400' : 'text-red-400'}>
 									{hyperliquidTestnet ? 'Testnet · simulated orders' : 'Mainnet · real funds'}
@@ -138,12 +145,14 @@
 					<div class="min-w-0">
 						<p class="text-[12.5px] font-medium text-sc-ink">Market data</p>
 						<p class="text-[11.5px] text-sc-ink3 break-words">
-							{#if activeDownloadJobs > 0}
-								Starter download running in background ({activeDownloadJobs} active)
+							{#if starterJobs.length}
+								{starterStatusUnavailable ? 'Last known starter downloads' : 'Starter downloads'} · {completed} of {starterJobs.length} complete
+								{#if queued} · {queued} queued{/if}
+								{#if running} · {running} running{/if}
+								{#if stopped}<span class="text-amber-300"> · {stopped} failed or stopped</span>{/if}
+								{#if dataReady} · Check coverage for your test.{/if}
 							{:else if datasetCount > 0}
 								{datasetCount} local price series stored. Check coverage for your test.
-							{:else if starterDataStarted}
-								Starter download queued in background
 							{:else}
 								Bundled example available
 							{/if}

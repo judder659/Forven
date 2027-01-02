@@ -1,109 +1,80 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
+	import { getBrainDecision, type BrainDecisionDetail, type BrainDecisionLinkedTask } from '$lib/api/brain';
 	import { taskDisplayId, taskHref } from '$lib/utils/navigationLinks';
 	import { dialogFocus } from '$lib/utils/dialogFocus';
-	import {
-		getBrainDecision,
-		type BrainDecisionDetail,
-		type BrainDecisionLinkedTask
-	} from '$lib/api/brain';
+	import { parseUtc } from '$lib/utils/forge/time';
+	import { label, runStatusLabel } from '../agents/missions/display';
+	import AgentAvatar from '../agents/AgentAvatar.svelte';
+	import AgentIcon from '../agents/AgentIcon.svelte';
+	import { agentLabel } from '../tasks/taskSummary';
+	import BrainResearchQuestions from './BrainResearchQuestions.svelte';
+	import { decisionEvidence } from './decisionEvidence';
 
 	export let decisionId: number;
 	export let onClose: () => void;
+	export let returnTo: string | undefined = undefined;
 
 	let detail: BrainDecisionDetail | null = null;
 	let loading = true;
 	let error = '';
-	let decisionExpanded = false;
-	let rawActionExpanded = false;
+	let expanded = false;
 	let copied = false;
 	let copyFailed = false;
 	let requestRevision = 0;
 	let copyTimer: ReturnType<typeof setTimeout> | null = null;
+	let summary: HTMLElement;
+	let tasks: HTMLElement;
+	let actions: HTMLElement;
+	let record: HTMLElement;
 
-	interface ParsedToolCall {
-		name: string;
-		summary: string;
+	function linkedResearchId(row: BrainDecisionDetail | null, id: number): string | null {
+		if (row?.id !== id || !row.decision || typeof row.decision !== 'object') return null;
+		const key = (row.decision as Record<string, unknown>).decision_id;
+		return typeof key === 'string' && /^[a-f0-9]{32}$/.test(key) && row.cycle_id === 'research-' + key ? key : null;
 	}
 
-	function parseActionSummary(raw: string | null | undefined): {
-		toolCalls: ParsedToolCall[];
-		note: string | null;
-	} {
-		if (!raw) return { toolCalls: [], note: null };
-		try {
-			const parsed = JSON.parse(raw) as Record<string, unknown>;
-			if (parsed && typeof parsed === 'object') {
-				const calls: ParsedToolCall[] = [];
-				if (Array.isArray(parsed.tool_calls)) {
-					for (const item of parsed.tool_calls) {
-						if (typeof item === 'string') {
-							calls.push({ name: item, summary: '' });
-						} else if (item && typeof item === 'object') {
-							const obj = item as Record<string, unknown>;
-							const name = String(obj.name ?? obj.tool ?? obj.function ?? 'tool_call');
-							const args = obj.arguments ?? obj.args ?? obj.input;
-							let summary = '';
-							if (typeof args === 'string') summary = args;
-							else if (args && typeof args === 'object') summary = JSON.stringify(args);
-							if (summary.length > 140) summary = `${summary.slice(0, 140)}…`;
-							calls.push({ name, summary });
-						}
-					}
-				}
-				const note =
-					typeof parsed.summary === 'string'
-						? parsed.summary
-						: typeof parsed.message === 'string'
-							? parsed.message
-							: null;
-				return { toolCalls: calls, note };
-			}
-		} catch {
-			return { toolCalls: [], note: raw };
-		}
-		return { toolCalls: [], note: null };
+	function decisionFields(decision: unknown) {
+		const row = decision && typeof decision === 'object' ? decision as Record<string, unknown> : {};
+		const text = (key: string) => typeof row[key] === 'string' ? row[key].trim() : '';
+		return {
+			reason: text('reasoning') || text('rationale') || text('summary'),
+			source: text('source'),
+			action: text('action_type') || text('decision'),
+			observations: Array.isArray(row.observations) ? row.observations.filter((item): item is string => typeof item === 'string') : []
+		};
 	}
 
-	function parseDecisionReasoning(decision: unknown): {
-		actionType: string | null;
-		reasoning: string | null;
-	} {
-		if (!decision || typeof decision !== 'object') {
-			return { actionType: null, reasoning: null };
-		}
-		const obj = decision as Record<string, unknown>;
-		const actionType = typeof obj.action_type === 'string' ? obj.action_type : null;
-		const reasoning =
-			typeof obj.reasoning === 'string'
-				? obj.reasoning
-				: typeof obj.rationale === 'string'
-					? obj.rationale
-					: typeof obj.summary === 'string'
-						? obj.summary
-						: null;
-		return { actionType, reasoning };
+	// A partial subtotal should never read as the cost of the whole cycle.
+	function linkedCost(rows: BrainDecisionLinkedTask[]): string {
+		const priced = rows.filter(t => t.cost_usd != null);
+		if (!priced.length) return '';
+		const known = priced.reduce((sum, task) => sum + (task.cost_usd ?? 0), 0);
+		return '$' + known.toFixed(4) + (priced.length === rows.length ? ' recorded' : ' across ' + priced.length + ' priced');
 	}
 
-	function totalLinkedCost(tasks: BrainDecisionLinkedTask[]): number {
-		return tasks.reduce((acc, t) => acc + (typeof t.cost_usd === 'number' ? t.cost_usd : 0), 0);
+	function formatTimestamp(value: string | null | undefined): string {
+		const ts = parseUtc(value);
+		return ts === null ? '—' : new Date(ts).toLocaleString();
 	}
 
-	function deepLink(id: number): string {
-		const url = new URL(window.location.href);
-		url.searchParams.set('tab', 'decisions');
-		url.searchParams.set('d_id', String(id));
-		return url.toString();
+	function jump(section: HTMLElement) {
+		section.focus({ preventScroll: true });
+		section.scrollIntoView?.({ block: 'start' });
 	}
 
 	async function copyLink() {
-		const link = deepLink(decisionId);
+		const request = requestRevision;
+		const url = new URL(window.location.href);
+		url.searchParams.set('tab', 'decisions');
+		url.searchParams.set('d_id', String(decisionId));
 		copyFailed = false;
 		try {
-			await navigator.clipboard.writeText(link);
+			await navigator.clipboard.writeText(url.toString());
 		} catch {
+			if (request !== requestRevision) return;
 			const ta = document.createElement('textarea');
-			ta.value = link;
+			ta.value = url.toString();
 			ta.style.position = 'fixed';
 			ta.style.opacity = '0';
 			document.body.appendChild(ta);
@@ -115,61 +86,45 @@
 			}
 			document.body.removeChild(ta);
 		}
+		if (request !== requestRevision) return;
 		copied = !copyFailed;
 		if (copyTimer) clearTimeout(copyTimer);
-		copyTimer = setTimeout(() => {
-			copied = false;
-		}, 2000);
+		copyTimer = setTimeout(() => { copied = false; }, 2000);
 	}
 
 	async function load(id: number) {
 		const request = ++requestRevision;
 		loading = true;
+		detail = null;
 		error = '';
-		decisionExpanded = false;
-		rawActionExpanded = false;
+		expanded = copied = copyFailed = false;
 		try {
 			const updated = await getBrainDecision(id);
-			if (request === requestRevision) detail = updated;
+			if (request !== requestRevision) return;
+			if (updated?.id !== id || !Array.isArray(updated.linked_tasks)) throw new Error('Decision record unavailable.');
+			detail = updated;
 		} catch (e) {
 			if (request !== requestRevision) return;
 			error = e instanceof Error ? e.message : String(e);
-			detail = null;
 		} finally {
 			if (request === requestRevision) loading = false;
 		}
 	}
-
-	function formatTimestamp(value: string | null | undefined): string {
-		if (!value) return '—';
-		const dt = new Date(value);
-		return Number.isNaN(dt.getTime()) ? value : dt.toLocaleString();
-	}
-
-	function strategyLink(task: BrainDecisionLinkedTask): string | null {
-		return task.strategy_id ? `/lab/strategy/${encodeURIComponent(task.strategy_id)}` : null;
-	}
-
-	const SECTION_TITLE = 'm-0 mb-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3';
-	const BLOCK =
-		'm-0 max-h-[360px] overflow-y-auto whitespace-pre-wrap break-words rounded-md border border-sc-line bg-sc-panel p-2.5 font-plex-mono text-[12px] leading-relaxed text-sc-ink';
-	const CHIP =
-		'rounded border border-sc-line2 bg-sc-raise px-1.5 py-px font-plex-cond text-[10.5px] font-medium uppercase tracking-[0.06em] text-sc-ink2';
-	const DT = 'font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] text-sc-ink3';
 
 	function handleEsc(e: KeyboardEvent) {
 		if (e.key === 'Escape') onClose();
 	}
 
 	$: void load(decisionId);
-	$: parsedAction = parseActionSummary(detail?.action_taken);
-	$: parsedDecision = parseDecisionReasoning(detail?.decision);
-	$: linkedCost = detail ? totalLinkedCost(detail.linked_tasks) : 0;
+	$: researchId = linkedResearchId(detail, decisionId);
+	$: evidence = decisionEvidence(detail?.action_taken);
+	$: decision = decisionFields(detail?.decision);
+	$: context = detail?.situation_summary?.trim() ?? '';
+	$: lead = evidence.response || decision.reason || context;
+	$: outcome = detail?.outcome_display || detail?.outcome_observed || 'pending';
+	$: cost = linkedCost(detail?.linked_tasks ?? []);
 
-	onMount(() => {
-		document.addEventListener('keydown', handleEsc);
-	});
-
+	onMount(() => { document.addEventListener('keydown', handleEsc); });
 	onDestroy(() => {
 		requestRevision += 1;
 		document.removeEventListener('keydown', handleEsc);
@@ -179,179 +134,218 @@
 
 <button type="button" class="fixed inset-0 z-[1000] cursor-pointer border-0 bg-black/70 p-0" on:click={onClose} aria-label="Close drawer"></button>
 
-<div
-	use:dialogFocus
-	class="fixed right-0 top-0 z-[1001] flex h-dvh w-full flex-col border-sc-line bg-sc-bg shadow-2xl sm:max-w-[640px] sm:border-l"
-	role="dialog"
-	aria-modal="true"
-	aria-label="Decision detail"
-	tabindex="-1"
->
-	<header class="flex items-start justify-between gap-4 border-b border-sc-line bg-sc-panel px-5 py-4">
-		<div class="min-w-0">
-			<span class="block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Decision</span>
-			<h2 class="m-0 font-plex-mono text-[18px] font-semibold text-sc-ink">
-				{detail?.cycle_id ? `${detail.cycle_id} (#${decisionId})` : `#${decisionId}`}
-			</h2>
-		</div>
-		<div class="flex shrink-0 items-center gap-1.5">
-			<button
-				type="button"
-				class="whitespace-nowrap rounded-md border border-sc-line2 px-2.5 py-1 text-[12px] text-sc-ink2 transition-colors hover:border-sc-ink hover:text-sc-ink"
-				on:click={copyLink}
-				title="Copy a shareable link to this decision"
-			>
+<div use:dialogFocus class="drawer" role="dialog" aria-modal="true" aria-label="Decision detail" tabindex="-1">
+	<header>
+		<div class="row">
+			<AgentAvatar id="brain" size={34} />
+			<h2>{researchId ? 'Research' : 'Decision'} #{decisionId}</h2>
+			<button class="copy" type="button" on:click={copyLink} title="Copy a shareable link to this decision">
 				{copied ? 'Copied' : 'Copy link'}
 			</button>
-			<button
-				type="button"
-				class="rounded-md border border-sc-line2 px-2 py-1 text-[12px] leading-none text-sc-ink2 transition-colors hover:border-sc-ink hover:text-sc-ink"
-				on:click={onClose}
-				aria-label="Close">×</button
-			>
+			<button type="button" on:click={onClose} aria-label="Close"><AgentIcon name="close" /></button>
 		</div>
+		{#if copyFailed}
+			<p role="alert">Clipboard unavailable. Copy the link from the address bar.</p>
+		{/if}
+		{#if detail}
+			<nav aria-label="Decision sections">
+				<button type="button" on:click={() => jump(summary)}>Summary</button>
+				{#if detail.linked_tasks.length}
+					<button type="button" on:click={() => jump(tasks)}>Tasks <span>{detail.linked_tasks.length}</span></button>
+				{/if}
+				{#if evidence.actions.length}
+					<button type="button" on:click={() => jump(actions)}>{evidence.toolCalls ? 'Tools' : 'Actions'} <span>{evidence.actions.length}</span></button>
+				{/if}
+				<button type="button" on:click={() => jump(record)}>Record</button>
+			</nav>
+		{/if}
 	</header>
 
-	{#if copyFailed}
-		<p role="alert" class="m-0 border-b border-sc-line px-5 py-2 text-xs text-sc-ink">Clipboard unavailable. Copy the link from the address bar.</p>
-	{/if}
-	<div class="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-5 py-4 [overflow-wrap:anywhere]">
+	<div class="body">
 		{#if loading}
-			<div class="text-[13px] text-sc-ink3">Loading…</div>
+			<p role="status">Loading decision…</p>
 		{:else if error}
-			<div class="rounded-md border border-[#e5574f]/40 bg-[#e5574f]/10 px-3 py-2 text-[12.5px] text-[#f2956f]" role="alert">
-				<strong class="font-medium">Failed to load decision:</strong>
-				{error}
-				<button type="button" class="ml-2 underline" on:click={() => void load(decisionId)}>Retry</button>
-			</div>
+			<p role="alert">Failed to load decision. {error} <button type="button" on:click={() => void load(decisionId)}>Retry</button></p>
 		{:else if detail}
-			<dl class="m-0 grid grid-cols-1 gap-x-4 gap-y-1.5 rounded-md border border-sc-line bg-sc-panel px-3.5 py-3 text-[13px] sm:grid-cols-[120px_minmax(0,1fr)]">
-				<dt class={DT}>Cycle</dt>
-				<dd class="m-0 break-all font-plex-mono text-[12.5px] text-sc-ink">{detail.cycle_id ?? '—'}</dd>
-				<dt class={DT}>Created</dt>
-				<dd class="m-0 text-sc-ink">{formatTimestamp(detail.created_at)}</dd>
-				<dt class={DT}>Outcome</dt>
-				<dd class="m-0 text-sc-ink">{(detail.outcome_display ?? detail.outcome_observed ?? 'pending').replace('_', ' ')}{detail.outcome_at ? ` @ ${formatTimestamp(detail.outcome_at)}` : ''}</dd>
-				{#if parsedDecision.actionType}
-					<dt class={DT}>Action type</dt>
-					<dd class="m-0 font-plex-mono text-[12.5px] text-sc-ink">{parsedDecision.actionType}</dd>
-				{/if}
-				{#if linkedCost > 0}
-					<dt class={DT}>Linked cost</dt>
-					<dd class="m-0 font-plex-mono text-[12.5px] text-sc-ink">${linkedCost.toFixed(4)}</dd>
-				{/if}
-				<dt class={DT}>Prompt hash</dt>
-				<dd class="m-0 break-all font-plex-mono text-[12px] text-sc-ink3">{detail.prompt_hash ?? '—'}</dd>
-			</dl>
-
-			{#if parsedDecision.reasoning}
-				<section>
-					<h3 class={SECTION_TITLE}>Reasoning</h3>
-					<p class="m-0 whitespace-pre-wrap break-words rounded-md border border-sc-line bg-sc-panel p-3 text-[13px] leading-relaxed text-sc-ink">
-						{parsedDecision.reasoning}
-					</p>
-				</section>
-			{/if}
-
-			{#if parsedAction.toolCalls.length > 0 || parsedAction.note}
-				<section>
-					<h3 class={SECTION_TITLE}>
-						Actions taken ({parsedAction.toolCalls.length} {parsedAction.toolCalls.length === 1 ? 'tool call' : 'tool calls'})
-					</h3>
-					{#if parsedAction.note}
-						<p class="m-0 mb-2 whitespace-pre-wrap break-words rounded-md border border-sc-line bg-sc-panel p-2.5 text-[12.5px] leading-relaxed text-sc-ink2">
-							{parsedAction.note}
-						</p>
-					{/if}
-					{#if parsedAction.toolCalls.length > 0}
-						<ul class="m-0 flex list-none flex-col gap-1.5 p-0">
-							{#each parsedAction.toolCalls as call, idx (idx)}
-								<li class="rounded-md border border-sc-line bg-sc-panel px-3 py-2 text-[12px]">
-									<span class="font-plex-mono font-medium text-sc-ink">{call.name}</span>
-									{#if call.summary}
-										<div class="mt-0.5 break-all font-plex-mono text-[11.5px] text-sc-ink3">{call.summary}</div>
-									{/if}
-								</li>
-							{/each}
-						</ul>
-					{/if}
-				</section>
-			{/if}
-
-			<section>
-				<h3 class={SECTION_TITLE}>Situation</h3>
-				<pre class={BLOCK}>{detail.situation_summary ?? ''}</pre>
-			</section>
-
-			<section>
-				<h3 class={SECTION_TITLE}>Linked tasks ({detail.linked_tasks.length})</h3>
-				{#if detail.linked_tasks.length === 0}
-					<p class="m-0 text-[12.5px] text-sc-ink3">This decision did not start any tasks.</p>
-				{:else}
-					<ul class="m-0 flex list-none flex-col gap-2 p-0">
-						{#each detail.linked_tasks as task (task.id)}
-							<li class="rounded-md border border-sc-line bg-sc-panel px-3 py-2">
-								<div class="mb-1.5 flex flex-wrap items-center gap-2">
-									<a class="font-plex-mono text-[12px] text-sc-ink2 transition-colors hover:text-sc-ink hover:underline" href={taskHref(task, `/brain?tab=decisions&d_id=${decisionId}`)}>{task.display_id || taskDisplayId(task.id)}</a>
-									<span class={CHIP}>{task.type ?? '—'}</span>
-									<span class={CHIP}>{task.status ?? '—'}</span>
-									{#if task.strategy_id}
-										<a class="font-plex-mono text-[12px] text-sc-ink transition-colors hover:underline sm:ml-auto" href={strategyLink(task)}>
-											{task.strategy_id}
-										</a>
-									{/if}
-								</div>
-								<div class="flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] text-sc-ink2">
-									<span class="text-sc-ink">{task.title ?? ''}</span>
-									{#if task.cost_usd != null}
-										<span class="font-plex-mono">${task.cost_usd.toFixed(4)}</span>
-									{/if}
-									{#if task.provider}
-										<span class="font-plex-mono">{task.provider}:{task.model_id ?? '—'}</span>
-									{/if}
-									<span class="text-sc-ink3">{formatTimestamp(task.created_at)}</span>
-								</div>
-							</li>
-						{/each}
-					</ul>
-				{/if}
-			</section>
-
-			<section class="border-t border-sc-line pt-3">
-				<div class="flex flex-col gap-3">
-					<div>
-						<h3 class={SECTION_TITLE}>
-							<button
-								type="button"
-								class="cursor-pointer border-0 bg-transparent p-0 font-[inherit] uppercase tracking-[inherit] text-sc-ink3 transition-colors hover:text-sc-ink"
-								on:click={() => (decisionExpanded = !decisionExpanded)}
-							>
-								Raw Decision JSON {decisionExpanded ? '▾' : '▸'}
-							</button>
-						</h3>
-						{#if decisionExpanded}
-							<pre class={BLOCK}>{JSON.stringify(detail.decision, null, 2)}</pre>
-						{/if}
-					</div>
-
-					{#if detail.action_taken}
-						<div>
-							<h3 class={SECTION_TITLE}>
-								<button
-									type="button"
-									class="cursor-pointer border-0 bg-transparent p-0 font-[inherit] uppercase tracking-[inherit] text-sc-ink3 transition-colors hover:text-sc-ink"
-									on:click={() => (rawActionExpanded = !rawActionExpanded)}
-								>
-									Raw Action Payload {rawActionExpanded ? '▾' : '▸'}
-								</button>
-							</h3>
-							{#if rawActionExpanded}
-								<pre class={BLOCK}>{detail.action_taken}</pre>
-							{/if}
-						</div>
-					{/if}
+			<section class="card" bind:this={summary} aria-label="Decision summary" tabindex="-1">
+				<div class="row">
+					<h3>{researchId ? 'Research question' : evidence.response ? 'Brain response' : decision.reason ? 'Reasoning' : 'Situation'}</h3>
+					{#if !researchId}<span class="badge" data-status={outcome}>{label(outcome)}</span>{/if}
 				</div>
+				<div class="meta">
+					{#if decision.source}<span>{label(decision.source)}</span>{/if}
+					{#if decision.action}<span>{label(decision.action)}</span>{/if}
+					<time>{formatTimestamp(detail.created_at)}</time>
+				</div>
+				{#if lead}
+					<p class="lead">{!expanded && lead.length > 650 ? lead.slice(0, 650) + '…' : lead}</p>
+					{#if lead.length > 650}
+						<button type="button" aria-expanded={expanded} on:click={() => expanded = !expanded}>{expanded ? 'Show less' : 'Read more'}</button>
+					{/if}
+				{:else}
+					<p>No summary recorded for this decision.</p>
+				{/if}
+				{#if context && context !== lead}
+					<details>
+						<summary>What prompted this cycle?</summary>
+						<p>{context}</p>
+					</details>
+				{/if}
+				{#if decision.reason && decision.reason !== lead}
+					<details><summary>Reasoning</summary><p>{decision.reason}</p></details>
+				{/if}
+				{#if decision.observations.length}
+					<details>
+						<summary>Observations ({decision.observations.length})</summary>
+						{#each decision.observations as observation}<p>{observation}</p>{/each}
+					</details>
+				{/if}
+			</section>
+
+			{#if researchId}
+				{#key researchId}
+					<BrainResearchQuestions {researchId} brainId={decisionId} initialStatus={detail.outcome_display} />
+				{/key}
+			{/if}
+
+			{#if detail.linked_tasks.length}
+				<section class="card" bind:this={tasks} aria-label="Linked tasks" tabindex="-1">
+					<div class="row">
+						<h3>Linked tasks <span>{detail.linked_tasks.length}</span></h3>
+						{#if cost}<span class="cost">{cost}</span>{/if}
+					</div>
+					{#each detail.linked_tasks as task (task.id)}
+						{@const id = task.display_id || taskDisplayId(task.id)}
+						<div class="task">
+							<AgentAvatar id={task.agent_id || ''} size={32} />
+							<div class="min-w-0">
+								<div class="row">
+									<a href={taskHref(task, returnTo ?? `/brain?tab=decisions&d_id=${decisionId}`)} aria-label={id} title={task.title || id}>
+										<strong>{task.title || (task.type && label(task.type)) || id}</strong>
+										<span>{id}</span>
+									</a>
+									{#if task.status}<span class="badge" data-status={task.status}>{label(runStatusLabel(task.status))}</span>{/if}
+								</div>
+								<div class="meta">
+									<span>{agentLabel(task.agent_id)}</span>
+									{#if task.type}<span>{label(task.type)}</span>{/if}
+									{#if task.strategy_id}<a href={'/lab/strategy/' + encodeURIComponent(task.strategy_id)}>{task.strategy_id}</a>{/if}
+								</div>
+								<details class="run">
+									<summary>Run details</summary>
+									<dl>
+										<dt>Created</dt><dd>{formatTimestamp(task.created_at)}</dd>
+										{#if task.completed_at}<dt>Completed</dt><dd>{formatTimestamp(task.completed_at)}</dd>{/if}
+										{#if task.provider || task.model_id}<dt>Model</dt><dd>{[task.provider, task.model_id].filter(Boolean).join(' · ')}</dd>{/if}
+										<dt>Cost</dt><dd>{task.cost_usd == null ? 'Unavailable' : '$' + task.cost_usd.toFixed(4)}</dd>
+									</dl>
+								</details>
+							</div>
+						</div>
+					{/each}
+				</section>
+			{:else}
+				<p class="empty">{researchId ? 'No direct Brain tasks. Check the research record for mission work.' : 'No tasks linked to this decision.'}</p>
+			{/if}
+
+			{#if evidence.actions.length}
+				<section class="card" bind:this={actions} aria-label="Actions taken" tabindex="-1">
+					<h3>{evidence.toolCalls ? 'Tool calls' : 'Actions taken'} <span>{evidence.actions.length}</span></h3>
+					{#each evidence.actions as action, i}
+						<details class="action">
+							<summary>
+								<span class="step">#{i + 1}</span> {action.name}
+								{#if action.summary}<span class="preview">{action.summary}</span>{/if}
+							</summary>
+							<pre>{action.details || action.name}</pre>
+						</details>
+					{/each}
+				</section>
+			{/if}
+
+			<section class="card" bind:this={record} aria-label="Decision record" tabindex="-1">
+				<h3>Decision record</h3>
+				<dl>
+					<dt>Cycle</dt><dd>{detail.cycle_id || '—'}</dd>
+					{#if detail.outcome_at}<dt>Outcome at</dt><dd>{formatTimestamp(detail.outcome_at)}</dd>{/if}
+					{#if detail.prompt_hash}<dt>Prompt hash</dt><dd class="font-mono">{detail.prompt_hash}</dd>{/if}
+				</dl>
+				<details>
+					<summary>Raw Decision JSON</summary>
+					<pre>{detail.decision == null ? detail.decision_json || 'null' : JSON.stringify(detail.decision, null, 2)}</pre>
+				</details>
+				{#if detail.action_taken}
+					<details>
+						<summary>Raw Action Payload{detail.action_taken.endsWith('…[truncated]') ? ' · Truncated' : ''}</summary>
+						<pre>{detail.action_taken}</pre>
+					</details>
+				{/if}
 			</section>
 		{/if}
 	</div>
 </div>
+
+<style>
+	.drawer {
+		position: fixed;
+		inset: 0 0 0 auto;
+		z-index: 1001;
+		width: min(100%, 690px);
+		height: 100dvh;
+		display: flex;
+		flex-direction: column;
+		background: #0b111b;
+		border-left: 1px solid #253146;
+		color: #a4b5cc;
+		box-shadow: -18px 0 72px #0005;
+		font-size: 13px;
+		line-height: 1.55;
+		font-variant-numeric: tabular-nums;
+		overflow-wrap: anywhere;
+		--pad: clamp(12px, 3vw, 20px);
+	}
+	header { padding: 16px var(--pad); border-bottom: 1px solid #253146; background: #101824; }
+	.row, nav, .meta { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+	h2, h3, strong { margin: 0; font-size: 16px; color: #e9f1fe; font-weight: 600; }
+	h2 { flex: 1; min-width: 72px; font-size: 18px; letter-spacing: -.015em; }
+	strong { font-size: 14px; font-weight: 500; }
+	a, button, summary { cursor: pointer; color: #8dbfff; }
+	a:hover, button:hover, summary:hover, a:hover strong { color: #c5dfff; }
+	header .row button { display: flex; align-items: center; padding: 0 9px; height: 34px; color: #d1def1; border: 1px solid #2c3e58; border-radius: 8px; }
+	header .row button:hover { background: #1b2b42; }
+	nav { margin: 10px 0 -8px; gap: 6px 20px; }
+	nav button { padding: 5px 0; }
+	h3 span, nav span, .step { font-size: 11px; font-weight: 500; padding: 2px 6px; margin-left: 3px; border-radius: 5px; color: #b0c5e2; background: #1c2a40; }
+	.body { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--pad); scroll-padding-top: var(--pad); }
+	.body > :global(* + *) { margin-top: 14px; }
+	.card { border-radius: 14px; background: #101824; border: 1px solid #253146; padding: var(--pad); }
+	.card:first-child { background: linear-gradient(135deg, #142135, #101824 72%); }
+	.meta { gap: 3px 12px; margin-top: 4px; font-size: 12px; }
+	.lead, details p { white-space: pre-wrap; margin-top: 12px; font-size: 14px; line-height: 1.65; color: #dbe7f9; }
+	.lead + button, [role=alert] { margin-top: 8px; }
+	.badge { color: #9dc9ff; padding: 2px 8px; border-radius: 6px; background: color-mix(in srgb, currentColor 10%, transparent); font-size: 12px; }
+	.badge:is([data-status=success],[data-status=done],[data-status=reviewed]) { color: #6be2bd; }
+	.badge:is([data-status=failed],[data-status=failure],[data-status=timed_out]) { color: #ffa5a9; }
+	.badge:is([data-status=blocked],[data-status=mixed]) { color: #ffd090; }
+	details, .task { border-top: 1px solid #253146; margin-top: 12px; padding-top: 12px; }
+	.task { display: grid; grid-template-columns: auto minmax(0,1fr); gap: 10px; }
+	.task .row { justify-content: space-between; }
+	.task a span { margin-left: 4px; font-size: 12px; }
+	.cost, .run { font-size: 12px; }
+	.cost { margin-left: auto; }
+	.run { margin-top: 5px; border: 0; padding: 0; }
+	.empty { padding: 0 4px; }
+	dl { display: grid; gap: 7px 12px; grid-template-columns: auto minmax(0, 1fr); margin-top: 10px; }
+	dd { color: #d5e3f7; }
+	.action summary { color: #e2edff; font-size: 14px; }
+	.step { margin: 0 5px 0 0; }
+	.preview { display: block; margin: 4px 0 0 18px; font-size: 13px; color: #a4b5cc; }
+	pre { margin-top: 10px; white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: 45vh; background: #0a111d; padding: 12px; border-radius: 8px; font-size: 12px; color: #d9e6fa; }
+	@media (max-width: 460px) {
+		nav { gap: 2px 12px; font-size: 12px; }
+		nav span { display: none; }
+		h2 { font-size: 16px; }
+		.task { gap: 8px; --agent-avatar-size: 26px; }
+		.row { gap: 6px; }
+	}
+</style>

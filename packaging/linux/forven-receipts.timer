@@ -1,0 +1,11 @@
+[Unit]
+Description=Capture Forven exchange receipts every ten minutes
+
+[Timer]
+OnCalendar=*:02/10
+OnActiveSec=1min
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

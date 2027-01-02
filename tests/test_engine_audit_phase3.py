@@ -8,6 +8,8 @@ FREEZE-3: an alive-but-FROZEN daemon (ticks hours old, process still alive) is n
 import json
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from forven.health_monitor import State, check_scanner_execution, check_daemon_liveness
 
 
@@ -41,19 +43,20 @@ def test_scanner_execution_fresh_is_green(forven_db):
     assert check_scanner_execution().state == State.GREEN
 
 
-def test_scanner_execution_fresh_but_last_pass_timed_out_is_amber(forven_db, monkeypatch):
+@pytest.mark.parametrize("last_status", ["error", "failed", "timeout", " ERROR "])
+def test_scanner_execution_fresh_but_last_pass_timed_out_is_amber(forven_db, monkeypatch, last_status):
     from forven import scheduler
     from forven.db import kv_set
     kv_set("scanner_state", {"execution_allowed": True, "open_positions": 1,
                              "last_execution_scan": _iso_ago(30)})
     job = {"id": "forven-scanner-hourly", "schedule_type": "interval", "schedule_expr": "300000",
-           "last_status": "error", "last_error": "Job execution timed out"}
+           "last_status": last_status, "last_error": "Job execution timed out"}
     monkeypatch.setattr(scheduler, "get_enabled_jobs", lambda: [job])
     status = check_scanner_execution()
     assert status.state == State.AMBER
     assert "Job execution timed out" in status.message
 
-    job["last_status"] = "ok"
+    job["last_status"] = " OK "
     assert check_scanner_execution().state == State.GREEN
 
 

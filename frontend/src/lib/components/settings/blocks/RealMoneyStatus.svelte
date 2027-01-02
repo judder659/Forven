@@ -2,16 +2,15 @@
 	// Read-only answer to "can this install trade real money right now?". Real
 	// money needs both a mainnet network and the mainnet switch on this computer
 	// (FORVEN_ALLOW_MAINNET); the old Trading mode field decides neither alone.
-	import { effectiveRiskReport } from '$lib/settings/effective';
+	import { effectiveMainnet, effectiveRiskReport } from '$lib/settings/effective';
 
 	export let settings: Record<string, unknown>;
 
 	$: report = effectiveRiskReport(settings);
-	$: onMainnet =
-		typeof report?.on_mainnet === 'boolean' ? report.on_mainnet : settings?.hyperliquid_testnet === false;
+	$: onMainnet = effectiveMainnet(settings) ?? null;
 	$: armed = Boolean(settings?.mainnet_armed);
 	$: lockedCount = Object.keys(report?.locked ?? {}).length;
-	$: state = onMainnet ? (armed ? 'live' : 'refused') : 'testnet';
+	$: state = onMainnet === null ? 'unknown' : onMainnet ? (armed ? 'live' : 'refused') : 'testnet';
 </script>
 
 <div class="space-y-3 pb-3" data-testid="real-money-status">
@@ -19,9 +18,11 @@
 		<div class="bg-sc-panel px-4 py-3">
 			<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Network</div>
 			<div class="mt-1 text-lg font-bold" class:text-red-400={onMainnet} class:text-sc-ink={!onMainnet} data-testid="real-money-network">
-				{onMainnet ? 'Mainnet' : 'Testnet'}
+				{onMainnet === null ? 'Unknown' : onMainnet ? 'Mainnet' : 'Testnet'}
 			</div>
-			<div class="mt-1 text-xs text-sc-ink3">Set by Use testnet under Exchange.</div>
+			{#if onMainnet !== null}
+				<div class="mt-1 text-xs text-sc-ink3">Resolved from the active wallet configuration.</div>
+			{/if}
 		</div>
 		<div class="bg-sc-panel px-4 py-3">
 			<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Mainnet switch</div>
@@ -37,7 +38,9 @@
 		</a>
 	</div>
 	<p class="text-sm" class:text-red-300={state === 'live'} class:text-sc-ink2={state !== 'live'} data-testid="real-money-verdict">
-		{#if state === 'live'}
+		{#if state === 'unknown'}
+			Network not confirmed. Check the wallet settings or launch environment.
+		{:else if state === 'live'}
 			Live strategies trade real money on Hyperliquid mainnet.
 		{:else if state === 'refused'}
 			Orders resolve to mainnet, but every one is refused until the mainnet switch is on.

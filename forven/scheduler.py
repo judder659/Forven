@@ -34,6 +34,7 @@ log = logging.getLogger("forven.scheduler")
 
 _after_backup: Callable[[], None] | None = None
 _refresh_live_attribution: Callable[[], dict] | None = None
+_replay_live_engine: Callable[[], int] | None = None
 
 
 def on_scheduled_backup(callback: Callable[[], None] | None) -> None:
@@ -48,10 +49,17 @@ def on_live_attribution(callback: Callable[[], dict] | None) -> None:
     _refresh_live_attribution = callback
 
 
+def on_live_engine_replay(callback: Callable[[], int] | None) -> None:
+    """The runtime supplies the replay worker. The scheduler never owns approvals."""
+    global _replay_live_engine
+    _replay_live_engine = callback
+
+
 _PROBATION_WATCHDOG_JOB_ID = "forven-probation-watchdog"
 _PROBATION_COST_VERIFY_JOB_ID = "forven-probation-cost-verify"
 _PROBATION_COST_VERIFY_TIMEOUT = 180
 _LIVE_ATTRIBUTION_JOB_ID = "forven-live-attribution"
+_LIVE_REPLAY_JOB_ID = "forven-live-engine-replay"
 _PROBATION_LIVE_TIMEOUT = 300
 _PROBATION_PAPER_TIMEOUT = 1200
 
@@ -77,6 +85,7 @@ _DEFAULT_JOB_IDS = {
     "forven-probation-watchdog",
     "forven-probation-cost-verify",
     _LIVE_ATTRIBUTION_JOB_ID,
+    _LIVE_REPLAY_JOB_ID,
     "forven-scanner-signal",
     "forven-scanner-hourly",
     "forven-recalibration",
@@ -143,7 +152,6 @@ def _default_job_ids() -> set[str]:
     return ids
 
 
-_LEGACY_DEFAULT_JOB_PREFIXES = ("juddex-",)
 # P1-5: Unified timeout source of truth.
 # Agent task timeout MUST exceed evolution testing timeout to prevent orphaned runs.
 _EVOLUTION_TESTING_TIMEOUT_SECONDS = 20 * 60  # 20 min — evolution backtests
@@ -192,6 +200,21 @@ _DATA_MANAGER_TIMEOUT_DEFAULTS = {
 # enabled on a half-migrated database runs as a logged no-op.
 _RETIRED_DATA_JOB_KINDS = frozenset({"data_manager_collect_ohlcv", "data_engine_catchup", "data_manager_collect_iv"})
 _RETIRED_DATA_JOB_IDS = ("forven-data-ohlcv-keepalive", "forven-data-engine-catchup", "forven-data-iv-collect")
+_RETIRED_DEFAULT_JOB_IDS = {
+    *_RETIRED_DATA_JOB_IDS,
+    "forven-basket-funding-carry",
+    "forven-capital-slot-dedupe",
+    "forven-coding-daily",
+    "forven-crucible-discovery",
+    "forven-crucible-planner",
+    "forven-hypothesis-promotion-loop",
+    "forven-hypothesis-revisit-pass",
+    "forven-hypothesis-unstarted-ageout",
+    "forven-hypothesis-verdict-loop",
+    "forven-ideation-daily",
+    "forven-portfolio-allocation",
+    "forven-universe-books",
+}
 _HL_FUNDING_JOB_NAME = "Hyperliquid Funding Snapshot"
 
 _DATA_MANAGER_JOB_PAYLOAD_DEFAULTS: dict[str, dict[str, object]] = {
@@ -247,9 +270,11 @@ _BACKGROUND_SCHEDULER_JOB_KINDS = {
     # single-flight guard. Slow scans must not delay every other due job.
     "scanner_run",
     "scanner_signal_run",
+    "propr_mirror_tick",
     "probation_tick",
     "probation_cost_verify",
     "live_attribution",
+    "live_engine_replay",
     "strategy_creation",
     "evolution_testing",
     # Graduation ends with a research-recovery sweep that may re-certify every
@@ -259,6 +284,12 @@ _BACKGROUND_SCHEDULER_JOB_KINDS = {
     "evolution_graduation",
     "param_optimization",
     "data_manager_backfill",
+    # The claim below serializes the two disk-heavy tasks without holding
+    # other due jobs behind a backup or retention sweep.
+    "db_backup",
+    "db_maintenance",
+    "data_manager_collect_basis",  # discovery and venue requests can outlast a scheduler tick
+    "data_manager_collect_oi",
     "data_sla_collect",  # network-heavy collection tick: must run concurrently, not
     # inline — inline a slow/hung run blocks the due-job loop and holds up every
     # other inline job behind it (scanner, phantom recovery, validation cycle).
@@ -293,7 +324,7 @@ _CURRENT_SCHEDULER_JOB_ID: contextvars.ContextVar[str | None] = contextvars.Cont
     "forven_current_scheduler_job_id", default=None
 )
 _ZOMBIE_JOB_THREADS: dict[str, list[concurrent.futures.Future]] = {}
-_ZOMBIE_LOCKED_JOB_IDS: set[str] = set()
+_ZOMBIE_LOCKED_JOB_IDS: dict[str, str | None] = {}  # job id -> original running_since claim
 _ZOMBIE_JOB_THREADS_LOCK = threading.Lock()
 
 
@@ -308,44 +339,35 @@ def _job_has_live_zombie_threads(job_id: str) -> bool:
         return False
 
 
-def _try_hold_zombie_job_lock(job_id: str) -> bool:
-    """Atomically check for live zombie threads and, if any, flag the job's DB
-    lock as zombie-held (released later by ``_reap_zombie_job_threads``).
-
-    Returns True when the caller must KEEP ``running_since`` instead of
-    clearing it."""
+def _release_job_lock_after_worker_exit(job_id: str, claimed_at: str | None) -> None:
+    """Arm the worker's release only after committing the attempted due slot."""
     with _ZOMBIE_JOB_THREADS_LOCK:
-        futures = [f for f in _ZOMBIE_JOB_THREADS.get(job_id, []) if not f.done()]
-        if not futures:
-            _ZOMBIE_JOB_THREADS.pop(job_id, None)
-            _ZOMBIE_LOCKED_JOB_IDS.discard(job_id)
-            return False
-        _ZOMBIE_JOB_THREADS[job_id] = futures
-        _ZOMBIE_LOCKED_JOB_IDS.add(job_id)
-        return True
+        _ZOMBIE_LOCKED_JOB_IDS[job_id] = claimed_at
+    # A fast worker may have already run its done callback during the write.
+    _reap_zombie_job_threads(job_id)
 
 
 def _reap_zombie_job_threads(job_id: str) -> None:
     """done_callback target: drop finished zombie futures and, once the last
     one for a zombie-locked job has exited, release the scheduler DB lock."""
-    release = False
     with _ZOMBIE_JOB_THREADS_LOCK:
         futures = [f for f in _ZOMBIE_JOB_THREADS.get(job_id, []) if not f.done()]
         if futures:
             _ZOMBIE_JOB_THREADS[job_id] = futures
             return
         _ZOMBIE_JOB_THREADS.pop(job_id, None)
-        if job_id in _ZOMBIE_LOCKED_JOB_IDS:
-            _ZOMBIE_LOCKED_JOB_IDS.discard(job_id)
-            release = True
-    if not release:
-        return
+        if job_id not in _ZOMBIE_LOCKED_JOB_IDS:
+            return
+        claimed_at = _ZOMBIE_LOCKED_JOB_IDS.pop(job_id)
     try:
         with get_db() as conn:
-            conn.execute(
-                "UPDATE scheduler_jobs SET running_since = NULL WHERE id = ?",
-                (job_id,),
+            released = conn.execute(
+                "UPDATE scheduler_jobs SET running_since = NULL "
+                "WHERE id = ? AND (? IS NULL OR running_since = ?)",
+                (job_id, claimed_at, claimed_at),
             )
+            if not released.rowcount:
+                return
         log.warning(
             "Released scheduler lock for %s — zombie worker thread finally exited",
             job_id,
@@ -612,13 +634,13 @@ def _should_defer_job_for_user_activity(job_id: str, now: datetime) -> tuple[boo
     return False, elapsed
 
 
-def _apply_runtime_scheduler_overrides() -> int:
-    """Apply settings-driven scheduler cadence overrides to existing jobs."""
+def runtime_scheduler_overrides() -> dict[str, tuple[str, str]]:
+    """Cadences controlled by the current throughput settings."""
     tuning = _load_runtime_scheduler_tuning()
     if not bool(tuning.get("throughput_auto_scheduler_control")):
-        return 0
+        return {}
 
-    overrides = {
+    return {
         "forven-strategy-creation": ("interval", _runtime_interval_expr(int(tuning["ideation_interval_minutes"]))),
         "forven-testing-cycle": ("interval", _runtime_interval_expr(int(tuning["testing_interval_minutes"]))),
         "forven-paper-graduation": ("interval", _runtime_interval_expr(int(tuning["graduation_interval_minutes"]))),
@@ -626,37 +648,38 @@ def _apply_runtime_scheduler_overrides() -> int:
         "forven-scanner-hourly": ("interval", _runtime_interval_expr(int(tuning["scanner_execution_interval_minutes"]))),
     }
 
+
+def _apply_runtime_scheduler_overrides() -> int:
+    """Apply settings-driven scheduler cadence overrides to existing jobs."""
+    overrides = runtime_scheduler_overrides()
+    if not overrides:
+        return 0
     updated = 0
     with get_db() as conn:
         for job_id, (schedule_type, schedule_expr) in overrides.items():
+            # A disabled legacy job may be fenced by a new owner. Changing a
+            # claimed due slot also prevents its worker from releasing it.
             row = conn.execute(
-                "SELECT schedule_type, schedule_expr, timezone, payload FROM scheduler_jobs WHERE id = ?",
+                """SELECT schedule_type, schedule_expr, timezone, next_run_at FROM scheduler_jobs
+                   WHERE id=? AND enabled=1 AND COALESCE(TRIM(running_since),'')=''""",
                 (job_id,),
             ).fetchone()
             if not row:
                 continue
             current_type = str(row["schedule_type"] or "").strip().lower()
             current_expr = str(row["schedule_expr"] or "").strip()
-            payload_update = None
-            if current_type == schedule_type and current_expr == schedule_expr and payload_update is None:
+            if current_type == schedule_type and current_expr == schedule_expr:
                 continue
             timezone_name = str(row["timezone"] or "UTC")
             next_run = _compute_next_run(schedule_type, schedule_expr, timezone_name, job_id=job_id)
-            if payload_update is None:
-                conn.execute(
-                    "UPDATE scheduler_jobs SET schedule_type = ?, schedule_expr = ?, next_run_at = ? WHERE id = ?",
-                    (schedule_type, schedule_expr, next_run, job_id),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE scheduler_jobs
-                    SET schedule_type = ?, schedule_expr = ?, next_run_at = ?, payload = ?
-                    WHERE id = ?
-                    """,
-                    (schedule_type, schedule_expr, next_run, payload_update, job_id),
-                )
-            updated += 1
+            cursor = conn.execute(
+                """UPDATE scheduler_jobs SET schedule_type=?, schedule_expr=?, next_run_at=?
+                   WHERE id=? AND enabled=1 AND COALESCE(TRIM(running_since),'')=''
+                     AND next_run_at IS ? AND schedule_type=? AND schedule_expr=? AND timezone IS ?""",
+                (schedule_type, schedule_expr, next_run, job_id, row["next_run_at"],
+                 row["schedule_type"], row["schedule_expr"], row["timezone"]),
+            )
+            updated += cursor.rowcount
     if updated:
         log.info("Applied runtime scheduler cadence overrides for %d jobs", updated)
     return updated
@@ -668,31 +691,31 @@ def apply_runtime_scheduler_overrides() -> int:
 
 
 def migrate_legacy_scanner_cadence() -> bool:
-    """Upgrade old hourly scanner cadence to 5-minute worker cadence.
+    """Upgrade only an idle, automatically managed legacy hourly scanner."""
+    from forven.db import get_db_immediate, kv_read_scope
 
-    Migration rule:
-    - Only updates the scanner job when it exactly matches the old seeded default
-      (interval=3600000). Custom schedules are left untouched.
-    """
-    with get_db() as conn:
+    job_id = "forven-scanner-hourly"
+    with get_db_immediate() as conn, kv_read_scope(connection=conn):
         row = conn.execute(
-            "SELECT schedule_type, schedule_expr, timezone FROM scheduler_jobs WHERE id = ?",
-            ("forven-scanner-hourly",),
+            """SELECT timezone FROM scheduler_jobs WHERE id=? AND enabled=1
+               AND lower(trim(schedule_type))='interval' AND trim(schedule_expr)='3600000'
+               AND COALESCE(TRIM(running_since),'')=''""",
+            (job_id,),
         ).fetchone()
         if not row:
             return False
 
-        schedule_type = str(row["schedule_type"] or "").strip().lower()
-        schedule_expr = str(row["schedule_expr"] or "").strip()
-        timezone_str = str(row["timezone"] or "UTC").strip() or "UTC"
-
-        if schedule_type != "interval" or schedule_expr != "3600000":
+        # An operator may intentionally use the former hourly default, either
+        # through a manual schedule or via the managed execution interval.
+        managed = runtime_scheduler_overrides().get(job_id)
+        if managed is None or managed == ("interval", "3600000"):
             return False
 
-        next_run = _compute_next_run("interval", "300000", timezone_str)
+        timezone_str = str(row["timezone"] or "UTC").strip() or "UTC"
+        next_run = _compute_next_run("interval", "300000", timezone_str, job_id=job_id)
         conn.execute(
-            "UPDATE scheduler_jobs SET name = ?, schedule_expr = ?, next_run_at = ? WHERE id = ?",
-            ("Live Scanner Execution Worker", "300000", next_run, "forven-scanner-hourly"),
+            "UPDATE scheduler_jobs SET schedule_expr = ?, next_run_at = ? WHERE id = ?",
+            ("300000", next_run, job_id),
         )
     log.info("Migrated legacy scanner cadence from 60m to 5m (forven-scanner-hourly)")
     return True
@@ -709,7 +732,7 @@ def _collector_tick_ms() -> int:
 
 
 def _add_sla_collector_job() -> None:
-    add_job(
+    _add_default_job(
         job_id=_DATA_SLA_COLLECTOR_JOB_ID,
         name="Data Collector (freshness SLA)",
         schedule_type="interval",
@@ -725,7 +748,7 @@ def migrate_data_sla_collector() -> bool:
 
     Disables the jobs the collector replaced (OHLCV keep-alive, Data Engine
     catch-up, implied-vol collect), makes sure ``forven-data-sla-collector``
-    exists, and renames the Hyperliquid job, which now only snapshots funding
+    exists, and updates the legacy default name of the Hyperliquid job, which now only snapshots funding
     (the collector refreshes the venue candles). Returns True when it changed
     anything; a second run changes nothing. Existing rows of the retired jobs
     stay disabled until reconcile_forven_jobs reaps them (they are no longer
@@ -743,12 +766,13 @@ def migrate_data_sla_collector() -> bool:
         hl_row = conn.execute(
             "SELECT name FROM scheduler_jobs WHERE id = ?", ("forven-data-hl-venue-collect",)
         ).fetchone()
-        if hl_row is not None and hl_row["name"] != _HL_FUNDING_JOB_NAME:
-            conn.execute(
-                "UPDATE scheduler_jobs SET name = ? WHERE id = ?",
-                (_HL_FUNDING_JOB_NAME, "forven-data-hl-venue-collect"),
+        if hl_row is not None and hl_row["name"] == "Hyperliquid Venue Candle Collect":
+            renamed = conn.execute(
+                "UPDATE scheduler_jobs SET name = ? WHERE id = ? AND name = ?",
+                (_HL_FUNDING_JOB_NAME, "forven-data-hl-venue-collect", hl_row["name"]),
             )
-            changed.append("renamed forven-data-hl-venue-collect")
+            if renamed.rowcount:
+                changed.append("renamed forven-data-hl-venue-collect")
         has_collector = conn.execute(
             "SELECT 1 FROM scheduler_jobs WHERE id = ?", (_DATA_SLA_COLLECTOR_JOB_ID,)
         ).fetchone()
@@ -764,9 +788,9 @@ def _add_probation_watchdog_job() -> None:
     """Live probation watchdog, hourly. Finishes pending demotions and refreshes
     the ready list always; demotes, steps sizes, graduates and admits only as far
     as the probation automation switches allow."""
-    add_job(
+    _add_default_job(
         job_id=_PROBATION_WATCHDOG_JOB_ID,
-        name="Live Probation Watchdog",
+        name="Live Strategy Monitoring",
         schedule_type="interval",
         schedule_expr="3600000",
         command="probation-watchdog",
@@ -776,18 +800,18 @@ def _add_probation_watchdog_job() -> None:
 
 
 def migrate_probation_watchdog() -> bool:
-    """Add the probation watchdog on installs seeded before it existed.
-
-    Adding just this row keeps reconcile_forven_jobs from seeing a missing
-    default, which would trigger the full reseed and reset every job's
-    schedule and enabled flag.
-    """
+    """Add the probation watchdog on installs seeded before it existed."""
     with get_db() as conn:
         present = conn.execute(
-            "SELECT 1 FROM scheduler_jobs WHERE id = ?", (_PROBATION_WATCHDOG_JOB_ID,)
+            "SELECT name FROM scheduler_jobs WHERE id = ?", (_PROBATION_WATCHDOG_JOB_ID,)
         ).fetchone()
-    if present is not None:
-        return False
+        if present is not None:
+            if present[0] == "Live Probation Watchdog":
+                conn.execute(
+                    "UPDATE scheduler_jobs SET name=? WHERE id=? AND name=?",
+                    ("Live Strategy Monitoring", _PROBATION_WATCHDOG_JOB_ID, present[0]),
+                )
+            return False
     _add_probation_watchdog_job()
     log.info("Added the %s scheduler job", _PROBATION_WATCHDOG_JOB_ID)
     return True
@@ -795,9 +819,9 @@ def migrate_probation_watchdog() -> bool:
 
 def _add_probation_cost_verify_job() -> None:
     """Read-only netted-cost verification for live probation trades, hourly."""
-    add_job(
+    _add_default_job(
         job_id=_PROBATION_COST_VERIFY_JOB_ID,
-        name="Probation Netted-Cost Verification",
+        name="Live Netted-Cost Verification",
         schedule_type="interval",
         schedule_expr="3600000",
         command="probation-cost-verify",
@@ -810,13 +834,33 @@ def migrate_probation_cost_verify() -> bool:
     """Add the probation cost-verify job on installs seeded before it existed."""
     with get_db() as conn:
         present = conn.execute(
-            "SELECT 1 FROM scheduler_jobs WHERE id = ?", (_PROBATION_COST_VERIFY_JOB_ID,)
+            "SELECT name FROM scheduler_jobs WHERE id = ?", (_PROBATION_COST_VERIFY_JOB_ID,)
         ).fetchone()
-    if present is not None:
-        return False
+        if present is not None:
+            if present[0] == "Probation Netted-Cost Verification":
+                conn.execute(
+                    "UPDATE scheduler_jobs SET name=? WHERE id=? AND name=?",
+                    ("Live Netted-Cost Verification", _PROBATION_COST_VERIFY_JOB_ID, present[0]),
+                )
+            return False
     _add_probation_cost_verify_job()
     log.info("Added the %s scheduler job", _PROBATION_COST_VERIFY_JOB_ID)
     return True
+
+
+def _ensure_live_replay_job() -> None:
+    """Install independently so an upgrade preserves existing schedules and opt-outs."""
+    with get_db() as conn:
+        if conn.execute("SELECT 1 FROM scheduler_jobs WHERE id=?", (_LIVE_REPLAY_JOB_ID,)).fetchone():
+            return
+    _add_default_job(
+        job_id=_LIVE_REPLAY_JOB_ID,
+        name="Live Engine Replays",
+        schedule_type="interval",
+        schedule_expr="120000",
+        command="live-engine-replay",
+        payload={"kind": "live_engine_replay"},
+    )
 
 
 def _ensure_live_attribution_job() -> None:
@@ -824,7 +868,7 @@ def _ensure_live_attribution_job() -> None:
     with get_db() as conn:
         if conn.execute("SELECT 1 FROM scheduler_jobs WHERE id=?", (_LIVE_ATTRIBUTION_JOB_ID,)).fetchone():
             return
-    add_job(
+    _add_default_job(
         job_id=_LIVE_ATTRIBUTION_JOB_ID,
         name="Daily Live Attribution",
         schedule_type="interval",
@@ -840,7 +884,9 @@ def _ensure_live_attribution_job() -> None:
 # until a month later, and backtests needing OI / long-short / taker history
 # from before the live collectors started saw empty columns and made no trades.
 BV_BACKFILL_JOB_ID = "forven-data-bv-backfill"
-BV_BACKFILL_DONE_KV_KEY = "forven:data:bv_backfill_done_at"
+# Earlier versions recorded bv_backfill_done_at even on failed and empty runs.
+# Recheck the local coverage once on upgrade before starting a new rest period.
+BV_BACKFILL_DONE_KV_KEY = "forven:data:bv_backfill_success_at"
 BV_BACKFILL_REST_DAYS = 30
 BV_BACKFILL_BUDGET_SECONDS = 20 * 60.0
 BV_BACKFILL_INTERVAL_MS = "3600000"
@@ -971,6 +1017,37 @@ def _get_due_jobs(jobs: list[dict], now: datetime) -> list[tuple[datetime, dict]
     return due_jobs
 
 
+def _preserve_unstarted_brain_slot(job: dict, due: datetime) -> None:
+    """Give the still-queued task for this exact slot a pending window after restart."""
+    from forven.db import QUEUE_REENTRY_PREFIX, get_db_immediate, record_queue_reentry
+
+    instant = due.astimezone(timezone.utc).isoformat()
+    with get_db_immediate() as conn:
+        task = conn.execute(
+            """SELECT t.id FROM kv r JOIN tasks t ON t.id=CASE WHEN json_valid(r.value) THEN
+                   json_extract(r.value,'$.task_id') END
+               JOIN scheduler_jobs j ON j.id=?
+               WHERE r.key=? AND j.enabled=1 AND j.next_run_at=? AND j.payload IS ?
+                 AND COALESCE(TRIM(j.running_since),'')=''
+                 AND t.type='brain_invoke' AND t.status='pending' AND t.source='system'
+                 AND t.claimed_at IS NULL AND t.completed_at IS NULL AND t.dismissed_at IS NULL
+                 AND t.retry_at IS NULL AND COALESCE(t.retry_count,0)=0
+                 AND t.error IS NULL AND t.result IS NULL
+                 AND CASE WHEN json_valid(r.value) AND json_valid(t.payload) THEN
+                       json_type(r.value,'$.task_id')='integer'
+                       AND json_extract(r.value,'$.due_at')=?
+                       AND json_extract(t.payload,'$.source')='scheduler'
+                       AND json_extract(t.payload,'$.job_id')=j.id
+                       AND json_extract(t.payload,'$.due_at')=?
+                     END
+                 AND NOT EXISTS (SELECT 1 FROM kv k WHERE k.key IN ('brain_checkpoint:'||t.id, ?||t.id))""",
+            (job["id"], f"scheduler:brain_slot:{job['id']}", job["next_run_at"], job.get("payload"),
+             instant, instant, QUEUE_REENTRY_PREFIX + "-"),
+        ).fetchone()
+        if task:
+            record_queue_reentry(conn, -int(task["id"]))
+
+
 def apply_startup_catchup(*, now: datetime | None = None) -> dict[str, int]:
     """Collapse missed scheduler cycles into a single catch-up run.
 
@@ -1009,15 +1086,25 @@ def apply_startup_catchup(*, now: datetime | None = None) -> dict[str, int]:
         if lateness <= one_minute:
             continue
         summary["stale_jobs"] += 1
+        if _scheduler_job_kind(job) == "brain_invoke":
+            # The due instant is the idempotency key for a committed Brain
+            # task. A restart can happen between enqueue and job completion.
+            # The first tick's expiry sweep must leave unstarted work intact.
+            _preserve_unstarted_brain_slot(job, next_dt)
+            continue
         # Fast-forward to "now minus 1s" so the very next tick treats it
         # as freshly due. Original next_run_at gets discarded — we're
         # explicitly compressing the missed window.
         new_next_run = (now - timedelta(seconds=1)).isoformat()
         with get_db() as conn:
-            conn.execute(
-                "UPDATE scheduler_jobs SET next_run_at = ? WHERE id = ?",
-                (new_next_run, job["id"]),
-            )
+            changed = conn.execute(
+                """UPDATE scheduler_jobs SET next_run_at=?
+                   WHERE id=? AND enabled=1 AND next_run_at=? AND payload IS ?
+                   AND COALESCE(TRIM(running_since),'')=''""",
+                (new_next_run, job["id"], job["next_run_at"], job.get("payload")),
+            ).rowcount
+            if not changed:
+                continue
         summary["fast_forwarded"] += 1
         log.info(
             "scheduler catch-up: collapsed %s missed cycles for %s (was %s late)",
@@ -1041,20 +1128,30 @@ def add_job(
     command: str,
     timezone_str: str = "UTC",
     payload: dict | None = None,
-):
-    """Add a scheduler job."""
+    *,
+    replace_existing: bool = True,
+) -> None:
+    """Add a job, preserving the original row when installing defaults."""
     with get_db() as conn:
         conn.execute(
             """INSERT OR REPLACE INTO scheduler_jobs
             (id, name, enabled, schedule_type, schedule_expr, timezone, command, payload, next_run_at)
-            VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)""",
+            SELECT ?, ?, 1, ?, ?, ?, ?, ?, ?
+            WHERE ? OR NOT EXISTS (SELECT 1 FROM scheduler_jobs WHERE id=?)""",
             (
                 job_id, name, schedule_type, schedule_expr,
                 timezone_str, command, json.dumps(payload) if payload else None,
                 _first_run_soon_at(job_id)
                 or _compute_next_run(schedule_type, schedule_expr, timezone_str, job_id=job_id),
+                replace_existing, job_id,
             ),
         )
+
+
+# A missing default must never reset existing jobs. The existence check lives
+# in the INSERT so concurrent startup and reconciliation cannot race, and no
+# INSERT trigger fires on an existing job owned by a different workflow.
+_add_default_job = functools.partial(add_job, replace_existing=False)
 
 
 def enable_job(job_id: str, enabled: bool = True):
@@ -1109,8 +1206,10 @@ def _compute_next_run(schedule_type: str, schedule_expr: str, tz: str = "UTC", *
             interval_ms = int(schedule_expr)
         except Exception as e:
             raise ValueError(f"invalid interval expression '{schedule_expr}' (ms integer required): {e}") from e
+        if interval_ms <= 0:
+            raise ValueError("interval must be a positive number of milliseconds")
         now_s = datetime.now(timezone.utc).timestamp()
-        if job_id in _BAR_ALIGNED_JOB_IDS and interval_ms > 0:
+        if job_id in _BAR_ALIGNED_JOB_IDS:
             step = interval_ms / 1000.0
             next_s = (math.floor((now_s - _BAR_ALIGN_OFFSET_SECONDS) / step) + 1) * step + _BAR_ALIGN_OFFSET_SECONDS
             if next_s <= now_s:  # float-edge guard: never schedule at/before now
@@ -1127,7 +1226,10 @@ def _compute_next_run(schedule_type: str, schedule_expr: str, tz: str = "UTC", *
 _JOB_ERROR_BACKOFF_SECONDS = 300.0
 
 
-def _job_error_state(job_id: str, error: str, *, backoff_seconds: float = _JOB_ERROR_BACKOFF_SECONDS):
+def _job_error_state(
+    job_id: str, error: str, *, backoff_seconds: float = _JOB_ERROR_BACKOFF_SECONDS,
+    unclaimed_due: str | None = None,
+) -> None:
     """Mark a scheduler job as failed and back its next run off into the future
     (SCHED-1) so a persistently-failing job retries on a sane cadence instead of
     re-firing every scheduler tick."""
@@ -1135,6 +1237,7 @@ def _job_error_state(job_id: str, error: str, *, backoff_seconds: float = _JOB_E
     _update_job_state(
         job_id, "error", error, next_run,
         keep_lock=_job_has_live_zombie_threads(str(job_id)),
+        unclaimed_due=unclaimed_due,
     )
 
 
@@ -1166,26 +1269,38 @@ def _scheduler_job_kind(job: dict) -> str | None:
     return str(kind) if kind else None
 
 
-def _try_mark_job_running(job_id: str, now: datetime, stale_seconds: int = _JOB_RUNNING_STALE_SECONDS) -> bool:
+def _try_mark_job_running(
+    job_id: str, now: datetime, stale_seconds: int = _JOB_RUNNING_STALE_SECONDS, *,
+    expected_due: str | None = None,
+) -> bool:
     """Atomic compare-and-set lock for scheduler jobs.
 
-    Uses a single UPDATE with a WHERE clause that checks both the job ID and the
-    current running_since value. Only one concurrent caller can win the update.
+    A second scheduler can still have the old snapshot after a quick job
+    finishes and releases its lock. Claim only the selected scheduled slot.
     """
     now_iso = now.isoformat()
     stale_cutoff_iso = (now - timedelta(seconds=stale_seconds)).isoformat()
     with get_db() as conn:
-        # Single atomic UPDATE: acquire the lock if it's either free or stale.
-        # The WHERE clause acts as the compare-and-set — only one thread can
-        # match and update.
+        # Claim the scheduled slot and check for a competing database job
+        # atomically, including across scheduler processes. Leave a deferred
+        # job due, without starting its timeout or disturbing a live worker.
         cursor = conn.execute(
             """UPDATE scheduler_jobs SET running_since = ?
-            WHERE id = ? AND (
+            WHERE id = ? AND enabled = 1 AND (? IS NULL OR next_run_at = ?) AND (
                 running_since IS NULL
                 OR TRIM(running_since) = ''
-                OR running_since < ?
+                OR julianday(running_since) < julianday(?)
+            ) AND (
+                CASE WHEN json_valid(payload) THEN json_extract(payload, '$.kind')
+                    IN ('db_backup', 'db_maintenance') END IS NOT 1
+                OR NOT EXISTS (
+                    SELECT 1 FROM scheduler_jobs peer
+                    WHERE peer.id <> scheduler_jobs.id AND NULLIF(TRIM(peer.running_since), '') IS NOT NULL
+                      AND CASE WHEN json_valid(peer.payload) THEN json_extract(peer.payload, '$.kind')
+                          IN ('db_backup', 'db_maintenance') END
+                )
             )""",
-            (now_iso, job_id, stale_cutoff_iso),
+            (now_iso, job_id, expected_due, expected_due, stale_cutoff_iso),
         )
         acquired = int(cursor.rowcount or 0) > 0
         if acquired:
@@ -1206,22 +1321,30 @@ def _update_job_state(
     next_run: str | None = None,
     *,
     keep_lock: bool = False,
-):
+    claimed_at: str | None = None,
+    claimed_due: str | None = None,
+    unclaimed_due: str | None = None,
+) -> bool:
     """Update job state after execution.
 
     ``keep_lock=True`` (B-30) records the outcome but does NOT clear
     ``running_since`` — used when a timed-out job's worker thread is still
     alive, so the next due tick cannot start a duplicate. The lock is released
-    by ``_reap_zombie_job_threads`` once the thread exits.
+    by ``_reap_zombie_job_threads`` once the thread exits. Completion belongs
+    to the original claim. Pre-claim skips can only advance an idle due row.
     """
     running_since_clause = "" if keep_lock else "running_since = NULL,"
     with get_db() as conn:
-        conn.execute(
+        updated = conn.execute(
             f"""UPDATE scheduler_jobs
             SET {running_since_clause} last_run_at = ?, last_status = ?, last_error = ?, next_run_at = ?
-            WHERE id = ?""",
-            (_now_iso(), status, error, next_run, job_id),
+            WHERE id = ? AND (? IS NULL OR running_since = ?)
+              AND (? IS NULL OR next_run_at = ?)
+              AND (? IS NULL OR (enabled = 1 AND next_run_at = ? AND COALESCE(TRIM(running_since), '') = ''))""",
+            (_now_iso(), status, error, next_run, job_id, claimed_at, claimed_at,
+             claimed_due, claimed_due, unclaimed_due, unclaimed_due),
         )
+        return updated.rowcount == 1
 
 
 def _skip_due_job(
@@ -1230,6 +1353,7 @@ def _skip_due_job(
     status: str,
     reason: str,
     next_run: str,
+    unclaimed_due: str | None = None,
 ) -> None:
     """Mark a due job as intentionally skipped and advance next_run.
 
@@ -1237,22 +1361,19 @@ def _skip_due_job(
     survive skip paths (pause/saturation/backpressure) too — clearing it here
     would re-open the double-execution window.
     """
-    keep_lock = _job_has_live_zombie_threads(str(job_id))
-    running_since_clause = "" if keep_lock else "running_since = NULL,"
-    with get_db() as conn:
-        conn.execute(
-            f"""UPDATE scheduler_jobs
-            SET {running_since_clause} last_run_at = ?, last_status = ?, last_error = ?, next_run_at = ?
-            WHERE id = ?""",
-            (_now_iso(), status, reason, next_run, job_id),
-        )
+    _update_job_state(
+        job_id, status, reason, next_run,
+        keep_lock=_job_has_live_zombie_threads(str(job_id)), unclaimed_due=unclaimed_due,
+    )
 
 
-def _coerce_timeout_seconds(value, default: float) -> float:
+def _coerce_timeout_seconds(value: object, default: float) -> float:
     try:
         parsed = float(value)
-        if parsed <= 0:
-            raise ValueError("timeout must be positive")
+        # Legacy payloads can contain "NaN" or "Infinity". Converting
+        # either to a lock duration would abort the whole dispatch or sweep.
+        if not math.isfinite(parsed) or parsed <= 0:
+            return float(default)
         return parsed
     except Exception:
         return float(default)
@@ -1275,10 +1396,7 @@ def _scanner_job_timeout_seconds(job: dict, payload: object) -> float:
         return _coerce_timeout_seconds(explicit, _SCANNER_JOB_TIMEOUT_SECONDS)
     timeout_seconds = float(_SCANNER_JOB_TIMEOUT_SECONDS)
     if str(job.get("schedule_type") or "").strip().lower() == "interval":
-        try:
-            interval_seconds = float(job.get("schedule_expr") or 0) / 1000.0
-        except (TypeError, ValueError):
-            interval_seconds = 0.0
+        interval_seconds = _coerce_timeout_seconds(job.get("schedule_expr"), 0.0) / 1000.0
         timeout_seconds = max(timeout_seconds, interval_seconds * 0.9)
     return timeout_seconds
 
@@ -1302,7 +1420,7 @@ def _job_running_stale_seconds(job: dict) -> int:
         try:
             with get_db() as conn:
                 row = conn.execute(
-                    "SELECT COUNT(*) AS c FROM strategies WHERE LOWER(TRIM(stage)) IN ('quick_screen', 'gauntlet')"
+                    "SELECT COUNT(*) AS c FROM strategies WHERE LOWER(TRIM(COALESCE(stage, ''))) IN ('quick_screen', 'gauntlet')"
                 ).fetchone()
             candidate_count = int(row["c"]) if row else 0
             # ~45s per strategy with parallel backtests
@@ -1319,7 +1437,7 @@ def _job_running_stale_seconds(job: dict) -> int:
         )
     elif kind == "strategy_creation":
         timeout_seconds = _STRATEGY_CREATION_TIMEOUT_SECONDS
-    elif kind == "gauntlet_step_loop":
+    elif kind in {"gauntlet_step_loop", "live_engine_replay"}:
         timeout_seconds = 5 * 60
     elif kind in {
         "brain_invoke",
@@ -1455,12 +1573,9 @@ def reset_scheduler_job_locks() -> int:
 # Hard ceiling so a single hung job (e.g. LLM call that never returns)
 # cannot stall the whole scheduler tick loop. Individual call sites can
 # still pass a tighter timeout. Override via FORVEN_DEFAULT_SYNC_JOB_TIMEOUT_SECONDS.
-try:
-    _DEFAULT_SYNC_JOB_TIMEOUT_SECONDS = float(
-        os.environ.get("FORVEN_DEFAULT_SYNC_JOB_TIMEOUT_SECONDS", "600") or 600.0
-    )
-except (TypeError, ValueError):
-    _DEFAULT_SYNC_JOB_TIMEOUT_SECONDS = 600.0
+_DEFAULT_SYNC_JOB_TIMEOUT_SECONDS = _coerce_timeout_seconds(
+    os.environ.get("FORVEN_DEFAULT_SYNC_JOB_TIMEOUT_SECONDS"), 600.0,
+)
 
 
 async def _run_sync_job(fn, *args, timeout_seconds: float | None = None, **kwargs):
@@ -1538,9 +1653,49 @@ def _run_regime_update_job() -> int:
     return updated
 
 
+def _enqueue_brain_job(job: dict, payload: dict) -> tuple[str, str | None]:
+    """Commit the queue item and its due-slot receipt before returning to the scheduler."""
+    from forven.db import kv_write_scope
+
+    job_id = str(job["id"])
+    due = job.get("_scheduled_due")
+    message = {
+        "source": "scheduler",
+        "job_id": job_id,
+        "job_name": job["name"],
+        "message": payload.get("message", job["command"]),
+        "channel": payload.get("channel"),
+    }
+    with kv_write_scope() as conn:
+        if due:
+            # Only the current scheduler owner may dispatch this slot. Manual
+            # run-now invocations are independent, even with identical text.
+            owned = conn.execute(
+                "SELECT 1 FROM scheduler_jobs WHERE id=? AND enabled=1 AND next_run_at=? AND running_since=?",
+                (job_id, due, job["running_since"]),
+            ).fetchone()
+            if not owned:
+                return "error", "Scheduled Brain dispatch was superseded."
+            if is_autonomy_paused():
+                return "paused", "System in manual mode — autonomous jobs disabled"
+            # Only the current slot can be recovered. Keep one receipt per
+            # job, independent of task retention or a later cancellation.
+            key = f"scheduler:brain_slot:{job_id}"
+            scheduled = _parse_iso_datetime(due)
+            if scheduled is None:
+                return "error", "Scheduled Brain dispatch has no valid due instant."
+            instant = scheduled.astimezone(timezone.utc).isoformat()
+            if kv_get(key, {}).get("due_at") == instant:
+                return "ok", None
+            message["due_at"] = instant
+        task_id = create_pending_task(conn, "brain_invoke", message, priority=0, source="system")
+        if due:
+            kv_set(key, {"due_at": instant, "task_id": task_id})
+    return "ok", None
+
+
 async def run_job(job: dict) -> tuple[str, str | None]:
     """Execute a single job. Returns (status, error)."""
-    command = job["command"]
     job_id = job["id"]
     job_name = job["name"]
 
@@ -1553,24 +1708,7 @@ async def run_job(job: dict) -> tuple[str, str | None]:
 
         # Brain invocation — queue a task with a specific message
         if kind == "brain_invoke":
-            message = payload.get("message", command)
-            channel = payload.get("channel")
-
-            with get_db() as conn:
-                create_pending_task(
-                    conn,
-                    "brain_invoke",
-                    {
-                        "source": "scheduler",
-                        "job_id": job_id,
-                        "job_name": job_name,
-                        "message": message,
-                        "channel": channel,
-                    },
-                    priority=0,
-                    source="system",
-                )
-            return "ok", None
+            return _enqueue_brain_job(job, payload)
 
         # Scanner run — evaluate signals and optionally apply execution actions
         if kind == "scanner_run":
@@ -1640,7 +1778,7 @@ async def run_job(job: dict) -> tuple[str, str | None]:
             try:
                 with get_db() as conn:
                     _candidate_row = conn.execute(
-                        "SELECT COUNT(*) AS c FROM strategies WHERE LOWER(TRIM(stage)) IN ('quick_screen', 'gauntlet')"
+                        "SELECT COUNT(*) AS c FROM strategies WHERE LOWER(TRIM(COALESCE(stage, ''))) IN ('quick_screen', 'gauntlet')"
                     ).fetchone()
                 _candidate_count = int(_candidate_row["c"]) if _candidate_row else 0
                 dynamic_timeout = max(base_timeout, base_timeout + _candidate_count * 45)
@@ -1822,10 +1960,7 @@ async def run_job(job: dict) -> tuple[str, str | None]:
         # pre-migration or operator snapshots, and a global byte ceiling bounds
         # the snapshot directory across every reason.
         if kind == "db_backup":
-            from forven.backups import InsufficientBackupSpace, create_managed_db_backup
-            # 600s, not more: _SCHEDULER_TICK_WATCHDOG_SECONDS (900s) must stay
-            # above the largest in-tick job timeout or a legitimate heavy tick
-            # trips the circuit breaker.
+            from forven.backups import InsufficientBackupSpace, RemoteBackupError, create_managed_db_backup
             try:
                 target = await _run_sync_job(
                     create_managed_db_backup, "scheduled", timeout_seconds=600.0
@@ -1837,7 +1972,10 @@ async def run_job(job: dict) -> tuple[str, str | None]:
                 # here is how you discover a month later that you have no backups.
                 log.error("Scheduled DB backup skipped — %s", exc)
                 return "error", str(exc)
-            log.info("Scheduled DB backup written: %s", target)
+            except RemoteBackupError as exc:
+                log.error("Scheduled DB backup failed: %s", exc)
+                return "error", str(exc)
+            log.info("Scheduled DB backup verified: %s", os.path.basename(target))
             if _after_backup is not None:
                 _after_backup()
             return "ok", None
@@ -1897,10 +2035,10 @@ async def run_job(job: dict) -> tuple[str, str | None]:
             # One scheduler claim spans both workers, including a timed-out
             # thread. Never let the large paper pass hold the due-job drain.
             result = await _run_sync_job(check_live_records, timeout_seconds=_PROBATION_LIVE_TIMEOUT)
-            log.info("Probation live checks complete, starting paper readiness review")
+            log.info("Live checks complete, starting paper readiness review")
             await _run_sync_job(refresh_paper_candidates, result, timeout_seconds=_PROBATION_PAPER_TIMEOUT)
             parts = [f"{len(result.get(key) or [])} {key}" for key in ("started", "stepped", "graduated", "demoting", "demoted") if result.get(key)]
-            return "ok", (", ".join(parts) if parts else f"{len(result.get('ready') or [])} ready for probation")
+            return "ok", (", ".join(parts) if parts else f"{len(result.get('ready') or [])} ready for live review")
 
         # Read-only netted-cost verification for closed live probation trades.
         if kind == "probation_cost_verify":
@@ -1927,6 +2065,13 @@ async def run_job(job: dict) -> tuple[str, str | None]:
                     return ("error" if errors else "ok"), note
                 return "ok", f"{checked} checked, no changes"
             return "error", "Probation cost verification returned no summary"
+
+        if kind == "live_engine_replay":
+            replay = _replay_live_engine
+            if replay is None:
+                return "error", "Live engine replay is not registered in this runtime"
+            count = await _run_sync_job(replay, timeout_seconds=300)
+            return "ok", f"{count} live engine replays completed"
 
         if kind == "live_attribution":
             refresh = _refresh_live_attribution
@@ -1989,18 +2134,9 @@ async def run_job(job: dict) -> tuple[str, str | None]:
         # execution; no-ops in microseconds while the toggle/roster are off.
         if kind == "propr_mirror_tick":
             from forven.propr_mirror import mirror_tick
-            result = await _run_sync_job(mirror_tick)
-            if isinstance(result, dict):
-                if result.get("skipped"):
-                    return "ok", None
-                opened = result.get("opened", 0)
-                closed = result.get("closed", 0)
-                errors = result.get("errors", 0)
-                if opened or closed or errors:
-                    note = f"{opened} opened, {closed} closed, {errors} error(s)"
-                    log.info("Propr mirror tick: %s", note)
-                    return ("error" if errors and not (opened or closed) else "ok"), note
-            return "ok", None
+            from forven.propr_runs import scheduler_result
+
+            return scheduler_result(await _run_sync_job(mirror_tick))
 
         # Regime gate MTM follow-up — back-fill mark-to-market on gate ledger
         # events whose 48h horizon has passed (REGIME-GATE-1 prove-it loop).
@@ -2136,8 +2272,10 @@ async def run_job(job: dict) -> tuple[str, str | None]:
             # hourly run resumes (days already on disk are skipped). Once a
             # run gets through every symbol the job rests for 30 days.
             done_at = _parse_iso_datetime(str(kv_get(BV_BACKFILL_DONE_KV_KEY, "") or ""))
-            if done_at is not None and datetime.now(timezone.utc) - done_at < timedelta(days=BV_BACKFILL_REST_DAYS):
-                return "ok", None
+            if done_at is not None:
+                elapsed = datetime.now(timezone.utc) - done_at
+                if timedelta(0) <= elapsed < timedelta(days=BV_BACKFILL_REST_DAYS):
+                    return "ok", None
             budget = float(payload.get("budget_seconds") or BV_BACKFILL_BUDGET_SECONDS)
             stop = threading.Event()
 
@@ -2178,14 +2316,13 @@ async def run_job(job: dict) -> tuple[str, str | None]:
                 for key, value in streams.items()
                 if key.endswith("_error") and value
             ]
-            finished = not (result or {}).get("cancelled")
-            if finished:
-                kv_set(BV_BACKFILL_DONE_KV_KEY, datetime.now(timezone.utc).isoformat())
-                log.info("Binance Vision backfill finished for every symbol")
-            else:
-                log.info("Binance Vision backfill paused after its time budget; the next run resumes")
             if errors:
                 return "error", "; ".join(errors)[:2000]
+            if (result or {}).get("cancelled"):
+                log.info("Binance Vision backfill paused after its time budget; the next run resumes")
+            elif result:
+                kv_set(BV_BACKFILL_DONE_KV_KEY, datetime.now(timezone.utc).isoformat())
+                log.info("Binance Vision backfill finished for every symbol")
             return "ok", None
 
         # DataManager — Long/Short Ratio collection
@@ -2296,6 +2433,7 @@ async def run_job(job: dict) -> tuple[str, str | None]:
             from forven.data import DATA_DIR
             from forven.db import get_db_best_effort
             from forven.gauntlet.engine import tick_active_gauntlet_workflows
+            from forven.gauntlet.portfolio_fit import peer_replays
             from forven.paper_revalidation import start_pass
             from forven.policy import valid_paper_replay_tests
             from forven.source_reconciliation import divergence_key
@@ -2309,7 +2447,7 @@ async def run_job(job: dict) -> tuple[str, str | None]:
             start_pass(
                 functools.partial(get_db_best_effort, timeout_seconds=5.0),
                 DATA_DIR, divergence_key, valid_paper_replay_tests, register_strategies,
-                replay_slot=try_replay_slot,
+                replay_slot=try_replay_slot, peer_replays=peer_replays, scheduled=bool(job.get("_scheduled_due")),
             )
             # max_workflows: cover the full 50-slot gauntlet WIP cap so every active
             # workflow is eligible each tick (FIFO), not just the oldest 20.
@@ -2329,13 +2467,17 @@ async def run_job(job: dict) -> tuple[str, str | None]:
             # (50s margin), so a slow late-claimed step can't overrun the timeout and
             # leave an orphaned worker thread holding the job lock.
             _step_timeout = 300
-            await _run_sync_job(
+            report = await _run_sync_job(
                 tick_active_gauntlet_workflows,
                 max_workflows=max_workflows,
                 max_steps_per_workflow=max_steps_per_workflow,
                 deadline_seconds=max(60.0, float(_step_timeout) - 50.0),
                 timeout_seconds=_step_timeout,
             )
+            if isinstance(report, dict) and report.get("ok") is False:
+                failed = [entry["sweep"] for entry in report.get("errors", []) if entry.get("sweep")]
+                detail = ", ".join(failed) or "workflow processing"
+                return "error", f"Gauntlet tick failed during {detail}. Check the scheduler logs."
             return "ok", None
 
         # Phantom recovery sweep — headless counterpart to the read-triggered
@@ -2410,29 +2552,47 @@ def _brain_queue_soft_cap() -> int:
     return _BRAIN_QUEUE_MAX_PENDING
 
 
-def _expire_old_pending_tasks():
+def _expire_old_pending_tasks() -> None:
     """Cancel stale pending tasks and prune excess brain callbacks."""
+    from forven.db import QUEUE_REENTRY_PREFIX, agent_enabled
+
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=_PENDING_EXPIRY_MINUTES)).isoformat()
     try:
         soft_cap = _brain_queue_soft_cap()
         with get_db() as conn:
+            # A long wait for an approval or an offline restart is not time
+            # spent waiting for a worker. Use indexed, short-lived markers
+            # so the next tick cannot immediately cancel freshly queued work.
+            conn.execute(
+                "DELETE FROM kv WHERE key GLOB ? AND (datetime(updated_at) IS NULL OR datetime(updated_at) < datetime(?))",
+                (QUEUE_REENTRY_PREFIX + "*", cutoff),
+            )
+            brain_prefix = QUEUE_REENTRY_PREFIX + "-"
             # Expire old pending agent tasks. A task with retry_at set is under
             # MANAGED retry/backoff (rate-limit, transient, or missing-creds wait)
             # and is intentionally pending until its scheduled time — it must NOT
             # be reaped as "stuck", or long-backoff retries die at the 2h cutoff.
             result = conn.execute(
                 "UPDATE agent_tasks SET status='cancelled', error='Expired: pending too long', completed_at=? "
-                "WHERE status='pending' AND retry_at IS NULL AND datetime(created_at) < datetime(?)",
-                (datetime.now(timezone.utc).isoformat(), cutoff),
+                "WHERE status='pending' AND retry_at IS NULL AND datetime(created_at) < datetime(?) "
+                "AND NOT EXISTS (SELECT 1 FROM kv WHERE key=? || agent_tasks.id) "
+                "AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id=agent_tasks.agent_id AND a.enabled=0)",
+                (datetime.now(timezone.utc).isoformat(), cutoff, QUEUE_REENTRY_PREFIX),
             )
             expired_agents = max(int(result.rowcount or 0), 0)
 
-            # Expire old pending brain tasks (same managed-retry exemption).
+            # A paused Brain is not stuck. Leave its pending evidence intact
+            # until it is enabled again, including during queue pruning.
+            brain_active = agent_enabled(conn, "brain")
             result2 = conn.execute(
                 "UPDATE tasks SET status='cancelled', error='Expired: pending too long', completed_at=? "
-                "WHERE status='pending' AND retry_at IS NULL AND datetime(created_at) < datetime(?)",
-                (datetime.now(timezone.utc).isoformat(), cutoff),
+                "WHERE status='pending' AND retry_at IS NULL AND datetime(created_at) < datetime(?) "
+                "AND NOT EXISTS (SELECT 1 FROM kv WHERE key=? || tasks.id) "
+                "AND (? OR type<>'brain_invoke')",
+                (datetime.now(timezone.utc).isoformat(), cutoff, brain_prefix, brain_active),
             )
+            if not brain_active:
+                return
             expired_brain = max(int(result2.rowcount or 0), 0)
 
             # Prune excess brain_invoke queue. A catch-up burst on app reopen can
@@ -2440,7 +2600,8 @@ def _expire_old_pending_tasks():
             # + operator dispatches; silently cancelling the oldest (the previous
             # behaviour) dropped real, not-yet-run work. So prune carefully:
             #   1. Only rows past a short GRACE window (let a fresh burst drain).
-            #   2. Prefer GENERIC pings (no routine_id) over routine dispatches.
+            #   2. Only coalesce generic pings. An operator request, a callback,
+            #      a review and a managed retry each own distinct work.
             #   3. An absolute HARD ceiling still prunes oldest-regardless so
             #      excluding routines can never grow the queue without bound.
             grace_cutoff = (
@@ -2453,14 +2614,22 @@ def _expire_old_pending_tasks():
             if pending_count > soft_cap:
                 excess = pending_count - soft_cap
                 generic = conn.execute(
-                    "UPDATE tasks SET status='cancelled', error='Pruned: brain queue overflow (generic ping)' "
+                    "UPDATE tasks SET status='cancelled', completed_at=?, error='Pruned: brain queue overflow (generic ping)' "
                     "WHERE id IN ("
                     "  SELECT id FROM tasks WHERE type='brain_invoke' AND status='pending' "
-                    "    AND datetime(created_at) < datetime(?) "
-                    "    AND COALESCE(json_extract(payload, '$.routine_id'), '') = '' "
+                    "    AND datetime(created_at) < datetime(?) AND retry_at IS NULL "
+                    "    AND NOT EXISTS (SELECT 1 FROM kv WHERE key=? || tasks.id AND datetime(updated_at)>=datetime(?)) "
+                    "    AND COALESCE(source,'system')='system' "
+                    "    AND CASE WHEN json_valid(payload) THEN "
+                    "      COALESCE(json_extract(payload, '$.routine_id'), '') = '' "
+                    "      AND COALESCE(json_extract(payload, '$.job_id'), '') = '' "
+                    "      AND (json_extract(payload, '$.source') = 'keepalive' OR ("
+                    "        COALESCE(json_extract(payload, '$.source'), '') = '' "
+                    "        AND COALESCE(json_extract(payload, '$.message'), '') = '')) "
+                    "    END "
                     "  ORDER BY priority ASC, created_at ASC LIMIT ?"
                     ")",
-                    (grace_cutoff, excess),
+                    (datetime.now(timezone.utc).isoformat(), grace_cutoff, brain_prefix, grace_cutoff, excess),
                 )
                 pruned_brain += max(int(generic.rowcount or 0), 0)
             # Hard-ceiling backstop: a genuinely runaway queue is pruned oldest-first
@@ -2471,12 +2640,12 @@ def _expire_old_pending_tasks():
             if hard_pending > _BRAIN_QUEUE_HARD_CEILING:
                 overflow = hard_pending - _BRAIN_QUEUE_HARD_CEILING
                 hard = conn.execute(
-                    "UPDATE tasks SET status='cancelled', error='Pruned: brain queue hard ceiling' "
+                    "UPDATE tasks SET status='cancelled', completed_at=?, error='Pruned: brain queue hard ceiling' "
                     "WHERE id IN ("
                     "  SELECT id FROM tasks WHERE type='brain_invoke' AND status='pending' "
                     "  ORDER BY priority ASC, created_at ASC LIMIT ?"
                     ")",
-                    (overflow,),
+                    (datetime.now(timezone.utc).isoformat(), overflow),
                 )
                 pruned_brain += max(int(hard.rowcount or 0), 0)
             if pruned_brain:
@@ -2504,11 +2673,39 @@ async def _execute_claimed_scheduler_job(job: dict) -> bool:
     from forven.async_utils import contain_process_exit
     job_id = str(job.get("id"))
     _per_job_timeout = _job_hard_timeout_seconds(job)
+    dispatched = False
+
+    async def dispatch() -> tuple[str, str | None]:
+        nonlocal dispatched
+        dispatched = True
+        return await run_job(job)
+
     context_token = _CURRENT_SCHEDULER_JOB_ID.set(job_id)
     try:
-        status, error = await asyncio.wait_for(
-            contain_process_exit(run_job(job)), timeout=_per_job_timeout,
-        )
+        if job.get("_scheduled_due") and is_autonomy_paused():
+            status, error = "paused", "System in manual mode — autonomous jobs disabled"
+        else:
+            status, error = await asyncio.wait_for(
+                contain_process_exit(dispatch()), timeout=_per_job_timeout,
+            )
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is None or current.cancelling():
+            # A tick watchdog can interrupt the await after the job has
+            # already acted. Retire that slot, even if its worker has just
+            # finished. A job cancelled before dispatch remains due.
+            if dispatched and job.get("running_since") and job.get("_scheduled_due"):
+                try:
+                    _finish_claimed_scheduler_job(
+                        job, "error", "Job cancelled after dispatch. Check the outcome before retrying.",
+                    )
+                except Exception:
+                    log.exception("Failed to record cancellation of scheduled job %s", job_id)
+            raise
+        # Awaiting an independently cancelled dependency also raises
+        # CancelledError. Only cancellation of the loop itself means stop.
+        log.error("Scheduler job %s lost a cancelled dependency", job_id)
+        status, error = "error", "A job dependency was cancelled before completion."
     except asyncio.TimeoutError:
         log.error(
             "Job %s exceeded per-job hard timeout (%.0fs) — marking error",
@@ -2521,19 +2718,27 @@ async def _execute_claimed_scheduler_job(job: dict) -> bool:
     finally:
         _CURRENT_SCHEDULER_JOB_ID.reset(context_token)
 
+    return _finish_claimed_scheduler_job(job, status, error)
+
+
+def _finish_claimed_scheduler_job(job: dict, status: str, error: str | None) -> bool:
+    """Commit the attempt against its original claim before allowing a later run."""
+    job_id = str(job.get("id"))
     # B-30: a timed-out sync job's worker thread cannot be killed and may still
     # be running. Releasing running_since now would let the next due tick start
     # a duplicate (chronic double-execution of e.g. the gauntlet step loop).
     # Keep the lock; _reap_zombie_job_threads releases it when the thread exits.
-    zombie_held = status == "error" and _try_hold_zombie_job_lock(job_id)
+    claimed_at = job.get("running_since")
+    zombie_held = status == "error" and _job_has_live_zombie_threads(job_id)
     if zombie_held:
         log.error(
-            "Job %s timed out but its worker thread is still running — keeping "
+            "Job %s stopped awaiting a worker thread that is still running — keeping "
             "the scheduler lock to prevent double-execution (released when the "
             "thread exits)",
             job_id,
         )
 
+    schedule_error = False
     try:
         next_run_str = _compute_next_run(
             job["schedule_type"], job["schedule_expr"],
@@ -2548,10 +2753,30 @@ async def _execute_claimed_scheduler_job(job: dict) -> bool:
             next_run_str = (datetime.now(timezone.utc) + timedelta(seconds=fallback_seconds)).isoformat()
         except Exception:
             next_run_str = (datetime.now(timezone.utc) + timedelta(seconds=3600)).isoformat()
-        _update_job_state(job_id, "error", f"scheduler next-run error: {e}", next_run_str, keep_lock=zombie_held)
-        return False
+        schedule_error = True
+        status, error = "error", f"scheduler next-run error: {e}"
 
-    _update_job_state(job_id, status, error, next_run_str, keep_lock=zombie_held)
+    claimed_due = job.get("_scheduled_due")
+    updated = _update_job_state(
+        job_id, status, error, next_run_str, keep_lock=zombie_held,
+        claimed_at=claimed_at, claimed_due=claimed_due,
+    )
+    if zombie_held:
+        _release_job_lock_after_worker_exit(job_id, claimed_at)
+    if not updated:
+        if claimed_at and claimed_due and not zombie_held:
+            # A schedule edit replaces the due slot while its worker still
+            # owns the lock. Release just that lock when the worker exits.
+            with get_db() as conn:
+                conn.execute(
+                    """UPDATE scheduler_jobs SET running_since=NULL
+                       WHERE id=? AND running_since=? AND next_run_at IS NOT ?""",
+                    (job_id, claimed_at, claimed_due),
+                )
+        log.info("Discarding completion from a superseded scheduler claim for %s", job_id)
+        return False
+    if schedule_error:
+        return False
     _record_scheduler_tick_progress()
     if job_id in _DEFERRABLE_JOBS:
         _clear_user_priority_defer(job_id)
@@ -2584,6 +2809,10 @@ def _start_background_scheduler_job(job: dict) -> asyncio.Task[bool] | None:
         try:
             done_task.result()
         except asyncio.CancelledError:
+            # Cancellation before the coroutine's first step skips its
+            # finally block. A restarted scheduler must be able to claim it.
+            if not _job_has_live_background_task(job_id):
+                _SCHEDULER_BACKGROUND_JOB_IDS.discard(job_id)
             log.info("Background scheduler job %s was cancelled", job_id)
         except Exception as exc:
             log.error("Background scheduler job %s crashed: %s", job_id, exc)
@@ -2640,7 +2869,8 @@ async def tick(*, scanner_poll_seconds: float = 30.0) -> None:
     except Exception as exc:
         log.warning("Approval-expiry sweep failed: %s", exc)
     jobs = get_enabled_jobs()
-    # Keep foreground mutations (probation, paper pool, mirror, etc.) in order.
+    # Keep foreground mutations such as paper pool changes in order. The
+    # Propr mirror uses a separate profile lock for scheduled and manual runs.
     # While awaiting one, recheck the scanners and SLA collector. Fresh polls
     # supersede the original snapshot, even for disabled or completed jobs.
     refreshed = asyncio.Event()
@@ -2673,7 +2903,6 @@ async def _dispatch_due_jobs(
     jobs: list[dict], now: datetime, refreshed: asyncio.Event | None = None,
 ) -> None:
     user_active = is_user_active()
-    autonomy_paused = is_autonomy_paused()
     # Local to one dispatch. Never join a prior bar, a different cadence,
     # a manual scan or an execution job claimed by another scheduler.
     scans: dict[tuple[datetime, str], asyncio.Task[bool]] = {}
@@ -2684,7 +2913,9 @@ async def _dispatch_due_jobs(
         # A pause must not release an active background job's DB claim.
         if str(job.get("id")) in _SCHEDULER_BACKGROUND_JOB_IDS:
             continue
-        if autonomy_paused:
+        # Preserve the exact stored timestamp, including legacy ISO formatting.
+        due = job.get("next_run_at")
+        if is_autonomy_paused():
             try:
                 next_run_str = _compute_next_run(
                     job["schedule_type"],
@@ -2695,13 +2926,14 @@ async def _dispatch_due_jobs(
             except Exception as e:
                 msg = f"scheduler next-run error: {e}"
                 log.error("Scheduler schedule compute failed for %s: %s", job.get("id"), msg)
-                _job_error_state(job["id"], msg)
+                _job_error_state(job["id"], msg, unclaimed_due=due)
                 continue
             _skip_due_job(
                 str(job["id"]),
                 status="paused",
                 reason="System in manual mode — autonomous jobs disabled",
                 next_run=next_run_str,
+                unclaimed_due=due,
             )
             continue
         if job.get("id") in _GENERATION_JOB_IDS and is_generation_paused():
@@ -2715,13 +2947,14 @@ async def _dispatch_due_jobs(
             except Exception as e:
                 msg = f"scheduler next-run error: {e}"
                 log.error("Scheduler schedule compute failed for %s: %s", job.get("id"), msg)
-                _job_error_state(job["id"], msg)
+                _job_error_state(job["id"], msg, unclaimed_due=due)
                 continue
             _skip_due_job(
                 str(job["id"]),
                 status="paused",
                 reason="Strategy generation paused by operator",
                 next_run=next_run_str,
+                unclaimed_due=due,
             )
             log.info(
                 "Skipping generation job %s because strategy generation is paused",
@@ -2744,13 +2977,14 @@ async def _dispatch_due_jobs(
                     )
                 except Exception as e:
                     log.error("Scheduler schedule compute failed for %s: %s", job.get("id"), e)
-                    _job_error_state(job["id"], str(e))
+                    _job_error_state(job["id"], str(e), unclaimed_due=due)
                     continue
                 _skip_due_job(
                     str(job["id"]),
                     status="backpressure",
                     reason=backpressure_reason,
                     next_run=next_run_str,
+                    unclaimed_due=due,
                 )
                 log.warning(
                     "Skipping autonomous job %s — %s",
@@ -2775,13 +3009,14 @@ async def _dispatch_due_jobs(
                         )
                     except Exception as e:
                         log.error("Scheduler schedule compute failed for %s: %s", job.get("id"), e)
-                        _job_error_state(job["id"], str(e))
+                        _job_error_state(job["id"], str(e), unclaimed_due=due)
                         continue
                     _skip_due_job(
                         str(job["id"]),
                         status="saturated",
                         reason=sat_reason,
                         next_run=next_run_str,
+                        unclaimed_due=due,
                     )
                     log.warning(
                         "Skipping intake job %s — %s",
@@ -2813,12 +3048,16 @@ async def _dispatch_due_jobs(
                 job.get("id"),
             )
             continue
+        if _should_run_scheduler_job_in_background(job) and str(job.get("id") or "") in _SCHEDULER_BACKGROUND_JOB_IDS:
+            continue
         if not _try_mark_job_running(
             job["id"],
             now,
             stale_seconds=_job_running_stale_seconds(job),
+            expected_due=due,
         ):
             continue
+        job = {**job, "running_since": now.isoformat(), "_scheduled_due": due}
 
         if _should_run_scheduler_job_in_background(job):
             aligned = (job.get("schedule_type") == "interval" and job["id"] in _BAR_ALIGNED_JOB_IDS
@@ -2897,7 +3136,7 @@ _SCHEDULER_CIRCUIT_BREAKER_TERMINATE = 50
 # recovery — this no-bot deployment has nothing else to restart it. Bounding
 # each tick turns a hang into a TimeoutError that feeds the circuit breaker
 # (which escalates to reinit/terminate -> watchdog restart). Set above the
-# largest in-tick job timeout (db_maintenance = 600s) so legitimate heavy ticks
+# largest in-tick job timeout (600s) so legitimate heavy ticks
 # never trip it; only a genuine wedge does.
 _SCHEDULER_TICK_WATCHDOG_SECONDS = 900.0
 
@@ -3019,6 +3258,9 @@ async def run_scheduler_loop(interval_seconds: int = 30):
     # is a Tauri sidecar (no background daemon), so re-opening the app
     # after a long pause would otherwise queue dozens of catch-up runs.
     try:
+        # API bootstrap can precede the runtime owner clearing inherited locks.
+        # An unreadable timer on one of those rows must be repaired here too.
+        _restore_missing_job_timers()
         catchup = apply_startup_catchup()
         if catchup.get("fast_forwarded"):
             log.info("Startup catch-up summary: %s", catchup)
@@ -3083,7 +3325,7 @@ async def run_scheduler_loop(interval_seconds: int = 30):
                     # off, and keep ticking. The 900s tick watchdog still bounds any
                     # single wedged tick, so this cannot hot-spin.
                     try:
-                        init_runtime_db()
+                        await asyncio.to_thread(init_runtime_db)
                     except Exception as reinit_err:
                         log.error("DB reinit during circuit-breaker recovery failed: %s", reinit_err)
                         raise
@@ -3110,7 +3352,7 @@ async def run_scheduler_loop(interval_seconds: int = 30):
             elif consecutive_errors >= _SCHEDULER_CIRCUIT_BREAKER_REINIT:
                 log.error("Scheduler circuit breaker: %d failures — reinitializing DB", consecutive_errors)
                 try:
-                    init_runtime_db()
+                    await asyncio.to_thread(init_runtime_db)
                 except Exception as reinit_err:
                     log.error("DB reinit failed: %s", reinit_err)
                     raise
@@ -3134,8 +3376,33 @@ async def run_scheduler_loop(interval_seconds: int = 30):
         await asyncio.sleep(await asyncio.to_thread(_scheduler_sleep_seconds, float(interval_seconds)))
 
 
-def seed_forven_jobs():
-    """Create the default Forven 2.0 Continuous Learning scheduler jobs."""
+def _restore_missing_job_timers() -> None:
+    """Repair unset or unreadable timers without claiming overdue jobs."""
+    with get_db() as conn:
+        rows = conn.execute(
+            """SELECT id, schedule_type, schedule_expr, timezone, next_run_at FROM scheduler_jobs
+               WHERE enabled=1 AND COALESCE(TRIM(running_since),'')=''"""
+        ).fetchall()
+        for row in rows:
+            if _parse_job_next_run(dict(row)) is not None:
+                continue
+            try:
+                due = _compute_next_run(
+                    row["schedule_type"], row["schedule_expr"], row["timezone"] or "UTC", job_id=row["id"],
+                )
+            except (ValueError, KeyError, OverflowError, OSError) as exc:
+                log.warning("Cannot restore scheduler timer for %s: %s", row["id"], exc)
+                continue
+            conn.execute(
+                """UPDATE scheduler_jobs SET next_run_at=?
+                   WHERE id=? AND enabled=1 AND COALESCE(TRIM(running_since),'')=''
+                     AND next_run_at IS ? AND schedule_type=? AND schedule_expr=? AND timezone IS ?""",
+                (due, row["id"], row["next_run_at"], row["schedule_type"], row["schedule_expr"], row["timezone"]),
+            )
+
+
+def seed_forven_jobs() -> None:
+    """Install missing defaults without resetting existing schedules or worker claims."""
     init_runtime_db(worker=True)
     default_openai_model = get_default_model_for_provider("openai")
     tuning = _load_runtime_scheduler_tuning()
@@ -3153,7 +3420,7 @@ def seed_forven_jobs():
     # 1. Strategy creation — the strategy-developer writes an idea and builds
     # strategies from it. The cadence follows the ideation throughput setting;
     # the daily budget and in-flight cap (research settings) bound the volume.
-    add_job(
+    _add_default_job(
         job_id="forven-strategy-creation",
         name="Strategy Creation",
         schedule_type="interval",
@@ -3170,7 +3437,7 @@ def seed_forven_jobs():
     # surface defects via request_fix -> the operator bug-triage queue.
 
     # 2. Testing & Validation Check — Every 1 hour (Simulation Agent)
-    add_job(
+    _add_default_job(
         job_id="forven-testing-cycle",
         name="Validation Cycle",
         schedule_type="interval",
@@ -3185,7 +3452,7 @@ def seed_forven_jobs():
     )
 
     # 3. Paper Graduation Eval — Hourly (Risk Manager)
-    add_job(
+    _add_default_job(
         job_id="forven-paper-graduation",
         name="Graduation Check",
         schedule_type="cron",
@@ -3200,7 +3467,7 @@ def seed_forven_jobs():
     )
 
     # 3.2 Risk Audit — every 2 hours
-    add_job(
+    _add_default_job(
         job_id="forven-risk-audit",
         name="Risk Audit Cycle",
         schedule_type="interval",
@@ -3215,7 +3482,7 @@ def seed_forven_jobs():
     )
 
     # 3.5. Decay Tracker — Every 1 hour (auto-demotion for >30% Sharpe decay)
-    add_job(
+    _add_default_job(
         job_id="forven-decay-tracker",
         name="Strategy Decay Tracker",
         schedule_type="interval",
@@ -3231,7 +3498,7 @@ def seed_forven_jobs():
     )
 
     # 4. Weekly Post-Mortem & Pruning — Sunday at 6 PM
-    add_job(
+    _add_default_job(
         job_id="forven-weekly-review",
         name="Weekly Review & Pruning",
         schedule_type="cron",
@@ -3246,7 +3513,7 @@ def seed_forven_jobs():
     )
 
     # 4b. Quant Skills Consolidation — Sunday at 7 PM (after weekly review)
-    add_job(
+    _add_default_job(
         job_id="forven-quant-skills-consolidation",
         name="Quant Skills Consolidation",
         schedule_type="cron",
@@ -3262,7 +3529,7 @@ def seed_forven_jobs():
     # Re-optimizes already-deployed strategies' parameters via optimize_all_deployed. The
     # dispatch handler (kind == "param_optimization") existed but was never seeded, so this
     # documented weekly autonomy never ran on its own.
-    add_job(
+    _add_default_job(
         job_id="forven-param-optimization",
         name="Weekly Param Re-Optimization",
         schedule_type="cron",
@@ -3275,7 +3542,7 @@ def seed_forven_jobs():
     )
 
     # 4c. Stale Quick-Screen Triage — Daily janitor
-    add_job(
+    _add_default_job(
         job_id="forven-stale-triage",
         name="Stale Quick-Screen Triage",
         schedule_type="interval",
@@ -3287,7 +3554,7 @@ def seed_forven_jobs():
 
     # 4c2. Auto-Intake — Periodic scan for newly dropped custom strategy files.
     # Runs every 5 minutes so new .py files in custom/ are picked up quickly.
-    add_job(
+    _add_default_job(
         job_id="forven-auto-intake",
         name="Auto Strategy Intake",
         schedule_type="interval",
@@ -3300,7 +3567,7 @@ def seed_forven_jobs():
     # 4c3. WAL Checkpoint — every 30 min, keep the write-ahead log bounded.
     # checkpoint_wal previously had ZERO callers, so the WAL grew until lock
     # waits started dropping heartbeats. PASSIVE never blocks writers.
-    add_job(
+    _add_default_job(
         job_id="forven-wal-checkpoint",
         name="WAL Checkpoint",
         schedule_type="interval",
@@ -3314,7 +3581,7 @@ def seed_forven_jobs():
     # activity_log, scanner_signal_results, and gate_rejections (windows are
     # operator-tunable in Settings), then a WAL checkpoint. Bounded-batch deletes
     # keep the write lock short. Runs in the early-morning local maintenance window.
-    add_job(
+    _add_default_job(
         job_id="forven-db-maintenance",
         name="DB Retention Maintenance",
         schedule_type="cron",
@@ -3329,7 +3596,7 @@ def seed_forven_jobs():
     # the only copies were ad-hoc ones taken by destructive operator scripts.
     # Runs 20 minutes before the retention prune so the day's snapshot predates
     # any deletion. Uses the online backup API (no exclusive lock).
-    add_job(
+    _add_default_job(
         job_id="forven-db-backup",
         name="Daily Database Backup",
         schedule_type="cron",
@@ -3341,7 +3608,7 @@ def seed_forven_jobs():
 
     # 4c6. Paper pool — hourly: retire clearly-losing/idle paper strategies and
     # admit waiting door-passers into free paper slots (forven.paper_pool).
-    add_job(
+    _add_default_job(
         job_id="forven-paper-pool-tick",
         name="Paper Pool: Retire and Admit",
         schedule_type="interval",
@@ -3355,7 +3622,7 @@ def seed_forven_jobs():
     # Reports (but does not auto-demote by default) strategies whose `type` is
     # neither a known param family nor a registered class. These are typically
     # LLM-fabricated type names that cannot be optimized or traded.
-    add_job(
+    _add_default_job(
         job_id="forven-orphan-type-scan",
         name="Orphan Runtime-Type Scan",
         schedule_type="interval",
@@ -3370,7 +3637,7 @@ def seed_forven_jobs():
     # tighten -> close -> no residuals, exchange truth asserted per leg).
     # Skips cleanly when the configured network is not testnet, sim is active,
     # or the kill switch is on. Report: kv forven:testnet_harness:last_run.
-    add_job(
+    _add_default_job(
         job_id="forven-testnet-harness",
         name="Testnet Execution Harness",
         schedule_type="cron",
@@ -3381,10 +3648,10 @@ def seed_forven_jobs():
     )
 
     # PROPR-1: the strategy-mirror observer exists only while the hidden Propr
-    # flag is on. The tick itself is a cheap no-op unless the mirror toggle is
-    # enabled AND the roster is non-empty, so a 60s cadence costs nothing idle.
+    # flag is on. An enabled mirror still checks outstanding positions and
+    # protective orders when the roster has been emptied.
     if _propr_on():
-        add_job(
+        _add_default_job(
             job_id="forven-propr-mirror",
             name="Propr Strategy Mirror",
             schedule_type="interval",
@@ -3395,7 +3662,7 @@ def seed_forven_jobs():
         )
 
     # 5. Regime + Market Pot refresh — every 4 hours
-    add_job(
+    _add_default_job(
         job_id="forven-regime-update",
         name="Regime Detection Update",
         schedule_type="interval",
@@ -3412,7 +3679,7 @@ def seed_forven_jobs():
     # 5.1. Regime gate MTM follow-up — every 30 minutes. Stamps blocked (or
     # would-have-blocked) entries with the return they'd have made ~48h later,
     # so the Risk page's gate panel proves the gate with data, not faith.
-    add_job(
+    _add_default_job(
         job_id="forven-regime-gate-mtm",
         name="Regime Gate MTM Follow-Up",
         schedule_type="interval",
@@ -3423,7 +3690,7 @@ def seed_forven_jobs():
     )
 
     # 5.5. Execution Slippage Monitor — Every 30 minutes
-    add_job(
+    _add_default_job(
         job_id="forven-slippage-monitor",
         name="Execution Slippage Monitor",
         schedule_type="interval",
@@ -3439,7 +3706,7 @@ def seed_forven_jobs():
 
     # 5.5b. Execution-Quality Watchdog — nightly: flags strategies whose realized
     # expected-vs-actual fill skew exceeds their modeled cost budget
-    add_job(
+    _add_default_job(
         job_id="forven-exec-quality-watchdog",
         name="Execution Quality Watchdog",
         schedule_type="cron",
@@ -3456,7 +3723,7 @@ def seed_forven_jobs():
     # 5.5c. Live-Graduation Recommender — daily paper→live candidate scan.
     # Recommendation-only (operator approval + typed GO-LIVE arming stay in
     # charge); the job no-ops unless live_graduation_recommender_enabled is set.
-    add_job(
+    _add_default_job(
         job_id="forven-live-graduation-scan",
         name="Live Graduation Recommender",
         schedule_type="cron",
@@ -3472,9 +3739,10 @@ def seed_forven_jobs():
     # 5.5e. Read-only netted-cost verification for live probation trades — hourly.
     _add_probation_cost_verify_job()
     _ensure_live_attribution_job()
+    _ensure_live_replay_job()
 
     # 5.6. Adaptive regime recalibration — Every 30 minutes
-    add_job(
+    _add_default_job(
         job_id="forven-recalibration",
         name="Adaptive Regime Recalibration",
         schedule_type="interval",
@@ -3485,7 +3753,7 @@ def seed_forven_jobs():
     )
 
     # 6. Live Scanner Signal Worker (signal-only)
-    add_job(
+    _add_default_job(
         job_id="forven-scanner-signal",
         name="Live Scanner Signal Worker",
         schedule_type="interval",
@@ -3496,7 +3764,7 @@ def seed_forven_jobs():
     )
 
     # 6.5 Live Scanner Execution Worker (positions/actions)
-    add_job(
+    _add_default_job(
         job_id="forven-scanner-hourly",
         name="Live Scanner Execution Worker",
         schedule_type="interval",
@@ -3507,7 +3775,7 @@ def seed_forven_jobs():
     )
 
     # 8. Daily Learning & Post-Mortem — 8 AM
-    add_job(
+    _add_default_job(
         job_id="forven-daily-learning",
         name="Daily Learning & Post-Mortem",
         schedule_type="cron",
@@ -3522,7 +3790,7 @@ def seed_forven_jobs():
     )
 
     # 9. Decay kill-switch — Hourly, runs alongside decay tracker
-    add_job(
+    _add_default_job(
         job_id="forven-decay-kill-switch",
         name="Decay Kill-Switch",
         schedule_type="interval",
@@ -3533,7 +3801,7 @@ def seed_forven_jobs():
     )
 
     # 10. Pending close reconciliation sweep — Every 15 minutes
-    add_job(
+    _add_default_job(
         job_id="forven-reconcile-sweep",
         name="Pending Close Reconcile Sweep",
         schedule_type="interval",
@@ -3546,7 +3814,7 @@ def seed_forven_jobs():
     # 10b. Source reconciliation — cross-venue price-divergence precompute (every 4h).
     # Feeds the cache-only divergence promotion gate; the gate stays fail-open when
     # this has not yet run, so the cadence is non-critical.
-    add_job(
+    _add_default_job(
         job_id="forven-source-reconciliation",
         name="Source Reconciliation Sweep",
         schedule_type="interval",
@@ -3557,7 +3825,7 @@ def seed_forven_jobs():
     )
 
     # 11. Market data collector — Every 15 minutes (funding rates, OI, mark price)
-    add_job(
+    _add_default_job(
         job_id="forven-market-data-collect",
         name="Market Data Collector",
         schedule_type="interval",
@@ -3570,7 +3838,7 @@ def seed_forven_jobs():
     # 11b. Funding history reconciliation — Every 6 hours. Self-heals historical
     # funding coverage for all scanned assets (2y target), so a fresh install or
     # factory reset converges to full coverage without any operator action.
-    add_job(
+    _add_default_job(
         job_id="forven-funding-history-reconcile",
         name="Funding History Reconciliation",
         schedule_type="interval",
@@ -3589,7 +3857,7 @@ def seed_forven_jobs():
     _add_sla_collector_job()
 
     # 13. DataManager OI collection — Every 1 hour
-    add_job(
+    _add_default_job(
         job_id="forven-data-oi-collect",
         name="DataManager OI Collect",
         schedule_type="interval",
@@ -3600,7 +3868,7 @@ def seed_forven_jobs():
     )
 
     # 14. DataManager Funding rate collection — Every 8 hours
-    add_job(
+    _add_default_job(
         job_id="forven-data-funding-collect",
         name="DataManager Funding Collect",
         schedule_type="interval",
@@ -3614,7 +3882,7 @@ def seed_forven_jobs():
     # read-triggered inline recovery: finds strategies stuck in gauntlet/backtesting
     # with no canonical backtest result and schedules recovery so an autonomous
     # (no-UI) deployment doesn't strand phantoms forever. Bounded + idempotent.
-    add_job(
+    _add_default_job(
         job_id="forven-phantom-sweep",
         name="Phantom Recovery Sweep",
         schedule_type="interval",
@@ -3625,7 +3893,7 @@ def seed_forven_jobs():
     )
 
     # 15. DataManager Binance Vision backfill — deep history, resumable hourly runs
-    add_job(
+    _add_default_job(
         job_id="forven-data-bv-backfill",
         name="Binance Vision Bulk Backfill",
         schedule_type="interval",
@@ -3638,7 +3906,7 @@ def seed_forven_jobs():
     )
 
     # 16. Overnight Pipeline Summary — 7 AM daily
-    add_job(
+    _add_default_job(
         job_id="forven-overnight-summary",
         name="Overnight Pipeline Summary",
         schedule_type="cron",
@@ -3650,7 +3918,7 @@ def seed_forven_jobs():
 
     # 16b. Weekly funnel report — Monday 8 AM: registered, archived untestable,
     # reached gauntlet/paper/live, paper pool, forward trades, live-ready.
-    add_job(
+    _add_default_job(
         job_id="forven-weekly-funnel-report",
         name="Weekly Funnel Report",
         schedule_type="cron",
@@ -3661,7 +3929,7 @@ def seed_forven_jobs():
     )
 
     # 16c. Paper-only Cross-Sectional Momentum book — daily at 00:05 UTC.
-    add_job(
+    _add_default_job(
         job_id="forven-xs-momentum-paper",
         name="XS-VolMom Paper Rebalance",
         schedule_type="cron",
@@ -3672,7 +3940,7 @@ def seed_forven_jobs():
     )
 
     # 17. Derivatives: Long/Short Ratio — every 1 hour
-    add_job(
+    _add_default_job(
         job_id="forven-data-lsr-collect",
         name="DataManager Long/Short Ratio Collect",
         schedule_type="interval",
@@ -3683,7 +3951,7 @@ def seed_forven_jobs():
     )
 
     # 18. Derivatives: Taker Buy/Sell Volume — every 1 hour
-    add_job(
+    _add_default_job(
         job_id="forven-data-taker-collect",
         name="DataManager Taker Volume Collect",
         schedule_type="interval",
@@ -3694,7 +3962,7 @@ def seed_forven_jobs():
     )
 
     # 19. Derivatives: Liquidation Data — every 1 hour
-    add_job(
+    _add_default_job(
         job_id="forven-data-liquidation-collect",
         name="DataManager Liquidation Collect",
         schedule_type="interval",
@@ -3705,7 +3973,7 @@ def seed_forven_jobs():
     )
 
     # 20. Sentiment: Fear & Greed Index — every 24 hours
-    add_job(
+    _add_default_job(
         job_id="forven-data-fng-collect",
         name="DataManager Fear & Greed Collect",
         schedule_type="interval",
@@ -3716,7 +3984,7 @@ def seed_forven_jobs():
     )
 
     # 21. Macro: VIX, DXY, Treasury, SPY, sector ETFs — every 24 hours
-    add_job(
+    _add_default_job(
         job_id="forven-data-macro-collect",
         name="DataManager Macro Collect",
         schedule_type="interval",
@@ -3727,7 +3995,7 @@ def seed_forven_jobs():
     )
 
     # 22. Macro: BTC Dominance — every 4 hours
-    add_job(
+    _add_default_job(
         job_id="forven-data-btcdom-collect",
         name="DataManager BTC Dominance Collect",
         schedule_type="interval",
@@ -3738,7 +4006,7 @@ def seed_forven_jobs():
     )
 
     # 22b. Perp basis (premium index) — hourly, crypto-native strategy stream
-    add_job(
+    _add_default_job(
         job_id="forven-data-basis-collect",
         name="DataManager Basis Collect",
         schedule_type="interval",
@@ -3751,7 +4019,7 @@ def seed_forven_jobs():
     # 22d. Hyperliquid funding snapshot — hourly (a missed hour can never be
     # fetched later). The Hyperliquid venue candles of the traded set are kept
     # current by the SLA collector; the job id is kept for existing installs.
-    add_job(
+    _add_default_job(
         job_id="forven-data-hl-venue-collect",
         name=_HL_FUNDING_JOB_NAME,
         schedule_type="interval",
@@ -3766,7 +4034,7 @@ def seed_forven_jobs():
     # the only other caller of resume_workflow is the manual HTTP router.
     # This was the primary silent killer behind "system seems to be hanging
     # and not doing continuous work" surfaced in the 2026-04-25 audit.
-    add_job(
+    _add_default_job(
         job_id="forven-gauntlet-step-loop",
         name="Gauntlet Workflow Advancer",
         schedule_type="interval",
@@ -3780,11 +4048,13 @@ def seed_forven_jobs():
             "max_workflows": int(tuning["gauntlet_step_loop_max_workflows"]),
         },
     )
+    # A scheduler-state reset clears timers but retains job definitions.
+    _restore_missing_job_timers()
     log.info("Seeded Forven Continuous Learning jobs")
 
 
 def reconcile_forven_jobs() -> dict[str, int]:
-    """Remove stale managed jobs and restore missing defaults.
+    """Remove known retired built-ins and restore missing defaults.
 
     Legacy Juddex-prefixed scheduler rows were created by older builds before
     the Forven rename. Leaving them enabled makes the same workflow run twice.
@@ -3793,32 +4063,23 @@ def reconcile_forven_jobs() -> dict[str, int]:
         {"removed": <count>, "added": <count>}
     """
     removed = 0
-    # Add the SLA collector job BEFORE looking for missing defaults: a missing
-    # default triggers the full reseed below, which rewrites every job row and
-    # would reset the operator's schedules and enabled flags on the first boot
-    # after the Data Manager rebuild ships. Idempotent.
+    # Apply targeted migrations before checking for any missing defaults.
     migrate_data_sla_collector()
     migrate_probation_watchdog()
     migrate_probation_cost_verify()
     _ensure_live_attribution_job()
+    _ensure_live_replay_job()
     # Expected ids are dynamic — the Propr mirror job counts as a default only
     # while its flag is on, so disabling it reaps the job here and re-enabling
     # restores it via the reseed below. Retired jobs (portfolio allocator,
     # funding-carry basket, universe books) are reaped the same way.
     expected_ids = _default_job_ids()
+    retired_ids = _RETIRED_DEFAULT_JOB_IDS | (_PROPR_JOB_IDS - expected_ids)
+    known_ids = _DEFAULT_JOB_IDS | _PROPR_JOB_IDS | _RETIRED_DEFAULT_JOB_IDS
+    legacy_ids = {"juddex-" + job_id.removeprefix("forven-") for job_id in known_ids}
     with get_db() as conn:
         existing = {row["id"] for row in conn.execute("SELECT id FROM scheduler_jobs")}
-        stale_jobs = [
-            job_id
-            for job_id in existing
-            if (
-                job_id.startswith(_LEGACY_DEFAULT_JOB_PREFIXES)
-                or (
-                    job_id.startswith("forven-")
-                    and job_id not in expected_ids
-                )
-            )
-        ]
+        stale_jobs = sorted(existing & (retired_ids | legacy_ids))
         if stale_jobs:
             conn.execute(
                 f"DELETE FROM scheduler_jobs WHERE id IN ({','.join('?' for _ in stale_jobs)})",
@@ -3831,10 +4092,10 @@ def reconcile_forven_jobs() -> dict[str, int]:
     missing = expected_ids.difference(current_ids)
 
     if missing:
-        # Full reseed keeps deterministic defaults and restores any removed core jobs.
         seed_forven_jobs()
         added = len(missing)
     else:
+        _restore_missing_job_timers()
         added = 0
 
     # Bring forward the first Binance Vision backfill on installs where it
@@ -3852,7 +4113,7 @@ def ensure_monitoring_jobs() -> int:
     added = 0
 
     if "forven-decay-tracker" not in existing_ids:
-        add_job(
+        _add_default_job(
             job_id="forven-decay-tracker",
             name="Strategy Decay Tracker",
             schedule_type="interval",
@@ -3869,7 +4130,7 @@ def ensure_monitoring_jobs() -> int:
         added += 1
 
     if "forven-slippage-monitor" not in existing_ids:
-        add_job(
+        _add_default_job(
             job_id="forven-slippage-monitor",
             name="Execution Slippage Monitor",
             schedule_type="interval",
@@ -3884,7 +4145,7 @@ def ensure_monitoring_jobs() -> int:
         )
         added += 1
     if "forven-exec-quality-watchdog" not in existing_ids:
-        add_job(
+        _add_default_job(
             job_id="forven-exec-quality-watchdog",
             name="Execution Quality Watchdog",
             schedule_type="cron",
@@ -3899,7 +4160,7 @@ def ensure_monitoring_jobs() -> int:
         )
         added += 1
     if "forven-recalibration" not in existing_ids:
-        add_job(
+        _add_default_job(
             job_id="forven-recalibration",
             name="Adaptive Regime Recalibration",
             schedule_type="interval",
@@ -3911,7 +4172,7 @@ def ensure_monitoring_jobs() -> int:
         added += 1
     if "forven-scanner-signal" not in existing_ids:
         tuning = _load_runtime_scheduler_tuning()
-        add_job(
+        _add_default_job(
             job_id="forven-scanner-signal",
             name="Live Scanner Signal Worker",
             schedule_type="interval",

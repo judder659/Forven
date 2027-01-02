@@ -1,0 +1,47 @@
+# Native mainnet research
+
+**Observation and investigation · 30 December 2026 · Disabled by default**
+
+On a host already running mainnet, the runtime can now check recent trade evidence and identify recurring problems in the paper portfolio. An operator grants a 14-day observation or investigation period from **Agents → Overview → Mainnet research**. After confirmation, no daily prompt or open browser is required.
+
+The local worker writes only to its research journal. It cannot dispatch agent tasks, use protected tests, register strategies, change settings, promote strategies or submit orders. Paper remains the default. The [paper coordinator](phase-5-runtime.md) retains its separate eligibility rules and permissions. The [reviewer qualification hold](phase-5-oauth.md) remains in effect.
+
+## What a report establishes
+
+- The window covers the last seven completed UTC days. A check on December 30 covers December 23 through 29 inclusive. The earlier comparison week covers December 16 through 22. The panel's **Previous** report is the preceding saved cutoff, which can overlap the latest report. A **Repeated** label always requires two adjacent, non-overlapping weeks.
+- A verified close requires both sides to match the configured mainnet account, a current source record covering the relevant peers, and a valid in-ledger receipt for fills and costs. Unverified counts refer to matched closes missing that proof. Unattributed closes are listed separately. Test simulations are excluded. The worker never consults the external archive or a venue, so its coverage can differ from the trading desk.
+- A repeated paper finding requires matching membership and revisions with comparable data. For example, an overlap finding reports correlation, matched half-days, same-side overlap and shared losing days for both weeks. A recorded risk incident directs the operator to reconciliation. Missing evidence or portfolio changes withhold the comparison. A suggested next step is advisory.
+- Each report shows up to ten findings. The worker checks at most 200,000 ledger rows, 8,192 live rows with 32 MiB of signal data, 512 matched closes and 8 MiB of receipt metadata. Paper comparisons use the existing 64-member limit. Excess or unverifiable inputs produce a limitation. Missing counts are distinct from measured zeroes.
+- When more than 64 distinct strategies left paper in the latest week, the worker counts entries, departures and members at the cutoff from recorded transitions. It skips individual scanner histories, so this report cannot establish returns or rule out individual incidents. A turnover study checks whether more than 64 strategies leave in the follow-up week. Each strategy counts once per direction, even if it rejoins.
+
+## Choose what runs
+
+**Observe only** checks local evidence daily. It does not start a study or share the report with a model. Existing grants stay in this mode.
+
+**Investigate** includes the daily checks and one [forward study](../../forven/research_missions/mainnet_studies.py). The worker selects a repeated paper issue first. If there is no qualifying repeat, it can study incomplete wallet-matched receipts, high paper turnover or incomplete paper measurements. It records the baseline, rule, control, evidence fingerprint and deadline before observing seven fresh complete UTC days. The selection day is excluded. A study cannot start if its full window would extend beyond the grant.
+
+For overlap, the comparison keeps all strategies as the control. It calculates the effect of omitting each member and both together with freed capital held in cash. For other questions the follow-up checks recurrence under the original rule. Receipt and measurement studies check whether coverage reaches 100% on a nonempty sample. Missing or revised inputs can make the result inconclusive. Later data cannot replace the named week. A positive result can only suggest independent review.
+
+A current investigation can also provide [limited context](../../forven/research_missions/mainnet_brief.py) to Brain during ordinary scheduled and keepalive turns. The configured provider may receive evidence presence, issue categories and the study state. This adds prompt text to an existing call. There are no extra calls, new tools, account identifiers, amounts, strategy names or free-text findings in that summary. Direct chat, callbacks and outbound channel jobs are excluded. A pending, failed, stale or revoked check supplies no summary. Already assembled prompts retain their original content.
+
+## Operator controls and rollback
+
+1. Keep the normal [upgrade and rollback](../UPGRADE.md) procedure. The named migrations add an observation journal and a separate investigation grant record. No existing pilot, system mode or account setting creates a grant.
+2. Before startup, set `FORVEN_RESEARCH_MAINNET=1` on the API and the ordinary runtime owner. For installations with a long-lived supervisor, an alternative is a private regular file `mainnet-research.enabled` under the profile home containing exactly the ASCII digit 1 and a line feed. On Unix the file must be owned by the runtime user with no group or other access. An explicit environment value takes precedence. Load the opt-in before starting the owner and any queue worker. Adding a marker alone cannot start an already running worker. Apply it only during a planned rollout on an existing mainnet host. Leave it absent on paper, testnet, control-plane-only, shadow-clock and supervised pilot hosts. No change to trading flags, wallet credentials or risk limits is part of this feature.
+3. The service requires an already armed live runtime, explicit mainnet network and public wallet, fresh successful daemon reconciliation for the same wallet routes, and unpaused Full Auto with generation enabled. A stale or degraded account puts work on hold. Operator access follows the existing private research routes.
+4. **Observe only** and **Investigate** each ask for confirmation of the 14-day period. The confirmation is bound to the database, reconciled wallet routes, system revision and command version. The owner polls once per minute. The first check runs when eligible, and subsequent checks are due after UTC midnight. **Check now** queues a refresh without extending the grant. Refreshing the same cutoff does not create a new comparison week.
+5. **Stop checks** revokes the period and fences outstanding results. It remains available during an account or mode hold. Confirm the stopped state before removing the opt-in. Removing the opt-in suspends execution but leaves any unexpired grant in storage. To roll back, stop checks first and use the normal coordinated shutdown and rollback process. Preserve the journal with the rest of the profile.
+
+## Failure and recovery
+
+The worker claims a due check in a short writer transaction. Measurement runs under a query-only SQLite snapshot with an eight-second cooperative budget and SQLite progress handler. The paper scan reserves two seconds of the budget for remaining work. If it runs out of time, the worker can still publish the receipt counts with a paper coverage limitation. A second short transaction checks the claim, runtime lock, current permission, account and system revision before publication. Stop can proceed during measurement. A changed system revision requires a fresh grant even after returning to Full Auto. A database copy at another path or with a new file identity cannot inherit a grant.
+
+An interrupted claim can be reclaimed after five minutes. A failed measurement retries after 30 minutes while the period remains active. An overdue check surfaces a runtime message after two missed polls. The API returns only bounded evidence and fixed status messages. Saved reports describe the observed snapshot and do not confer eligibility for action.
+
+## Verification and remaining work
+
+The [service tests](../../tests/test_research_mainnet.py) exercise the operator routes, runtime ownership, a complete scheduled overlap report, concurrent commands, expiry, account changes and Stop during measurement. The [evidence fixtures](../../tests/test_research_mainnet_evidence.py) cover attribution, stale receipts, incomplete membership and incident routing. The [runtime tests](../../tests/test_mainnet_research_runtime.py) cover startup, contention, shutdown and handoff. All use disposable ledgers and recorded account state. No live rollout or sustained-load result is implied.
+
+A synthetic mixed ledger with 45 paper members, 37 simulated mainnet strategies, 8,760 trades and 15,120 scanner rows completed one observation in 1.96 seconds on the development host. It counted 420 unverified recent closes, zero verified closes and a recurring paper overlap. A second run allowed a concurrent writer to commit 46 synthetic scanner records without a failed write. In another exercise, a fresh Python process opened the same disposable database, honored the active grant, completed one check and skipped a duplicate. These short checks provide no sustained or production performance guarantee.
+
+Next, exercise sustained scanner activity and full service restarts against a production-sized disposable ledger. Verify independent challenge, candidate submission and ordinary validation before allowing new strategies to progress from these studies. Keep execution in the kernel and existing operator controls. The [release criteria](release-readiness.md) and [Phase 5 handoff](phase-5-handoff.md) still apply.

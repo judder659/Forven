@@ -293,6 +293,7 @@ def coin_breakdown(
                 "home": coin == home,
                 "in_container": coin in order,
                 "closed_count": 0,
+                "measured_count": 0,
                 "wins": 0,
                 "win_rate_pct": None,
                 "realized_pnl_usd": 0.0,
@@ -311,6 +312,7 @@ def coin_breakdown(
         entry["closed_count"] += 1
         pnl = _finite(trade.get("pnl"))
         if pnl is not None:
+            entry["measured_count"] += 1
             entry["realized_pnl_usd"] += pnl
             if pnl > 0:
                 entry["wins"] += 1
@@ -326,10 +328,14 @@ def coin_breakdown(
             entry["open_sides"].append(side)
         entry["unrealized_pnl_usd"] += _finite(position.get("unrealized_pnl")) or 0.0
 
+    from forven.trade_measurement import report_totals
+
     for entry in rows.values():
-        if entry["closed_count"]:
-            entry["win_rate_pct"] = round(entry["wins"] / entry["closed_count"] * 100.0, 4)
-        entry["realized_pnl_usd"] = round(entry["realized_pnl_usd"], 4)
+        measured = entry["measured_count"]
+        if measured:
+            entry["win_rate_pct"] = round(entry["wins"] / measured * 100.0, 4)
+        entry.update(report_totals(entry["closed_count"], measured, entry["realized_pnl_usd"], digits=4))
+        entry["realized_pnl_usd"] = entry["net_pnl_usd"]
         entry["unrealized_pnl_usd"] = round(entry["unrealized_pnl_usd"], 4)
 
     rank = {coin: index for index, coin in enumerate(order)}

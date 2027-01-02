@@ -119,6 +119,17 @@ class TrashConflict(Exception):
         self.conflicts = conflicts
 
 
+class TrashMissing(Exception):
+    """Restore refused because a file is absent from the lake and the trash."""
+
+    def __init__(self, trash_id: str, missing: list[str]) -> None:
+        super().__init__(
+            f"cannot restore {trash_id}: {len(missing)} path(s) are missing from both the trash "
+            f"and the lake ({', '.join(missing[:3])}). The remaining trash files were kept."
+        )
+        self.missing = missing
+
+
 # ---------------------------------------------------------------- helpers
 
 
@@ -697,6 +708,14 @@ def _trash_item(manifest: dict[str, Any], root: Path, retention_days: float) -> 
     }
 
 
+def _trash_payload_size(item_dir: Path, manifest: dict[str, Any]) -> int:
+    return sum(
+        int(entry.get("bytes") or 0)
+        for entry in manifest["entries"]
+        if (item_dir / _PAYLOAD / entry["rel"]).exists()
+    )
+
+
 def _replace(src: Path, dst: Path) -> None:
     from forven.data import _replace_with_retry
 
@@ -715,8 +734,8 @@ def trash_paths(
     root: Path | None = None,
 ) -> dict[str, Any] | None:
     """Move files/folders (all inside the data root) into one new trash item.
-    All-or-nothing: a failed move rolls back the ones already made, so a
-    series never ends up half in the trash. None when nothing exists."""
+    Failed moves roll back completed renames. The manifest lets a subsequent
+    restore complete a move interrupted by process death. None when nothing exists."""
     root = Path(root) if root is not None else storage_root()
     entries: list[dict[str, Any]] = []
     for raw in paths:
@@ -784,7 +803,9 @@ def list_trash(*, root: Path | None = None) -> dict[str, Any]:
     for item_dir in _trash_dirs(root):
         manifest = _read_manifest(item_dir)
         if manifest is not None:
-            items.append(_trash_item(manifest, root, retention))
+            item = _trash_item(manifest, root, retention)
+            item["bytes"] = _trash_payload_size(item_dir, manifest)
+            items.append(item)
     return {"items": items, "bytes": int(sum(i["bytes"] for i in items)), "retention_days": int(retention)}
 
 
@@ -795,8 +816,11 @@ def _canonical_series(series: Any) -> tuple[str, str] | None:
 
 
 def restore_trash(trash_id: str, *, root: Path | None = None) -> dict[str, Any]:
-    """Move a trash item back. Raises KeyError (unknown id) or TrashConflict
-    (an original path exists again — nothing is overwritten)."""
+    """Move a trash item back, resuming renames after an interruption.
+
+    Raises KeyError if the item is gone, TrashConflict if a payload would
+    overwrite an existing path, or TrashMissing if neither copy exists.
+    """
     import contextlib
 
     root = Path(root) if root is not None else storage_root()
@@ -804,29 +828,41 @@ def restore_trash(trash_id: str, *, root: Path | None = None) -> dict[str, Any]:
         raise KeyError(trash_id)
     item_dir = trash_root(root) / trash_id
     retention = storage_settings()["trash_retention_days"]
-    with _trash_lock:
+    manifest = _read_manifest(item_dir)
+    if manifest is None:
+        raise KeyError(trash_id)
+    canonical = _canonical_series(manifest.get("series"))
+    lock = contextlib.nullcontext()
+    if canonical and canonical[0] and canonical[1]:
+        from forven.data import _get_dataset_lock
+
+        lock = _get_dataset_lock(*canonical)
+    # Canonical deletes take the dataset lock before the trash lock. The item
+    # may have been purged or restored while we waited for the same locks.
+    with lock, _trash_lock:
         manifest = _read_manifest(item_dir)
         if manifest is None:
             raise KeyError(trash_id)
-        canonical = _canonical_series(manifest.get("series"))
-        lock = contextlib.nullcontext()
-        if canonical and canonical[0] and canonical[1]:
-            from forven.data import _get_dataset_lock
-
-            lock = _get_dataset_lock(*canonical)
-        with lock:
-            entries = manifest["entries"]
-            conflicts = [str(root / e["rel"]) for e in entries if (root / e["rel"]).exists()]
-            if conflicts:
-                raise TrashConflict(trash_id, conflicts)
-            for entry in entries:
-                source = item_dir / _PAYLOAD / entry["rel"]
-                if not source.exists():
-                    log.warning("trash %s: %s is missing from the trash; skipped", trash_id, entry["rel"])
-                    continue
-                target = root / entry["rel"]
-                target.parent.mkdir(parents=True, exist_ok=True)
-                _replace(source, target)
+        moves: list[tuple[Path, Path]] = []
+        conflicts, missing = [], []
+        for entry in manifest["entries"]:
+            source = item_dir / _PAYLOAD / entry["rel"]
+            target = root / entry["rel"]
+            exists = os.path.lexists(target)
+            if source.exists():
+                if exists:
+                    conflicts.append(str(target))
+                else:
+                    moves.append((source, target))
+            elif not exists:
+                missing.append(str(target))
+        if conflicts:
+            raise TrashConflict(trash_id, conflicts)
+        if missing:
+            raise TrashMissing(trash_id, missing)
+        for source, target in moves:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _replace(source, target)
         _remove_tree(item_dir, root)
     item = _trash_item(manifest, root, retention)
     _after_lake_change(canonical is not None)
@@ -870,7 +906,7 @@ def purge_trash(
             manifest = _read_manifest(item_dir)
             if manifest is not None:
                 deleted = _parse_iso(manifest.get("deleted_at")) or moment
-                size = int(manifest.get("bytes") or 0)
+                size = _trash_payload_size(item_dir, manifest)
             else:
                 deleted = datetime.fromtimestamp(_mtime(item_dir), tz=timezone.utc)
                 size = _tree_size(item_dir)[0]

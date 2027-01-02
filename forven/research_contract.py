@@ -88,7 +88,7 @@ _DEFAULT_RESEARCH_SETTINGS: dict[str, Any] = {
     #   roll: "quarterly" (cutoff = current quarter start - lag_quarters) or
     #     "manual" (cutoff below). established_at is stamped when first enabled;
     #     strategies created earlier saw the held-back data and are exempt.
-    #   paper_mode: off | observe | enforce (block paper promotion without a pass).
+    #   paper_mode: off | observe | enforce at the stage selected by the paper door.
     #   max_family_shots: held-back tests per strategy family per cutoff (0 = no cap).
     "research_holdout": {
         "enabled": True,
@@ -98,7 +98,7 @@ _DEFAULT_RESEARCH_SETTINGS: dict[str, Any] = {
         "established_at": "",
         "paper_mode": "enforce",
         "min_trades": 5,
-        "max_family_shots": 3,
+        "max_family_shots": 5,
     },
     # Automatic search grid (forven.strategies.optimizer._auto_search_grid): a
     # sandboxed strategy that declares no parameter_space() is optimized over
@@ -179,26 +179,34 @@ def get_effective_research_settings(raw_settings: Mapping[str, Any] | None = Non
     if raw_settings is None:
         from forven.db import kv_get
 
-        try:
-            raw_settings = kv_get("forven:settings", {})
-        except Exception:
-            raw_settings = {}
+        raw_settings = kv_get("forven:settings", {})
     if not isinstance(raw_settings, Mapping):
-        return settings
-    raw_research_settings = raw_settings.get("research_settings")
+        raise ValueError("Research settings are unreadable.")
+    raw_research_settings = raw_settings.get("research_settings", {})
     if not isinstance(raw_research_settings, Mapping):
-        return settings
+        raise ValueError("Research settings are unreadable.")
     return drop_retired_research_keys(_merge_settings(settings, raw_research_settings), raw_research_settings)
 
 
-def research_read_cutoff() -> Any:
-    """Where research candle reads stop (``forven.research_holdout``), or None."""
-    from forven.research_holdout import normalize_settings, read_cutoff
+def research_holdout_settings(raw_settings: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Normalize one profile snapshot, keeping a broken policy distinct from an absent override."""
+    from forven.research_holdout import UNREADABLE_POLICY, normalize_settings
 
     try:
-        return read_cutoff(normalize_settings(get_effective_research_settings().get("research_holdout")))
+        settings = get_effective_research_settings() if raw_settings is None else get_effective_research_settings(raw_settings)
+        block = settings.get("research_holdout", {})
+        if not isinstance(block, Mapping):
+            raise ValueError(UNREADABLE_POLICY)
+        return normalize_settings(block)
     except Exception:
-        return None
+        return normalize_settings({"configuration_error": UNREADABLE_POLICY})
+
+
+def research_read_cutoff() -> Any:
+    """Where research candle reads stop. A policy error blocks access before a dataset is opened."""
+    from forven.research_holdout import read_cutoff
+
+    return read_cutoff(research_holdout_settings())
 
 
 def get_research_sources_block(raw_settings: Mapping[str, Any] | None = None) -> dict[str, Any]:

@@ -31,7 +31,7 @@ def test_shell_keeps_verified_exposure_without_hydrating_histories(
         "api_domains.data.get_cached_datasets_stub", "api_domains.analytics.list_scanner_scans_stub",
         "api_domains.analytics.get_research_feed_metrics_stub", "control_plane.approvals.get_approvals_list",
     ):
-        monkeypatch.setattr(f"forven.{path}", lambda: pytest.fail("unneeded detail read"))
+        monkeypatch.setattr(f"forven.{path}", lambda **kwargs: pytest.fail("unneeded detail read"))
     result = get_system_heartbeat(view="shell")
     shell.assert_called_once_with(verify_exchange=None)
     assert set(result) == {
@@ -42,6 +42,25 @@ def test_shell_keeps_verified_exposure_without_hydrating_histories(
     assert result["risk"]["kill_switch_active"] is True
     assert result["nav_indicators"]["/live-trades"]["item_ids"] == ["ex-123"]
     assert result["open_trades"] == shell.return_value
+
+
+@pytest.mark.parametrize("view", ["shell", "full"])
+def test_heartbeat_risk_observes_position_reconciliation(
+    shell: Mock, monkeypatch: pytest.MonkeyPatch, view: str,
+) -> None:
+    ledger = [{"id": "closed-on-refresh", "execution_type": "live"}]
+
+    def reconcile(*, verify_exchange: bool | None) -> list[dict]:
+        assert verify_exchange is None
+        ledger.clear()
+        return ledger
+
+    shell.side_effect = reconcile
+    monkeypatch.setattr(status, "get_risk", lambda: {"open_positions": len(ledger)})
+    result = get_system_heartbeat(view=view)
+    shell.assert_called_once_with(verify_exchange=None)
+    assert result["open_trades"] == []
+    assert result["risk"]["open_positions"] == 0
 
 
 @pytest.mark.parametrize("view", ["shell", "full"])

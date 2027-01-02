@@ -14,6 +14,32 @@ from forven import db
 from forven.dataeng import jobs
 
 
+def test_pruning_uses_terminal_time_and_preserves_active_jobs(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(jobs, "_now_iso", lambda: "2027-01-01T00:00:00Z")
+    old = "2020-01-01T00:00:00Z"
+    rows = [
+        ("boundary", "failed", 0, old, "2026-10-03T01:00:00+01:00", old),
+        ("expired", "interrupted", 0, old, "2026-10-02T23:59:59Z", old),
+        ("legacy", "succeeded", 0, old, None, old),
+        ("recent-legacy", "cancelled", 0, old, None, "2026-12-31T21:00:00Z"),
+        ("newest-finish", "interrupted", 1, old, "2026-12-31T23:00:00Z", old),
+        ("newer-start", "succeeded", 1, "2026-12-30T10:00:00Z", "2026-12-30T11:00:00Z", old),
+        ("running", "running", 1, "2026-12-31T23:30:00Z", None, old),
+    ]
+    with db.get_db() as conn:
+        conn.executemany(
+            "INSERT INTO data_jobs (id,kind,title,status,routine,created_at,finished_at,updated_at) "
+            "VALUES (?, 'download', 'test', ?, ?, ?, ?, ?)", rows,
+        )
+    assert jobs.prune_jobs(keep_days=90, keep_routine=1) == 3
+    assert {row[0] for row in rows if jobs.get_job(row[0])} == {
+        "boundary", "recent-legacy", "newest-finish", "running",
+    }
+    assert jobs.prune_jobs(keep_days=90, keep_routine=1) == 0
+
+
 def _other_api(database: Path, code: str, *arguments: str) -> str:
     env = {
         "PATH": os.environ.get("PATH", ""),

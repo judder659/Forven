@@ -24,6 +24,13 @@ import pytest
 
 import forven.exchange.hyperliquid as hl_mod
 import forven.scanner as scanner_mod
+from forven.exchange.entry_guard import account_tag
+
+
+@pytest.fixture(autouse=True)
+def _recording_wallet(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hl_mod, "_configured_main_wallet", lambda: "sweep-wallet")
+    monkeypatch.setattr(hl_mod, "get_user_fills", lambda *args, **kwargs: [])
 
 
 def _iso(minutes_ago: float) -> str:
@@ -100,7 +107,7 @@ def test_open_exchange_position_is_not_closed_as_flat(monkeypatch, forven_db):
 
     monkeypatch.setattr(
         hl_mod, "get_positions",
-        lambda testnet=True: _positions_payload({"coin": "BTC", "szi": "0.5"}),
+        lambda testnet=True, **kw: _positions_payload({"coin": "BTC", "szi": "0.5"}),
     )
 
     def _failing_close(*args, **kwargs):
@@ -124,7 +131,7 @@ def test_flat_exchange_closes_locally(monkeypatch, forven_db):
 
     monkeypatch.setattr(
         hl_mod, "get_positions",
-        lambda testnet=True: _positions_payload({"coin": "ETH", "szi": "2.0"}),
+        lambda testnet=True, **kw: _positions_payload({"coin": "ETH", "szi": "2.0"}),
     )
     monkeypatch.setattr(
         hl_mod, "close_position",
@@ -149,7 +156,7 @@ def test_zero_size_wrapper_position_counts_as_flat(monkeypatch, forven_db):
 
     monkeypatch.setattr(
         hl_mod, "get_positions",
-        lambda testnet=True: _positions_payload({"coin": "BTC", "szi": "0"}),
+        lambda testnet=True, **kw: _positions_payload({"coin": "BTC", "szi": "0"}),
     )
 
     summary = scanner_mod.sweep_pending_close_reconcile()
@@ -169,7 +176,8 @@ def test_retry_close_passes_size_side_and_testnet(monkeypatch, forven_db):
 
     seen_get = {}
 
-    def _fake_get_positions(testnet=True):
+    def _fake_get_positions(testnet=True, *, expected_wallet):
+        assert expected_wallet == (False, account_tag("sweep-wallet"))
         seen_get["testnet"] = testnet
         return _positions_payload({"coin": "SOL", "szi": "3.25"})
 
@@ -177,9 +185,11 @@ def test_retry_close_passes_size_side_and_testnet(monkeypatch, forven_db):
 
     calls = []
 
-    def _fake_close(asset, size, side="sell", testnet=True):
+    def _fake_close(asset, size, side="sell", testnet=True, **kw):
+        assert kw["expected_wallet"] == (False, account_tag("sweep-wallet"))
+        kw["sweep_check"]("sweep-wallet", testnet, limit=95.0, units=size)
         calls.append({"asset": asset, "size": size, "side": side, "testnet": testnet})
-        return {"status": "ok", "exit_price": 95.5, "close_price": 95.0, "filled_size": size}
+        return {"status": "ok", "exit_price": 95.5, "close_price": 95.0, "filled_size": size, "order_id": 53}
 
     monkeypatch.setattr(hl_mod, "close_position", _fake_close)
 
@@ -206,12 +216,13 @@ def test_retry_close_short_uses_buy_side_and_exchange_size_fallback(monkeypatch,
 
     monkeypatch.setattr(
         hl_mod, "get_positions",
-        lambda testnet=True: _positions_payload({"coin": "ETH", "szi": "-1.5"}),
+        lambda testnet=True, **kw: _positions_payload({"coin": "ETH", "szi": "-1.5"}),
     )
 
     calls = []
 
-    def _fake_close(asset, size, side="sell", testnet=True):
+    def _fake_close(asset, size, side="sell", testnet=True, **kw):
+        kw["sweep_check"]("sweep-wallet", testnet, limit=105.0, units=size)
         calls.append({"asset": asset, "size": size, "side": side})
         return {"status": "ok"}
 
@@ -229,7 +240,7 @@ def test_retry_close_error_dict_keeps_trade_open(monkeypatch, forven_db):
 
     monkeypatch.setattr(
         hl_mod, "get_positions",
-        lambda testnet=True: _positions_payload({"coin": "BTC", "szi": "0.5"}),
+        lambda testnet=True, **kw: _positions_payload({"coin": "BTC", "szi": "0.5"}),
     )
     monkeypatch.setattr(
         hl_mod, "close_position",
@@ -272,7 +283,7 @@ def test_aged_trade_is_swept_after_grace(monkeypatch, forven_db):
     _insert_trade("T-AGED", asset="BTC", opened_at=_iso(240),
                   signal_data=_aged_pending(minutes_ago=45))
 
-    monkeypatch.setattr(hl_mod, "get_positions", lambda testnet=True: _positions_payload())
+    monkeypatch.setattr(hl_mod, "get_positions", lambda testnet=True, **kw: _positions_payload())
 
     summary = scanner_mod.sweep_pending_close_reconcile()
 
@@ -404,7 +415,7 @@ def test_paper_trade_with_exchange_order_id_is_reconciled_normally(monkeypatch, 
     sd["entry_exchange_order_id"] = "12345"
     _insert_trade("T-PAPER-EX", asset="BTC", execution_type="paper", signal_data=sd)
 
-    monkeypatch.setattr(hl_mod, "get_positions", lambda testnet=True: _positions_payload())
+    monkeypatch.setattr(hl_mod, "get_positions", lambda testnet=True, **kw: _positions_payload())
 
     summary = scanner_mod.sweep_pending_close_reconcile()
 
@@ -475,9 +486,11 @@ def test_subaccount_short_not_ghost_closed_when_master_flat(monkeypatch, forven_
     captured: dict = {}
 
     def _close(asset, size, side, testnet=True, vault_address=None, **kw):
+        assert kw["expected_wallet"] == (testnet, account_tag(short_addr))
+        kw["sweep_check"](vault_address, testnet, limit=105.0, units=size)
         captured["vault_address"] = vault_address
         captured["side"] = side
-        return {"exit_price": 100.0, "filled_size": size}
+        return {"exit_price": 100.0, "filled_size": size, "order_id": 64}
 
     monkeypatch.setattr(hl_mod, "get_positions", _positions)
     monkeypatch.setattr(hl_mod, "close_position", _close)
@@ -533,7 +546,9 @@ def test_incomplete_wallet_retains_pending_live_exit(
 
     summary = scanner_mod.sweep_pending_close_reconcile()
 
-    assert reads == [{"testnet": False, "account_address": "0xshortbook"}]
+    assert reads == [{
+        "testnet": False, "account_address": "0xshortbook", "expected_wallet": (False, account_tag("0xshortbook")),
+    }]
     trade = _get_trade("T-VERIFY")
     assert trade["status"] == "OPEN"
     assert json.loads(trade["signal_data"])["pending_close_reconcile"] is True

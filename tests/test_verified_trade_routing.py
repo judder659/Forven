@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import ANY, Mock, call
 from urllib.parse import quote
 
 from fastapi.testclient import TestClient
@@ -13,6 +13,7 @@ import pytest
 from forven import db
 from forven.api_domains import trading
 from forven.exchange import hyperliquid as hl, risk
+from forven.exchange.entry_guard import account_tag
 from tests.test_paper_control import _get_trade, _insert_live_trade
 
 VAULT = "0x" + "b2" * 20
@@ -63,11 +64,14 @@ def _tracked(book: str | None = "alpha") -> None:
 def test_incomplete_book_snapshot_cannot_ghost_close_or_cancel_protection(source: Mock, failure: object) -> None:
     _tracked()
 
-    def snapshot(*, testnet: bool, account_address: str | None = None) -> object:
+    def snapshot(
+        *, testnet: bool, account_address: str | None = None, expected_wallet: tuple[bool, str] | None = None,
+    ) -> object:
         assert testnet
         if account_address is None:
             return _positions("ETH")
         assert account_address == VAULT
+        assert expected_wallet == (True, account_tag(VAULT))
         if isinstance(failure, Exception):
             raise failure
         return failure
@@ -98,7 +102,8 @@ def test_verified_absence_retires_only_the_recorded_stop_and_target_in_this_book
     assert _get_trade("ROUTED")["status"] == "CLOSED"
     assert any(row["id"] == "hl:testnet:BTC:long" for row in rows)
     assert hl.cancel_order.call_args_list == [
-        call("BTC", 101, testnet=True, vault_address=VAULT), call("BTC", 102, testnet=True, vault_address=VAULT),
+        call("BTC", oid, testnet=True, vault_address=VAULT, expected_wallet=(True, account_tag(VAULT)))
+        for oid in (101, 102)
     ]
 
 
@@ -109,7 +114,9 @@ def test_stored_force_close_is_routed_to_its_book_not_the_netted_master(
     monkeypatch.setattr("forven.live_netting.active_for", lambda account: account is None)
     result = trading.force_close_trade("ROUTED", REASON)
     assert result["ok"] and _get_trade("ROUTED")["status"] == "CLOSED"
-    hl.close_position.assert_called_once_with("BTC", 1.0, "sell", testnet=True, vault_address=VAULT)
+    hl.close_position.assert_called_once_with(
+        "BTC", 1.0, "sell", testnet=True, vault_address=VAULT, close_lot=("ROUTED", 1.0),
+    )
 
 
 def test_removed_book_never_routes_to_master(source: Mock) -> None:
@@ -138,7 +145,10 @@ def test_exchange_only_ids_round_trip_through_compat_http_without_exposing_addre
         assert closed.status_code == 200 and closed.json()["trade_id"] == routed["id"]
     finally:
         client.close()
-    hl.close_position.assert_called_once_with("BTC", 1.0, "sell", testnet=True, vault_address=VAULT)
+    hl.close_position.assert_called_once_with(
+        "BTC", 1.0, "sell", testnet=True, vault_address=VAULT,
+        expected_wallet=(True, account_tag(VAULT)), repair_check=ANY,
+    )
     assert hl.cancel_order.call_count == 3
     assert all(request.kwargs["vault_address"] == VAULT for request in hl.cancel_order.call_args_list)
 
@@ -194,7 +204,10 @@ def test_direction_book_uses_its_own_protection_and_size(source: Mock) -> None:
     [short] = [row for row in rows if row.get("book") == "short"]
     result = trading.force_close_trade(short["id"], REASON)
     assert result["ok"]
-    hl.close_position.assert_called_once_with("BTC", 2.0, "buy", testnet=True, vault_address=VAULT)
+    hl.close_position.assert_called_once_with(
+        "BTC", 2.0, "buy", testnet=True, vault_address=VAULT,
+        expected_wallet=(True, account_tag(VAULT)), repair_check=ANY,
+    )
     assert all(request.kwargs["vault_address"] == VAULT for request in hl.cancel_order.call_args_list)
 
 
@@ -295,8 +308,16 @@ def test_scoped_master_id_round_trips_on_the_selected_account(
     result = trading.force_close_trade(master["id"], REASON)
     assert result["ok"] and result["trade_id"] == master["id"]
     assert not result["cancel_error"]
-    source.assert_called_once_with(testnet=True, account_address=None)
-    hl.close_position.assert_called_once_with("BTC", 1.0, "sell", testnet=True)
+    identity = (True, account_tag(OTHER))
+    source.assert_called_once_with(testnet=True, account_address=None, expected_wallet=identity)
+    hl.close_position.assert_called_once_with(
+        "BTC", 1.0, "sell", testnet=True, expected_wallet=identity, repair_check=ANY,
+    )
+    check = hl.close_position.call_args.kwargs["repair_check"]
+    check(OTHER, True)
+    _tracked(None)
+    with pytest.raises(ValueError, match="ownership changed"):
+        check(OTHER, True)
 
 
 def test_incomplete_master_scope_is_never_treated_as_an_unconfigured_account(

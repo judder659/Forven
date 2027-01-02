@@ -27,13 +27,13 @@ export interface EquityPoint {
 
 export interface StrategyPerformance {
 	/** Closed trades, net of fees and funding. */
-	realized: number;
+	realized: number | null;
 	/** Open P&L at the live mark. */
 	open: number;
 	/** Paper only: fees and funding the book has already charged the open legs. */
-	openCosts: number;
+	openCosts: number | null;
 	/** realized + open + openCosts: everything since inception. */
-	total: number;
+	total: number | null;
 	returnPct: number | null;
 	/** What the return is measured against, in words. */
 	returnBasis: string;
@@ -95,7 +95,7 @@ function curveFrom(since: number | null, start: number, timeline: TradeStats['ti
 export function strategyPerformance(input: {
 	mode: DeskMode;
 	session: PaperTradingSession;
-	stats: TradeStats;
+	stats: Pick<TradeStats, 'net' | 'firstOpened' | 'n' | 'wins' | 'losses' | 'timeline' | 'sliced' | 'sliceSum'>;
 	legs: Leg[];
 	legMath: (LegMath | null)[];
 	stageSince: unknown;
@@ -115,7 +115,7 @@ export function strategyPerformance(input: {
 		trades: stats.n,
 		wins: stats.wins,
 		losses: stats.losses,
-		winRate: stats.n ? stats.wins / stats.n : null,
+		winRate: stats.n && realized !== null ? stats.wins / stats.n : null,
 	};
 
 	if (mode === 'paper') {
@@ -123,15 +123,16 @@ export function strategyPerformance(input: {
 		const start = initial !== null && initial > 0 ? initial : PAPER_START_USD;
 		const book = num(session.capital);
 		// The book already holds the server's open P&L; swap in the live-mark figure.
-		const total = book !== null ? book - serverOpen - start + open : realized + open;
-		const balance = start + total;
-		const curve = curveFrom(since, start, stats.timeline, balance, now);
+		// A book balance cannot complete a missing close or its costs.
+		const total = realized === null ? null : book !== null ? book - serverOpen - start + open : realized + open;
+		const balance = total === null ? null : start + total;
+		const curve = balance === null ? [] : curveFrom(since, start, stats.timeline, balance, now);
 		const dd = drawdown(curve.map((point) => point.value));
 		return {
 			...shared,
-			openCosts: total - realized - open,
+			openCosts: total === null || realized === null ? null : total - realized - open,
 			total,
-			returnPct: (total / start) * 100,
+			returnPct: total === null ? null : (total / start) * 100,
 			returnBasis: `of its ${fmtUsd(start, { digits: 0 })} paper book`,
 			balance,
 			capital: start,
@@ -145,20 +146,20 @@ export function strategyPerformance(input: {
 
 	const slice = num(input.sliceUsd);
 	const today = slice !== null && slice > 0 ? slice : null;
-	const total = realized + open;
+	const total = realized === null ? null : realized + open;
 	// The average slice its trades were sized from; today's slice before the first recorded one.
 	const average = stats.sliced ? stats.sliceSum / stats.sliced : null;
 	const returnBase = average ?? today;
 	const returnBasis = average !== null
 		? `of the ${fmtUsd(average)} average capital slice its trades were sized from${stats.sliced < stats.n ? ` (${stats.n - stats.sliced} older trade${stats.n - stats.sliced === 1 ? '' : 's'} recorded no slice)` : ''}`
 		: today !== null ? `of today's ${fmtUsd(today)} capital slice` : '';
-	const curve = curveFrom(since, 0, stats.timeline, total, now);
+	const curve = total === null ? [] : curveFrom(since, 0, stats.timeline, total, now);
 	const dd = drawdown(curve.map((point) => point.value));
 	return {
 		...shared,
 		openCosts: 0,
 		total,
-		returnPct: returnBase !== null ? (total / returnBase) * 100 : null,
+		returnPct: returnBase !== null && total !== null ? (total / returnBase) * 100 : null,
 		returnBasis,
 		balance: null,
 		capital: today,

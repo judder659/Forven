@@ -21,11 +21,13 @@
 	let expanded: Record<string, boolean> = {};
 
 	const STAGE_ORDER = ['quick_screen', 'gauntlet', 'paper', 'probation', 'live_graduated'] as const;
-	const STAGE_TITLES: Record<string, string> = {
+	$: sharedPool = data?.gates?.paper_pool?.shared_pool_active === true;
+	let STAGE_TITLES: Record<string, string>;
+	$: STAGE_TITLES = {
 		quick_screen: 'Quick Screen',
 		gauntlet: 'Gauntlet',
 		paper: 'Paper',
-		probation: 'Probation',
+		probation: sharedPool ? 'Live checks & pauses' : 'Probation',
 		live_graduated: 'Live',
 	};
 
@@ -43,7 +45,8 @@
 		unknown: { label: 'UNKNOWN', cls: 'text-sc-ink2 border-sc-line2 bg-sc-panel2' },
 	};
 
-	function statusMeta(status: string) {
+	function statusMeta(status: string, pool: boolean) {
+		if (status === 'probation' && pool) return { ...STATUS_META.probation, label: 'LIVE CHECK' };
 		return STATUS_META[status] ?? STATUS_META.unknown;
 	}
 
@@ -131,7 +134,7 @@
 		{#if !total && !data.errors?.length && !error}
 			<div class="rounded-md border border-sc-line bg-sc-panel px-4 py-4 text-[12px] text-sc-ink2" data-testid="explain-first-run">
 				<h3 class="mb-1 text-sm font-semibold text-sc-ink">Start with a strategy</h3>
-				<p>Quick Screen checks the backtest. Gauntlet tests whether the result holds up. Paper uses simulated trades. Probation and live trading risk real money.</p>
+				<p>Quick Screen checks the backtest. Gauntlet tests whether the result holds up. Paper uses simulated trades. Live trading risks real money from the first order.</p>
 				<div class="mt-3 flex flex-wrap gap-4">
 					<a href="/backtest/new" class="font-medium text-sc-ink underline">Run a manual backtest</a>
 					<a href="/strategy-creator" class="font-medium text-sc-ink underline">Create a strategy</a>
@@ -142,7 +145,7 @@
 		<div class="flex flex-wrap items-center gap-2 text-[11px]" data-testid="explain-summary">
 			{#if shown < total}<span class="text-sc-ink3">Visible reports</span>{/if}
 			{#each Object.entries(statusCounts) as [status, count]}
-				{@const meta = statusMeta(status)}
+				{@const meta = statusMeta(status, sharedPool)}
 				<span class="px-2 py-1 border font-bold uppercase tracking-wider {meta.cls}">
 					{meta.label}: {count}
 				</span>
@@ -188,7 +191,7 @@
 					{:else}
 						<div class="divide-y divide-sc-line">
 							{#each items as s (s.id)}
-								{@const meta = statusMeta(s.status)}
+								{@const meta = statusMeta(s.status, sharedPool)}
 								<article class="px-3 py-2.5" data-testid="explain-card-{s.id}">
 									<div class="flex flex-wrap items-start justify-between gap-2">
 										<div class="min-w-0">

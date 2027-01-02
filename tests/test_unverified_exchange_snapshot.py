@@ -33,7 +33,8 @@ def _observed_state(cancellations: Mock) -> tuple:
 
 @pytest.mark.parametrize("invalid", [
     "absent", "missing-list", "bad-size", "missing-coin", "invalid-order-list", "order-timeout", "degraded",
-    "nan", "bool", "mixed", "bad-order", "empty-status-error",
+    "nan", "bool", "mixed", "bad-order", "empty-status-error", "duplicate-asset", "duplicate-order",
+    "blank-order", "boolean-order", "invalid-leverage", "invalid-price", "missing-leverage", "zero-price",
 ])
 def test_two_incomplete_responses_cannot_synthesize_a_close_or_remove_its_stop(
     forven_db: Path, monkeypatch: pytest.MonkeyPatch, invalid: str,
@@ -48,6 +49,13 @@ def test_two_incomplete_responses_cannot_synthesize_a_close_or_remove_its_stop(
         "empty-status-error": {"assetPositions": [], "status": "err"},
         "nan": {"assetPositions": [{"position": {"coin": "BTC", "szi": "nan"}}]},
         "bool": {"assetPositions": [{"position": {"coin": "BTC", "szi": False}}]},
+        "duplicate-asset": {"assetPositions": [
+            {"position":{"coin":"eth","szi":"1"}}, {"position":{"coin":"ETH","szi":"-1"}},
+        ]},
+        "invalid-leverage": {"assetPositions":[{"position":{"coin":"ETH","szi":"1","leverage":{"value":"nan"}}}]},
+        "invalid-price": {"assetPositions":[{"position":{"coin":"ETH","szi":"1","entryPx":"inf"}}]},
+        "missing-leverage": {"assetPositions":[{"position":{"coin":"ETH","szi":"1","leverage":{}}}]},
+        "zero-price": {"assetPositions":[{"position":{"coin":"ETH","szi":"1","entryPx":"0"}}]},
         "mixed": {"assetPositions": [
             {"position": {"coin": "ETH", "szi": "1", "entryPx": "200"}},
             {"position": {"coin": "BTC", "szi": "unknown"}},
@@ -62,6 +70,10 @@ def test_two_incomplete_responses_cannot_synthesize_a_close_or_remove_its_stop(
         orders.return_value = None
     elif invalid == "bad-order":
         orders.return_value = [{"coin": "BTC", "reduceOnly": True}]
+    elif invalid == "duplicate-order":
+        orders.return_value = [{"coin":"ETH","oid":456},{"coin":"BTC","oid":"456"}]
+    elif invalid in ("blank-order", "boolean-order"):
+        orders.return_value = [{"coin":"BTC", "oid":True if invalid == "boolean-order" else " "}]
     cancel = Mock(return_value={"status": "ok"})
     monkeypatch.setattr(hl, "get_open_orders", orders)
     monkeypatch.setattr(hl, "cancel_order", cancel)
@@ -92,7 +104,16 @@ def test_valid_snapshot_preserves_account_route_order_bracket_and_signature(
         {"filled": {"oid": 1, "avgPx": "100", "totalSz": "1"}},
         {"resting": {"oid": 2}}, {"resting": {"oid": 3}},
     ]}}}
+    import time
+    from forven.exchange import liquidity
+
+    read_book = liquidity.fetch_l2_book
     _patch_hl(monkeypatch, hl, exchange)
+    monkeypatch.setattr(liquidity, "fetch_l2_book", read_book)
+    monkeypatch.setattr(liquidity, "_post_info", lambda query: {
+        "coin":"BTC", "time": time.time_ns() // 1_000_000,
+        "levels":[[{"px":"99.99","sz":"100000"}],[{"px":"100.01","sz":"100000"}]],
+    })
     monkeypatch.setattr(hl, "_get_creds", lambda: {"USE_TESTNET": testnet, "HL_WALLET_ADDRESS": wallet.address})
     venue = Mock(return_value=(exchange, account, vault))
     monkeypatch.setattr(hl, "get_exchange", venue)
@@ -103,14 +124,31 @@ def test_valid_snapshot_preserves_account_route_order_bracket_and_signature(
     raw = [{"position": {"coin": "BTC", "szi": "1", "entryPx": "100", "leverage": {"value": 2}}}]
     orders = [{"coin": "BTC", "oid": 456, "reduceOnly": True}]
     account.user_state.return_value = {"assetPositions": raw, "marginSummary": {"accountValue": "100"}}
-    account.open_orders.return_value = orders
+    order_read = account.open_orders if testnet else account.frontend_open_orders
+    order_read.return_value = orders
+
+    monkeypatch.setattr("forven.exchange.risk.recheck_entry", lambda *args, **kwargs: None)
+    monkeypatch.setattr(hl, "_get_sz_decimals", lambda url: {"BTC": 5})
+    bound = hl.strict_bound(trade_id="snapshot", strategy_id="S1", asset="BTC",
+                                     direction="long", units=1, reference=100, stop=95,
+                                     testnet=testnet, vault=vault, netted=False, take_profit=110)
 
     def capture() -> tuple:
         # A contrary caller preference must never override the configured endpoint.
         receipt = hl.market_order(
             "BTC", "buy", 1.0, stop_loss_price=95, take_profit_price=110,
-            idempotency_key="snapshot-guard", testnet=not testnet, vault_address=vault,
+            idempotency_key="snapshot-guard", testnet=not testnet, vault_address=vault, entry_bound=bound,
         )
+        # Only receipt clocks vary. Preserve exact order, routing and signature comparisons.
+        telemetry = receipt["portfolio_execution"]
+        assert telemetry["ack_ms"] >= telemetry["submitted_ms"] and telemetry["duration_us"] >= 0
+        for field in ("ack_ms", "submitted_ms", "duration_us"):
+            del telemetry[field]
+        if not testnet:
+            assert 0 <= telemetry.pop("quote_age_ms") <= 2000
+            book = telemetry["arrival_quote"]
+            assert book.pop("received_ms") >= book.pop("at_ms")
+            assert book["bid"] == "99.99" and book["ask"] == "100.01"
         guard.assert_called_with(testnet)
         route.assert_called_with(testnet, vault_address=vault)
         requests = exchange.bulk_orders.call_args.args[0]
@@ -132,7 +170,8 @@ def test_valid_snapshot_preserves_account_route_order_bracket_and_signature(
     for call in venue.call_args_list:
         assert call.args == (testnet,) and call.kwargs == {"vault_address": vault}
     account.user_state.assert_called_once_with(vault)
-    account.open_orders.assert_called_once_with(vault)
+    order_read.assert_called_once_with(vault)
+    (account.frontend_open_orders if testnet else account.open_orders).assert_not_called()
     route.assert_called_once()
     exchange.bulk_orders.assert_called_once()
     assert capture() == original

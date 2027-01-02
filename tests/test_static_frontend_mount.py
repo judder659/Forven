@@ -53,6 +53,16 @@ def test_packaged_frontend_clean_urls_and_dynamic_pages(tmp_path, monkeypatch) -
             assert redirected.text == "nested profile"
             assert redirected.url.path == "/settings/profile"
             assert redirected.url.params["tab"] == "x"
+            # The decoded ASGI path can contain literal percent escapes in a
+            # server name. Following the redirect must select the same server.
+            for method in (client.get, client.head):
+                for path in ("/brain/tasks/8", "/lab/strategy/S00001", "/integrations/mcp/local%2520research"):
+                    direct = method(path + "/?tab=tools&name=x%2By")
+                    assert direct.status_code == 200
+                    assert len(direct.history) == 1
+                    assert direct.url.raw_path == (path + "?tab=tools&name=x%2By").encode()
+                assert method("/brain/tasks/0/").status_code == 404
+                assert method("/api/missing/").status_code == 404
             assert client.get("/favicon.png").content == b"icon"
             assert client.head("/live-trades").status_code == 200
             assert client.head("/lab/strategy/S00001").content == b""

@@ -9,8 +9,9 @@ from types import SimpleNamespace
 import pytest
 
 from scripts.run_release_soak import ROOT, run
+from scripts.verify_release_soak import EXPECTED_DIGEST
 
-WRITER = """
+WRITER = f"""
 import json, os, subprocess, sys
 from pathlib import Path
 
@@ -25,7 +26,7 @@ print(json.dumps(dict(revision=sha, dirty=False, start=1, seconds=86400, interva
 for cycle in range(2881):
     print(json.dumps(dict(cycle=cycle+1, trades=23, elapsed_s=cycle*30, wall_time=cycle*30+2,
           rss_bytes=1234, filter_ms=12.5, restored=cycle%20==0, finished=cycle==2880,
-          digest='96670aeb357ed3b87240ac8b6030aec751f5b91683d10c6343ba59edd5b29417')))
+          digest='{EXPECTED_DIGEST}')))
 """
 
 

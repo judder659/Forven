@@ -22,6 +22,8 @@ from __future__ import annotations
 import ast
 import io
 import os
+import sys
+from types import ModuleType
 
 import forven.api_core as core
 import forven.api_models as api_models
@@ -275,6 +277,43 @@ def test_registration_surfaces_lookahead_not_verifiable():
             reset()
         except Exception:
             pass
+
+
+def test_rejected_manual_registration_removes_named_instances_and_refreshes_active_cache(tmp_path, monkeypatch):
+    from forven import selfheal
+    from forven.strategies import lookahead_probe, registry
+
+    module_name = "forven.strategies.custom.manual_arch_silent_probe"
+    module = ModuleType(module_name)
+    exec(_SILENT_STRATEGY, module.__dict__)
+    module.STRATEGIES = [("rejected-named", module.STRATEGY_CLASS, {})]
+    incumbent = module.STRATEGY_CLASS("incumbent", {})
+    monkeypatch.setitem(sys.modules, module_name, module)
+    monkeypatch.setattr(core, "__file__", str(tmp_path / "api_core.py"))
+    monkeypatch.setattr(selfheal, "validate_strategy_code", lambda code: {"valid": True, "code": code})
+    monkeypatch.setattr(registry, "_discover", lambda **_: None)
+    monkeypatch.setattr(registry, "_discovered", True)
+    monkeypatch.setattr(registry, "_TYPE_MAP", {})
+    monkeypatch.setattr(registry, "_registry", {"incumbent": incumbent})
+    monkeypatch.setattr(registry, "_ACTIVE_CACHE", None)
+    monkeypatch.setattr(registry, "_active_rows_signature", lambda: (0, ""))
+    monkeypatch.setattr(registry, "_load_db_strategies", lambda _: True)
+    monkeypatch.setattr(registry, "assert_custom_module_safe", lambda *_, **__: None)
+
+    def reject(instance):
+        assert "rejected-named" in registry.get_active()
+        return lookahead_probe.LookaheadVerdict(reason="fixture rejection")
+
+    monkeypatch.setattr(lookahead_probe, "probe_lookahead", reject)
+    monkeypatch.setattr(lookahead_probe, "detect_execution_crash", lambda _: None)
+
+    result = core.register_manual_backtest_strategy(core.ManualStrategyBody(code=_SILENT_STRATEGY))
+
+    assert result["valid"] is False and result["registered"] is False
+    assert "arch_silent_probe" not in registry._TYPE_MAP
+    assert registry.get_active() == {"incumbent": incumbent}
+    assert module_name not in sys.modules
+    assert not (tmp_path / "strategies/custom/manual_arch_silent_probe.py").exists()
 
 
 def test_send_to_forge_reports_lookahead_verifiability(forven_db):

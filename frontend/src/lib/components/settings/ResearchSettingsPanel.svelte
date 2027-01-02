@@ -26,7 +26,11 @@
 
 	$: minFeedCoveragePct = draft.candidate_min_feed_coverage_pct ?? DEFAULT_MIN_FEED_COVERAGE_PCT;
 
+	export let invalidCoverage = false;
+
 	function setMinFeedCoveragePct(value: number): void {
+		invalidCoverage = !Number.isFinite(value) || value < 0 || value > 100;
+		if (invalidCoverage) return;
 		draft = { ...draft, candidate_min_feed_coverage_pct: value };
 	}
 
@@ -38,13 +42,29 @@
 		established_at: '',
 		paper_mode: 'enforce' as 'off' | 'observe' | 'enforce',
 		min_trades: 5,
-		max_family_shots: 3,
+		max_family_shots: 5,
 	};
 
 	$: researchHoldout = {
 		...RESEARCH_HOLDOUT_DEFAULTS,
 		...(draft.research_holdout ?? {}),
 	};
+	$: manualDate = cutoffDate(researchHoldout.cutoff);
+	$: invalidCutoff = researchHoldout.enabled && researchHoldout.roll === 'manual' && !manualDate;
+
+	function cutoffDate(value: unknown): string {
+		if (typeof value !== 'string') return '';
+		const text = value.trim();
+		if (!/^\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d.*)?$/.test(text)) return '';
+		const day = text.slice(0, 10);
+		const date = new Date(`${day}T00:00:00Z`);
+		if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== day) return '';
+		// Older profiles can store a timestamp. The budget is keyed by the UTC day.
+		const stamp = text.length === 10 ? date : new Date(/Z$|[+-]\d\d:?\d\d$/.test(text) ? text : text + 'Z');
+		if (!Number.isFinite(stamp.getTime())) return '';
+		const utcDay = stamp.toISOString().slice(0, 10);
+		return utcDay >= '1677-09-22' && utcDay <= '2262-04-11' ? utcDay : '';
+	}
 
 	function setResearchHoldout<K extends keyof typeof RESEARCH_HOLDOUT_DEFAULTS>(
 		key: K,
@@ -56,7 +76,7 @@
 
 	/** Mirrors research_holdout.current_cutoff: quarter start minus lag quarters (UTC). */
 	function holdoutCutoffPreview(holdout: typeof RESEARCH_HOLDOUT_DEFAULTS, now = new Date()): string {
-		if (holdout.roll === 'manual') return holdout.cutoff ? holdout.cutoff.slice(0, 10) : 'not set';
+		if (holdout.roll === 'manual') return cutoffDate(holdout.cutoff);
 		const quarterStartMonth = Math.floor(now.getUTCMonth() / 3) * 3;
 		const cutoff = new Date(Date.UTC(now.getUTCFullYear(), quarterStartMonth - 3 * holdout.lag_quarters, 1));
 		return cutoff.toISOString().slice(0, 10);
@@ -117,6 +137,7 @@
 	}
 
 	function emitSave(): void {
+		if (invalidCoverage || invalidCutoff || saving) return;
 		const detail = structuredClone(draft);
 		dispatch('save', detail);
 		onsave?.(new CustomEvent<ResearchSettings>('save', { detail }));
@@ -162,10 +183,16 @@
 				type="number"
 				min="0"
 				max="100"
+				required
+				step="any"
+				aria-invalid={invalidCoverage}
 				value={minFeedCoveragePct}
-				on:input={(event) => setMinFeedCoveragePct(Number((event.currentTarget as HTMLInputElement).value))}
+				on:input={(event) => setMinFeedCoveragePct(event.currentTarget.valueAsNumber)}
 				class="terminal-input mt-2 w-full"
 			/>
+			{#if invalidCoverage}
+				<span role="alert" class="block text-xs text-red-400">Enter a percentage from 0 to 100. Enter 0 to disable this check.</span>
+			{/if}
 		</label>
 
 		<div class="rounded-md border border-sc-line bg-sc-panel px-4 py-3 text-sm text-sc-ink2 lg:col-span-2" data-testid="research-holdout">
@@ -174,8 +201,8 @@
 					<div class="font-medium text-sc-ink">Held-back data (research holdout)</div>
 					<div class="mt-1 text-xs text-sc-ink3">
 						Research — agents, backtests, the optimizer and walk-forward — only sees data before the cutoff.
-						Each new strategy then gets one test on the held-back period before paper, and that verdict is
-						never re-run for the same parameters. Strategies created before this was switched on have seen the
+						By default each new strategy gets one test before live probation. Strict paper requires it before
+						paper trading. The same parameters get only one test. Strategies created before this was switched on have seen the
 						data, so they are exempt and judged on forward results.
 					</div>
 				</div>
@@ -188,8 +215,14 @@
 				/>
 			</div>
 			<div class="mt-3 text-xs text-sc-ink2" data-testid="research-holdout-cutoff">
-				Research data currently ends: <span class="font-mono text-sc-ink">{holdoutCutoffPreview(researchHoldout)}</span>
-				{#if researchHoldout.established_at}
+				{#if !researchHoldout.enabled}
+					The research holdout is disabled.
+				{:else if invalidCutoff}
+					<span role="alert" class="text-amber-400">Enter a valid cutoff date to protect the held-back period.</span>
+				{:else}
+					Research uses data before <span class="font-mono text-sc-ink">{holdoutCutoffPreview(researchHoldout)}</span>
+				{/if}
+				{#if typeof researchHoldout.established_at === 'string' && researchHoldout.established_at}
 					<span class="text-sc-ink3"> · established {researchHoldout.established_at.slice(0, 10)}</span>
 				{/if}
 			</div>
@@ -211,7 +244,12 @@
 						Cutoff date
 						<input
 							type="date"
-							value={researchHoldout.cutoff.slice(0, 10)}
+							min="1677-09-22"
+							max="2262-04-11"
+							data-testid="research-holdout-date"
+							aria-invalid={invalidCutoff}
+							required={researchHoldout.enabled}
+							value={manualDate}
 							on:change={(e) => setResearchHoldout('cutoff', (e.currentTarget as HTMLInputElement).value)}
 							class="terminal-input mt-1 w-full"
 						/>
@@ -253,8 +291,9 @@
 					/>
 				</label>
 				<label class="block text-xs text-sc-ink2">
-					Tests per strategy family per quarter (0 = no cap)
+					Tests per strategy family per cutoff (0 = no cap)
 					<input
+						data-testid="research-holdout-allowance"
 						type="number"
 						min="0"
 						value={researchHoldout.max_family_shots}
@@ -339,7 +378,7 @@
 			data-testid="research-save"
 			type="button"
 			on:click={emitSave}
-			disabled={saving}
+			disabled={saving || invalidCutoff || invalidCoverage}
 			class="terminal-button-primary text-[12px]"
 		>
 			{saving ? 'Saving...' : 'Save Research Settings'}

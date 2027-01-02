@@ -1,6 +1,7 @@
 from fastapi import HTTPException
 
 from forven.notifications import (
+    NotificationChanged,
     acknowledge_notification,
     acknowledge_notifications,
     create_notification_repair_task,
@@ -9,6 +10,7 @@ from forven.notifications import (
     list_notification_deliveries,
     list_notifications,
     list_notifications_grouped_page,
+    notification_scope,
     resend_notification,
     send_test_notification,
     update_notification_preferences,
@@ -58,6 +60,7 @@ def get_notifications_list(
     )
     return {
         "items": items,
+        "notification_scope": notification_scope(),
         "stats": get_notification_stats(),
         "preferences": get_notification_preferences(),
     }
@@ -84,15 +87,18 @@ def get_notifications_grouped(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "groups": page["groups"],
+        "notification_scope": notification_scope(),
         "pagination": page["pagination"],
         "stats": get_notification_stats(),
         "preferences": get_notification_preferences(),
     }
 
 
-def post_notification_acknowledge(notification_id: int) -> dict[str, object]:
+def post_notification_acknowledge(notification_id: int, expected_ack_token: str | None = None) -> dict[str, object]:
     try:
-        item = acknowledge_notification(notification_id)
+        item = acknowledge_notification(notification_id, expected_ack_token=expected_ack_token)
+    except NotificationChanged as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"ok": True, "item": item}
@@ -100,7 +106,9 @@ def post_notification_acknowledge(notification_id: int) -> dict[str, object]:
 
 def post_notifications_acknowledge_all(body: NotificationBulkAcknowledgeBody) -> dict[str, object]:
     try:
-        items = acknowledge_notifications(body.ids)
+        items = acknowledge_notifications(body.ids, expected_ack_tokens=body.expected_ack_tokens)
+    except NotificationChanged as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 

@@ -2,6 +2,7 @@
 
 import os
 import re
+from urllib.parse import quote
 
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import URL
@@ -20,24 +21,37 @@ _DYNAMIC = re.compile(
 _PAGE = re.compile(r"[a-z0-9-]+(?:/[a-z0-9-]+)*")
 
 
+def _without_trailing_slash(scope: Scope) -> RedirectResponse:
+    # ASGI has already decoded the path once. A literal %20 in a server
+    # name must not become a space when the browser follows the redirect.
+    raw = scope.get("raw_path", b"")
+    if raw.endswith(b"/"):
+        path = quote(raw.rstrip(b"/"), safe="/%:@!$&'()*+,;=")
+    else:
+        path = quote(scope["path"].rstrip("/"), safe="/:@!$&'()*+,;=")
+    return RedirectResponse(URL(scope=scope).replace(path=path))
+
+
 class PackagedFrontend(StaticFiles):
     async def get_response(self, path: str, scope: Scope) -> Response:
         route = path.replace(os.sep, "/")
-        if scope["method"] in {"GET", "HEAD"}:
-            if _PAGE.fullmatch(route) and route.split("/", 1)[0] not in {"api", "ws"}:
+        trimmed = route.rstrip("/")
+        if scope["method"] in {"GET", "HEAD"} and trimmed:
+            if _PAGE.fullmatch(trimmed) and trimmed.split("/", 1)[0] not in {"api", "ws"}:
                 # Fixed pages such as bot-factory/editor take precedence
                 # over the dynamic bot-factory/[id] route.
                 try:
-                    response = await super().get_response(f"{path}.html", scope)
+                    response = await super().get_response(f"{trimmed}.html", scope)
                 except HTTPException as exc:
                     if exc.status_code != 404:
                         raise
                 else:
                     if scope["path"].endswith("/"):
                         # Prerendered pages use relative asset paths.
-                        url = URL(scope=scope)
-                        return RedirectResponse(url.replace(path=url.path.rstrip("/")))
+                        return _without_trailing_slash(scope)
                     return response
-            if _DYNAMIC.fullmatch(route) or is_recall_path(f"/{route}"):
+            if _DYNAMIC.fullmatch(trimmed) or is_recall_path(f"/{trimmed}"):
+                if scope["path"].endswith("/"):
+                    return _without_trailing_slash(scope)
                 return await super().get_response("index.html", scope)
         return await super().get_response(path, scope)

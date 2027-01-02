@@ -14,6 +14,7 @@
 		type ExecutionCandidate,
 	} from '$lib/api/executionCheck';
 	import { explainCheck, formatSetting, isLiveStage } from '$lib/utils/executionCheck';
+	import EngineReviewLink from '$lib/components/lifecycle/EngineReviewLink.svelte';
 
 	export let strategyId: string;
 	/** Refetch whenever this changes (e.g. the stored params after a save). */
@@ -143,9 +144,9 @@
 		(!c.include_funding || c.funding_complete === true)
 	));
 	$: selected = candidates.find((c) => c.result_id === selectedResultId);
-	$: canAccept = Boolean(live && check?.actions.accept_backtest && !check.candidate_block && candidates.length);
+	$: canAccept = Boolean(live && check?.actions.accept_backtest && !check.pool_review && !check.candidate_block && candidates.length);
 	$: canRestore = Boolean(check?.actions.restore && !check.restore_block && (!versioned || validReview(check.restore_review_id)));
-	$: needsForge = Boolean(check && blocked && !canAccept && (live ? check.kind !== 'unavailable' : check.actions.gauntlet && !replay && check.kind !== 'engine_changed'));
+	$: needsForge = Boolean(check && blocked && !check.pool_review && !canAccept && (live ? check.kind !== 'unavailable' : check.actions.gauntlet && !replay && check.kind !== 'engine_changed'));
 	$: validatedLeverage = check?.accepted?.leverage ?? null;
 	$: requiresConfirmation = versioned || Boolean(step === 'restore' ? check?.restore_review_id : selected?.review_id);
 	$: ready = !busy && !loading && !loadError && Boolean(reason.trim()) && (!requiresConfirmation || confirmed) &&
@@ -173,7 +174,7 @@
 			{#if replay && replay.status !== 'passed'}
 				<p class="text-[12px] text-sc-ink2" data-testid="execution-recheck-status">
 					Paper recheck · {{ queued: 'Queued', running: 'Running', retry: 'Waiting to retry', held: 'Needs review' }[replay.status]}
-					{#if replay.next_attempt_at} · Next attempt {timeUTC(replay.next_attempt_at)}{/if}
+					{#if !replay.automatic_paused && replay.next_attempt_at} · Next attempt {timeUTC(replay.next_attempt_at)}{/if}
 				</p>
 			{/if}
 			<p class="text-[12.5px] leading-relaxed text-sc-ink2">{explanation.body}</p>
@@ -203,12 +204,13 @@
 		{/if}
 
 		{#if check.candidate_block}<p class="text-[12px] text-sc-ink2">{check.candidate_block}</p>{/if}
+		{#if check.pool_review}<EngineReviewLink />{/if}
 		{#if check.restore_block}<p class="text-[12px] text-sc-ink2">{check.restore_block}</p>{/if}
 		{#if explanation.fix && !check.candidate_block && !check.restore_block}
 			<p class="text-[12px] text-sc-ink2">{explanation.fix}</p>
 		{/if}
 		{#if replay && replay.status !== 'passed'}
-			<a href="/pipeline" class="w-fit text-[12px] text-sc-accent underline">View the revalidation queue</a>
+			<a href="/pipeline#paper-rechecks" class="w-fit text-[12px] text-sc-accent underline">View the revalidation queue</a>
 		{/if}
 
 		{#if step === 'idle'}
@@ -290,7 +292,7 @@
 		{/if}
 
 		{#if actionError}<p class="text-[12px] text-[#f3a39d]" role="alert">{actionError}</p>{/if}
-		{#if check.reason}<p class="font-plex-mono text-[11px] text-sc-ink4" title="The check's own words">{check.reason}</p>{/if}
+		{#if check.reason && check.reason !== explanation.body}<p class="font-plex-mono text-[11px] text-sc-ink4" title="The check's own words">{check.reason}</p>{/if}
 	</section>
 {:else if check && showOk && check.executing && check.executable}
 	<p class="text-[12px] text-sc-ink3" data-testid="execution-check-ok">Execution check: trading at its validated settings{check.accepted?.result_id ? ` (evidence ${check.accepted.result_id})` : ''}.</p>

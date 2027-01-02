@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import math
+from decimal import Decimal
 from typing import Any
 
 from forven.price_snapshot import finite_number
@@ -12,12 +12,12 @@ from forven.price_snapshot import finite_number
 class BookExposure:
     trade_ids: list[str] = field(default_factory=list)
     strategy_ids: list[str] = field(default_factory=list)
-    net: float = 0.0
+    net: Decimal = Decimal(0)
     uncertain: bool = False
 
     def include(self, trade: dict[str, Any], signals: dict[str, Any]) -> None:
         self.trade_ids.append(str(trade["id"]))
-        strategy = str(trade["strategy_id"] or "").strip()
+        strategy = str(trade["strategy_id"] or trade.get("strategy") or "").strip()
         if strategy and strategy not in self.strategy_ids:
             self.strategy_ids.append(strategy)
         size = finite_number(trade["size"])
@@ -25,16 +25,18 @@ class BookExposure:
         if not size or size < 0 or side not in ("long", "short"):
             self.uncertain = True
             return
-        self.net += size if side == "long" else -size
+        self.net += Decimal(str(size if side == "long" else -size))
         if (signals.get("pending_open_reconcile") or signals.get("fill_persistence_failed")
-                or signals.get("entry_finalization_state") in ("order_pending", "reconcile_required")):
+                or signals.get("entry_finalization_state") in (
+                    "order_pending", "pending_reconciliation", "reconcile_required",
+                )):
             self.uncertain = True
 
     def matches(self, signed_size: float) -> bool:
         # An exchange-only position can still be closed. No local rows are
         # eligible for settlement unless they explain the pre-close quantity.
         return not self.trade_ids or (
-            not self.uncertain and math.isclose(self.net, signed_size, rel_tol=1e-6, abs_tol=1e-9)
+            not self.uncertain and self.net == Decimal(str(signed_size))
         )
 
 

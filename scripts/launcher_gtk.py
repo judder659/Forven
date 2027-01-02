@@ -78,9 +78,8 @@ class LauncherWindow(Gtk.Window):
             ("Stop Forven", ["stop"], "Stop Forven?"),
         ):
             main_row.pack_start(self._action(text, args, warn), False, False, 0)
-        open_button = Gtk.Button(label="Open Forven")
+        open_button = self._action("Open Forven", ["open"], None)
         open_button.get_style_context().add_class("primary")
-        open_button.connect("clicked", lambda _b: self.run_action(["open"]))
         main_row.pack_end(open_button, False, False, 0)
         box.pack_start(main_row, False, False, 0)
 

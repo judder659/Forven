@@ -29,8 +29,14 @@ class ExecutionModeBody(BaseModel):
     confirm: bool = Field(strict=True)
 
 
+class SystemModeReview(BaseModel):
+    system_mode: str = Field(..., min_length=1, max_length=32)
+    system_mode_at: str | None = Field(..., max_length=64)
+
+
 class SystemModeBody(BaseModel):
     mode: str = Field(..., min_length=1, max_length=32)
+    reviewed: SystemModeReview | None = None
 
 
 class ConfirmBody(BaseModel):
@@ -66,6 +72,7 @@ class NotificationPreferencesBody(BaseModel):
 
 class NotificationBulkAcknowledgeBody(BaseModel):
     ids: list[int] = Field(default_factory=list)
+    expected_ack_tokens: dict[int, str] | None = None
 
 
 class NotificationTestBody(BaseModel):

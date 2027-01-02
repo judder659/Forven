@@ -6,11 +6,13 @@
 </script>
 
 <script lang="ts">
+	import { CHART_THEME } from '$lib/utils/chartTheme';
 	/** An equity or P&L line shaded above/below where it started: the live account, or one strategy. */
 	import { onDestroy } from 'svelte';
 	import { createChart, type IChartApi, type IPriceLine, type ISeriesApi, type Time } from 'lightweight-charts';
 	import { parseTs } from '$lib/utils/tradingDesk/format';
 
+	export let portfolio = false;
 	export let history: EquityHistory | null = null;
 	export let label = 'Live account equity after each closed trade';
 	export let emptyText = 'No closed live trades yet.';
@@ -51,19 +53,19 @@
 			chart = createChart(container, {
 				autoSize: true,
 				layout: { background: { color: 'transparent' }, textColor: '#747c88', fontFamily: '"IBM Plex Mono", ui-monospace, monospace', fontSize: 10 },
-				grid: { vertLines: { visible: false }, horzLines: { color: '#12151a' } },
+				grid: { vertLines: { visible: false }, horzLines: { color: portfolio ? CHART_THEME.grid : '#12151a' } },
 				rightPriceScale: { borderColor: '#1c2026' },
-				timeScale: { borderColor: '#1c2026' },
+				timeScale: { timeVisible: portfolio, borderColor: '#1c2026' },
 				handleScroll: false,
 				handleScale: false,
 			});
 			series = chart.addBaselineSeries({
-				topLineColor: '#139a9f',
-				topFillColor1: 'rgba(19,154,159,0.22)',
-				topFillColor2: 'rgba(19,154,159,0.02)',
-				bottomLineColor: '#e0663f',
-				bottomFillColor1: 'rgba(224,102,63,0.02)',
-				bottomFillColor2: 'rgba(224,102,63,0.22)',
+				topLineColor: portfolio ? CHART_THEME.accent : '#139a9f',
+				topFillColor1: portfolio ? 'rgba(133,182,255,0.37)' : 'rgba(19,154,159,0.22)',
+				topFillColor2: portfolio ? 'rgba(133,182,255,0.04)' : 'rgba(19,154,159,0.02)',
+				bottomLineColor: portfolio ? CHART_THEME.accent : '#e0663f',
+				bottomFillColor1: portfolio ? 'rgba(133,182,255,0.04)' : 'rgba(224,102,63,0.02)',
+				bottomFillColor2: portfolio ? 'rgba(133,182,255,0.28)' : 'rgba(224,102,63,0.22)',
 				lineWidth: 2,
 				priceFormat: { type: 'price', precision: 2, minMove: 0.01 },
 			});

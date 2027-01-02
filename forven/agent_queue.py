@@ -1,11 +1,13 @@
 """Queue canonical research work once. Agent-side estimates cannot decide admission."""
 
 import json
+import sqlite3
+from collections.abc import Callable
 from typing import Any
 
 from forven.backtest_dataset_ids import resolve_backtest_dataset
 from forven.dataeng.coverage import canonical_market_symbol
-from forven.db import get_db
+from forven.db import agent_task_is_mission, get_db
 from forven.gate_report import strategy_gate_report
 from forven.gauntlet import store
 from forven.gauntlet.settings import build_settings_snapshot
@@ -45,14 +47,25 @@ def _request_error(
 def enqueue_candidate(
     strategy_id: str, *, dataset_id: str | None = None, trade_mode: str | None = None,
     parameters: dict | None = None, session_id: str | None = None,
+    on_accept: Callable[[sqlite3.Connection, dict, dict], None] | None = None,
 ) -> dict[str, Any]:
-    """Create or reuse the scheduler's workflow, leaving all checks and transitions to it."""
+    """Create or reuse the scheduler's workflow. A local receipt joins the same writer."""
+    from forven.agent_context import current_claim, experiment_review_active
+    from forven.agents.context import _current_task_display_id_var
+
     sid = str(strategy_id or "").strip()
     verdict = {
         "strategy_id": sid, "dataset_id": dataset_id, "enqueued": False, "promotion": None,
         "quick_screen": {"pass": None, "reasons": []},
     }
+    if experiment_review_active():
+        return {**verdict, "ok": False, "error": "The Skeptic cannot enqueue a candidate."}
     with get_db() as conn:
+        claim = current_claim.get()
+        if (claim and agent_task_is_mission(conn, claim.task_id)) or agent_task_is_mission(
+            conn, _current_task_display_id_var.get(),
+        ):
+            return {**verdict, "ok": False, "error": "A directed comparison cannot enqueue a candidate."}
         row = conn.execute(
             "SELECT stage, symbol, timeframe, params, owner, stage_changed_at FROM strategies WHERE id = ?", (sid,),
         ).fetchone()
@@ -78,6 +91,7 @@ def enqueue_candidate(
                 workflow = store.create_or_get_workflow(
                     strategy_id=sid, created_by="research_agent", settings_snapshot=build_settings_snapshot(),
                     expected_candidate=candidate, session_id=session_id,
+                    **({"on_accept": lambda conn, row: on_accept(conn, row, report)} if on_accept else {}),
                 )
             except ValueError as exc:
                 return {**verdict, "ok": False, "error": str(exc)}

@@ -1,0 +1,137 @@
+[
+  {
+    "id": "01",
+    "observed": "Move the stop Paper: the simulated stop changes. Stop 97.000 → 98.000 Loss if it fills −$6.00 Cancel Move stop",
+    "reproduced": true
+  },
+  {
+    "id": "02a",
+    "observed": "Arrow Down on Dashboard link. BTC → ETH",
+    "reproduced": true
+  },
+  {
+    "id": "02b",
+    "observed": "Shift+Tab focused keep-system_docs. In dialog false. Open after Escape true",
+    "reproduced": true
+  },
+  {
+    "id": "03",
+    "observed": "100 page rows, 101 selected",
+    "reproduced": true
+  },
+  {
+    "id": "04a",
+    "observed": "Blocked row can resume under failed filter = true",
+    "reproduced": true
+  },
+  {
+    "id": "04b",
+    "observed": "Intercepted resume requests after one click = 1",
+    "reproduced": true
+  },
+  {
+    "id": "05",
+    "observed": "Fleet reports 1 armed bot. Header Daemon off PAPER · TESTNET CONFIGURED Markets Manual EMERGENCY HALT 2",
+    "reproduced": true
+  },
+  {
+    "id": "06",
+    "observed": "Risk says live account halts pause paper trading = true",
+    "reproduced": true
+  },
+  {
+    "id": "07",
+    "observed": "Journal 503. Evaluated on schedule / No scanner check recorded yet. / No refusals in the last 30 days",
+    "reproduced": true
+  },
+  {
+    "id": "08",
+    "observed": "Alert width / text 95/219 px, expand controls 0",
+    "reproduced": true
+  },
+  {
+    "id": "09",
+    "observed": "Inline error messages after simulated setup 503 = 0",
+    "reproduced": true
+  },
+  {
+    "id": "12",
+    "observed": "Restored draft = false, distinct submission IDs = 2",
+    "reproduced": true
+  },
+  {
+    "id": "13",
+    "observed": "Paper link right edge 457 px on a 390 px screen",
+    "reproduced": true
+  },
+  {
+    "id": "16a",
+    "observed": "Review → Pass · thin, configuration hold → Pass · thin, pass and fail controls correct",
+    "reproduced": true
+  },
+  {
+    "id": "16b",
+    "observed": "0 of 5 run. missing → Strong backtest / Profitable out of sample; every check passed. | errored → Strong backtest / Profitable out of sample; every check passed. | unavailable → Strong backtest / Profitable out of sample; every check passed.",
+    "reproduced": true
+  },
+  {
+    "id": "17a",
+    "observed": "Health popover Diagnostics link covered = true",
+    "reproduced": true
+  },
+  {
+    "id": "17b",
+    "observed": "Covered buttons — Save all true, Revert all true",
+    "reproduced": true
+  },
+  {
+    "id": "17c",
+    "observed": "Initial Mute opacity 0, intercepted mute request = true",
+    "reproduced": true
+  },
+  {
+    "id": "18a",
+    "observed": "UTC preview succeeded, New York preview returned 503, Import enabled = true",
+    "reproduced": true
+  },
+  {
+    "id": "18b",
+    "observed": "4h blocked, “Start 1 download”, intercepted [1h, 4h]",
+    "reproduced": true
+  },
+  {
+    "id": "19a",
+    "observed": "Where your risk is  Share of loss under stress  No open positions right now. Account is flat.  0 open positions View positions",
+    "reproduced": true
+  },
+  {
+    "id": "19b",
+    "observed": "Where your risk is $11.45 total at stops  Share of loss under stress  BTC $11.45 100% of risk 2 open positions View positions",
+    "reproduced": true
+  },
+  {
+    "id": "20a",
+    "observed": "Opened BTC v1, browsed ETH v2, intercepted BTC overwrite with expected_version=2",
+    "reproduced": true
+  },
+  {
+    "id": "20b",
+    "observed": "ETH preview failed, BTC +12.3% still visible = true, earlier result identified = false",
+    "reproduced": true
+  },
+  {
+    "id": "21a",
+    "observed": "Save all sent grid off. Coverage edited from 50 to 70, submitted = false, leave prompt = false, displayed = 50.",
+    "reproduced": true
+  },
+  {
+    "id": "21b",
+    "observed": "Cleared 50. Displayed 0, submitted 0 (0 disables the check).",
+    "reproduced": true
+  },
+  {
+    "id": "21c",
+    "observed": "Inbox returned 503. Error visible alongside “No actionable notifications” = true.",
+    "reproduced": true
+  }
+]

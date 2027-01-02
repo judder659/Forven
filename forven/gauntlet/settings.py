@@ -2,9 +2,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from forven import paper_door
 from forven.gauntlet.limits import minimum_fold_trades as minimum_fold_trades
 from forven.gauntlet.limits import positive_int as _positive_int
-from forven.gauntlet.models import normalize_step_key
+from forven.gauntlet.models import ROBUSTNESS_STEP_KEYS, normalize_step_key
 from forven.validation_gaps import DEFAULT_EMBARGO_PCT, DEFAULT_PURGE_GAP, normalize_saved_gaps
 
 
@@ -41,6 +42,32 @@ def normalize_required_tests(value: object) -> list[str]:
     return out
 
 
+def required_steps(gauntlet: dict) -> list[str]:
+    """The workflow step names for one policy. Explicit [] requires all five."""
+    return normalize_required_tests(gauntlet.get("required_tests")) or list(ROBUSTNESS_STEP_KEYS)
+
+
+def workflow_required_tests(snapshot: dict, current_policy: dict | None = None) -> list[str]:
+    """Use the current admission requirements for saved runs, without rewriting history.
+
+    Older app snapshots predate the policy version and used the two-test
+    Default. Standalone step plans can still supply an explicit test subset.
+    """
+    gauntlet = snapshot.get("gauntlet")
+    gauntlet = gauntlet if isinstance(gauntlet, dict) else {}
+    if ("paper_policy_version" in snapshot or "workflow" in snapshot
+            or not gauntlet or gauntlet.get("required_tests") in (
+                ["walk_forward", "param_jitter"], ["walk_forward", "parameter_jitter"],
+            )):
+        if current_policy is None:
+            from forven.policy import load_pipeline_config
+
+            current_policy = load_pipeline_config()
+        if current_policy:
+            return required_steps(current_policy["gauntlet"])
+    return required_steps(gauntlet)
+
+
 PARAM_JITTER_MIN_BARS = 720
 PARAM_JITTER_DEFAULT_ITERATIONS = 30
 
@@ -60,6 +87,7 @@ def step_stale_minutes(pipeline: object, legacy: object) -> int:
 
 def build_settings_snapshot() -> dict[str, Any]:
     from forven.api_core import _load_pipeline_settings_payload
+    from forven.dataeng.settings import merge_data_engine_settings_payload
     from forven.db import kv_get
     from forven.policy import load_pipeline_config
 
@@ -67,6 +95,7 @@ def build_settings_snapshot() -> dict[str, Any]:
     pipeline_settings = _load_pipeline_settings_payload()
     runtime_settings = kv_get("forven:settings", {})
     runtime_settings = dict(runtime_settings) if isinstance(runtime_settings, dict) else {}
+    data_settings = merge_data_engine_settings_payload(runtime_settings.get("data_engine_settings"))
     normalize_saved_gaps(runtime_settings)
     walk_forward = dict(pipeline_config.get("walk_forward") or {})
     walk_forward["purge_gap"] = runtime_settings.get("walkforward_purge_gap", DEFAULT_PURGE_GAP)
@@ -79,9 +108,12 @@ def build_settings_snapshot() -> dict[str, Any]:
     return {
         "quick_screen": quick_screen,
         "gauntlet": gauntlet,
+        "paper_policy_version": paper_door.POLICY_VERSION,
+        "paper_door": dict(pipeline_config.get("paper_door") or {}),
         "walk_forward": walk_forward,
         "robustness_thresholds": dict(pipeline_config.get("robustness_thresholds") or {}),
         "workflow": {
+            "gauntlet_as_of_pin": data_settings["gauntlet_as_of_pin"],
             "auto_quick_screen_enabled": _as_bool(
                 pipeline_settings.get("gauntlet_auto_quick_screen_enabled"),
                 True,
@@ -110,13 +142,10 @@ def selection_inputs(
     from forven.api_core import stage_backtest_duration_days
     from forven.data import coverage_entry, parquet_path
     from forven.dataeng.coverage import canonical_market_symbol
-    from forven.research_contract import get_effective_research_settings
-    from forven.research_holdout import current_cutoff, normalize_settings
+    from forven.research_contract import research_holdout_settings
+    from forven.research_holdout import protected_cutoff
 
-    holdout = normalize_settings(get_effective_research_settings().get("research_holdout"))
-    cutoff = current_cutoff(holdout, now=created_at)
-    if holdout["enabled"] and cutoff is None:
-        raise ValueError("No valid cutoff for the protected research period")
+    cutoff = protected_cutoff(research_holdout_settings(), now=created_at)
     snapshot = build_settings_snapshot() if settings is None else settings
     intervals = {timeframe}
     if include_sweep:

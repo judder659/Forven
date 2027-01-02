@@ -28,7 +28,7 @@ from forven import pipeline_comparisons
 from forven.db import get_db, kv_read_scope
 from forven.pipeline_activity import (
     ACTIVE_STAGES, PRE_PAPER, REFERENCE_STAGES, STRATEGY_COLUMNS, active_rows, current_workflows,
-    pending_strategy_approval,
+    pending_strategy_approval, pool_probation_badge,
 )
 from forven.probation_feedback import (
     PROBATION_ACTIONS,
@@ -103,6 +103,11 @@ _REASON_CODE_ACTIONS = {
     "awaiting_data_backfill": ("fix_data", "Check backfill progress in Data. The workflow can retry once coverage is ready."),
     "insufficient_evidence": ("review_strategy", "Gather more independent validation data before another run"),
     "no_metrics_error": ("run_backtest", "Run a backtest so the strategy has metrics to judge"),
+    "paper_evidence_invalid": ("run_backtest", "Review the confirmation report and repeat the affected measurement"),
+    "verification_failure": ("retry", "Check Diagnostics and retry when the evidence store is available"),
+    "thin_edge_reject": ("review_strategy", "Review gross movement relative to the reference round trip"),
+    "redundant_correlated_twin": ("review_strategy", "Compare the measured peer overlap and replacement threshold"),
+    "losing_side_leg": ("review_strategy", "Review the losing direction and its sample size"),
     "invalid_evidence": ("run_backtest", "Check the stored report and rerun the saved settings if measurements are missing"),
     "invalid_strategy_code": ("review_strategy", "Correct the strategy code and rerun validation"),
     "execution_market_conflict": ("review_strategy", "Review the source, market and saved settings before revalidating"),
@@ -661,6 +666,7 @@ def _probation_entry_evidence(report: dict, knobs: dict | None = None) -> dict:
     slow = bool(report.get("slow"))
     confirmation = report.get("confirmation") or {}
     return {
+        **({"shared_pool_active": True} if report.get("shared_pool_active") else {}),
         "eligible": bool(report.get("eligible")),
         "deflated_sharpe": report.get("deflated_sharpe"),
         "coin_volume": report.get("coin_volume"),
@@ -702,13 +708,28 @@ def _probation_entry_evidence(report: dict, knobs: dict | None = None) -> dict:
 
 def _probation_live(strategy_id: str) -> tuple[dict | None, str | None]:
     """Report the same verified sample and entry restrictions as the live desk."""
-    from forven import probation
+    from forven import probation, shared_pool
+    from forven.portfolio import pool_access
 
-    with kv_read_scope() as conn:
-        entry_block = probation.entry_permission(strategy_id, conn=conn)[0]
     rec = probation.get_record(strategy_id)
-    if not rec or not rec.get("in_probation"):
-        return None, entry_block
+    with get_db() as conn:
+        conn.execute("BEGIN")
+        entry_block = probation.entry_permission(strategy_id, conn=conn)[0]
+        if not rec or not rec.get("in_probation"):
+            return None, entry_block
+        if shared_pool.pool_active():
+            # Pool trials settle against their own receipts. A missing account
+            # snapshot must never bring back the historical size ladder.
+            labels = pool_access.reporting_stages(conn, {strategy_id}) or {}
+            label = labels.get(strategy_id)
+            badge = pool_probation_badge(rec["state"], label)
+            if not badge:
+                return None, entry_block
+            view = {**badge, "shared_pool_active": True}
+            if label and label[0] == "first_live_check":
+                trial = pool_access.kv(conn, pool_access.TRIALS)[strategy_id]
+                view.update({key: trial.get(key) for key in ("entered_at", "completed_cycles", "required_cycles")})
+            return view, entry_block
     out = {
         "state": rec["state"],
         "size_pct": rec["size_pct"],
@@ -752,8 +773,9 @@ def _graduation_blockers(view: dict) -> list[dict]:
         elif key == "breadth":
             code = "breadth_check"
             action = ("review_strategy", "Review the validation results on other coins")
-        blockers.append(_blocker(f"{check['label']}: {check['detail']}", code,
-                                 "evidence", "probation_gate", action, check=key))
+        detail = check["detail"]
+        reason = detail if detail.startswith(check["label"]) else f"{check['label']}: {detail}"
+        blockers.append(_blocker(reason, code, "evidence", "probation_gate", action, check=key))
     blockers.sort(key=lambda b: b["action"]["key"] == "wait")
     return blockers
 
@@ -805,6 +827,12 @@ def _current_workflow_blocker(row: dict | None) -> dict | None:
         actions[status] = _REASON_CODE_ACTIONS[code]
     blocked_step = row.get("blocking_step_key") or row["current_step_key"]
     reason = str(payload.get("message") or f"Workflow {status} — step: {blocked_step or 'none'}")
+    if status == "blocked_runtime" and blocked_step == "paper_promotion_gate":
+        from forven.gauntlet.peer_replay import blocked_fit, message
+
+        if fit := blocked_fit(payload):
+            code, reason = "peer_coverage", message(fit)
+            actions[status] = ("review_strategy", "Check peer evidence. The gate resumes when comparisons are available.")
     if status in {"blocked_data", "blocked_runtime"} and payload.get("retryable") is False:
         actions[status] = ("review_strategy", "Resolve the missing evidence or configuration before starting a new validation")
         if code == "insufficient_evidence":
@@ -982,6 +1010,10 @@ def _explain_row(
                 "min_robustness_score": status_payload.get("min_robustness_score"),
             }
             evidence["validation_tests"] = _validation_evidence(status_payload.get("tests") or {}, now)
+            if status_payload.get("paper_evidence"):
+                evidence["paper_evidence"] = status_payload["paper_evidence"]
+                evidence["cost_coverage"] = status_payload["cost_coverage"]
+                evidence["portfolio_fit"] = status_payload["portfolio_fit"]
             if not promotable and gate_reason:
                 reason_code = status_payload.get("promotion_reason_code") or getattr(gate_reason, "reason_code", None)
                 steps = status_payload.get("validation_steps") or getattr(gate_reason, "validation_steps", ())
@@ -1026,7 +1058,9 @@ def _explain_row(
                 blockers.append(_blocker(reason, code, kind, "probation_gate", action, check=check.get("key")))
             # An actionable repair comes before passive progress on the same sample.
             blockers.sort(key=lambda b: b["action"]["key"] == "wait")
-            gate_reason = "; ".join(b["reason"] for b in blockers) or "Every probation check passes"
+            gate_reason = "; ".join(b["reason"] for b in blockers) or (
+                "Ready for the first live check" if report.get("shared_pool_active") else "Every probation check passes"
+            )
             evidence["probation"] = _probation_entry_evidence(report, probation_knobs)
             comparisons = pipeline_comparisons.probation_entry(evidence["probation"])
             last_trade_at = report.get("last_matched_at")
@@ -1054,11 +1088,15 @@ def _explain_row(
             pipeline_stage = "probation"
             next_stage = "live_graduated"
             evidence["probation"] = probation_view
-            comparisons = pipeline_comparisons.graduation(probation_view)
-            blockers.extend(_graduation_blockers(probation_view))
-            graduation = probation_view.get("graduation") or {}
-            promotable = graduation.get("eligible") is True and not blockers
-            gate_reason = "; ".join(b["reason"] for b in blockers) or "Graduation checks pass"
+            if probation_view.get("shared_pool_active"):
+                promotable = False
+                gate_reason = entry_block or "Waiting for the first live execution check to settle"
+            else:
+                comparisons = pipeline_comparisons.graduation(probation_view)
+                blockers.extend(_graduation_blockers(probation_view))
+                graduation = probation_view.get("graduation") or {}
+                promotable = graduation.get("eligible") is True and not blockers
+                gate_reason = "; ".join(b["reason"] for b in blockers) or "Graduation checks pass"
 
     if stage in PRE_PAPER:
         if prefetched is not None:
@@ -1102,7 +1140,7 @@ def _explain_row(
             f"Review pending approval #{pending_approval['id']} ({pending_approval.get('approval_type') or 'approval'})",
         )
     elif status == "ready" and stage == "paper":
-        next_action = _action_payload("start_probation", "Review reduced-size live probation and its risks on the strategy page")
+        next_action = _action_payload("start_probation", "Review the live starting size and risks on the strategy page")
     elif pipeline_stage == "probation" and promotable:
         next_action = _action_payload("review_graduation", "Review graduation to full live size and its risks")
     elif status == "ready" and next_stage:
@@ -1115,8 +1153,11 @@ def _explain_row(
         next_transition = {
             "to_stage": next_stage,
             "label": f"{_STAGE_LABELS.get(pipeline_stage, pipeline_stage)} → {_STAGE_LABELS.get(next_stage, next_stage)}",
-            "trigger": _TRANSITION_TRIGGERS.get(pipeline_stage),
+            "trigger": gate_reason if evidence.get("probation", {}).get("shared_pool_active")
+            else _TRANSITION_TRIGGERS.get(pipeline_stage),
         }
+        if evidence.get("probation", {}).get("shared_pool_active"):
+            next_transition["label"] = "Paper → first live check" if stage == "paper" else "Live check → normal size"
     elif stage == "live_graduated":
         next_transition = {"to_stage": None, "label": "Live", "trigger": gate_reason or _LIVE_STANDING_NOTE}
 

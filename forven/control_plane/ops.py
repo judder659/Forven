@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import sqlite3
 import time
 from uuid import uuid4
 
@@ -7,13 +8,14 @@ from fastapi import HTTPException
 
 from forven import api_core as core
 from forven.config import get_execution_mode, is_beta_build, set_execution_mode
-from forven.db import _now, get_db, kv_get, kv_set, log_activity
+from forven.db import _now, get_db, get_db_immediate, kv_get, kv_set, log_activity
 from forven.exchange.risk import close_all_positions, is_trading_allowed, reset_kill_switch, set_kill_switch_enabled
 from forven.operational_privacy import log_view
 from forven.price_snapshot import finite_number
-from forven.scheduler import enable_job, ensure_monitoring_jobs, get_jobs, reconcile_forven_jobs
+from forven.scheduler import ensure_monitoring_jobs, get_jobs, reconcile_forven_jobs
 from forven.system_pause import (
     VALID_MODES,
+    SystemModeChanged,
     get_system_mode,
     get_system_pause_state,
     set_generation_paused,
@@ -145,9 +147,11 @@ def get_system_mode_status() -> dict[str, object]:
     }
 
 
-def update_system_mode(mode: str) -> dict[str, object]:
+def update_system_mode(mode: str, *, reviewed: tuple[str, str | None] | None = None) -> dict[str, object]:
     try:
-        state = set_system_mode(mode, changed_at=_now())
+        state = set_system_mode(mode, reviewed=reviewed)
+    except SystemModeChanged as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(
             status_code=400,
@@ -172,9 +176,16 @@ def update_system_mode(mode: str) -> dict[str, object]:
     return {"ok": True, **state, "paused_manual_counts": get_paused_manual_counts()}
 
 
-def get_logs(limit: int = 50) -> list[dict[str, object]]:
+def get_logs(limit: int = 50, level: str | None = None) -> list[dict[str, object]]:
+    cleaned_level = (level or "").strip()
     with get_db() as conn:
-        rows = conn.execute("SELECT * FROM activity_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        if cleaned_level:
+            rows = conn.execute(
+                "SELECT * FROM activity_log WHERE LOWER(level) = LOWER(?) ORDER BY id DESC LIMIT ?",
+                (cleaned_level, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM activity_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         return [log_view(dict(row)) for row in rows]
 
 
@@ -222,51 +233,46 @@ def get_scheduler() -> list[dict[str, object]]:
 
 
 def patch_scheduler_job(job_id: str, payload: SchedulerJobUpdate) -> dict[str, object]:
-    updates = payload.dict(exclude_unset=True)
+    updates = payload.model_dump(exclude_unset=True, exclude_none=True)
     if not updates:
         return {"ok": False, "error": "No fields provided"}
 
-    from forven.scheduler import _compute_next_run
+    from forven.db import kv_read_scope
+    from forven.scheduler import _compute_next_run, _parse_job_next_run, runtime_scheduler_overrides
 
-    with get_db() as conn:
+    with get_db_immediate() as conn, kv_read_scope(connection=conn):
         row = conn.execute(
-            "SELECT schedule_type, schedule_expr, timezone FROM scheduler_jobs WHERE id = ?",
+            "SELECT schedule_type, schedule_expr, timezone, enabled, next_run_at FROM scheduler_jobs WHERE id = ?",
             (job_id,),
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="scheduler job not found")
 
-        schedule_type = row["schedule_type"]
-        schedule_expr = row["schedule_expr"]
-        timezone = row["timezone"] or "UTC"
-
-        if updates.get("schedule_type") is not None:
-            schedule_type = str(updates["schedule_type"]).strip().lower()
-        if updates.get("schedule_expr") is not None:
-            schedule_expr = str(updates["schedule_expr"]).strip()
-
+        schedule_type = updates.get("schedule_type", row["schedule_type"]).strip().lower()
+        schedule_expr = updates.get("schedule_expr", row["schedule_expr"]).strip()
+        enabled = updates.get("enabled", row["enabled"])
+        cadence = (schedule_type, schedule_expr)
+        changed = cadence != (row["schedule_type"].strip().lower(), row["schedule_expr"].strip())
+        # Disabling must work on a broken legacy schedule. Repeating the
+        # current settings must not move the due slot of an active job.
+        next_run = row["next_run_at"]
+        if changed or (enabled and (not row["enabled"] or _parse_job_next_run(dict(row)) is None)):
+            try:
+                next_run = _compute_next_run(schedule_type, schedule_expr, row["timezone"] or "UTC", job_id=job_id)
+            except (ValueError, KeyError, OverflowError, OSError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if changed and (managed := runtime_scheduler_overrides().get(job_id)) and cadence != managed:
+            raise HTTPException(status_code=409, detail=(
+                "Throughput settings control this schedule. Change its interval there or turn off "
+                "“Apply these intervals to running jobs” before editing this schedule."
+            ))
         try:
-            next_run = _compute_next_run(schedule_type, schedule_expr, timezone)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        if updates.get("schedule_type") is not None:
             conn.execute(
-                "UPDATE scheduler_jobs SET schedule_type = ? WHERE id = ?",
-                (schedule_type, job_id),
+                "UPDATE scheduler_jobs SET schedule_type=?,schedule_expr=?,enabled=?,next_run_at=? WHERE id=?",
+                (schedule_type, schedule_expr, enabled, next_run, job_id),
             )
-        if updates.get("schedule_expr") is not None:
-            conn.execute(
-                "UPDATE scheduler_jobs SET schedule_expr = ? WHERE id = ?",
-                (schedule_expr, job_id),
-            )
-        if updates.get("enabled") is not None:
-            enable_job(job_id, bool(updates["enabled"]))
-
-        conn.execute(
-            "UPDATE scheduler_jobs SET next_run_at = ? WHERE id = ?",
-            (next_run, job_id),
-        )
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="The current workflow owns this scheduler job.") from exc
 
     return {"ok": True, "id": str(job_id), "next_run_at": next_run}
 
@@ -356,6 +362,9 @@ def _update_daemon_recovery_from_reconcile(
             state.pop("recovery_account_scope", None)
         state["last_reconcile"] = _now()
         state["last_reconcile_status"] = str(state.get("recovery_status") or "unknown")
+        state.pop("last_reconcile_scope", None)
+        if state["last_reconcile_status"] in {"ok", "resolved"}:
+            state["last_reconcile_scope"] = scope.wallet.scope
         state["last_reconcile_error"] = str(reconcile_result.get("error") or "").strip() or None
         state["reconciliation_issues"] = int(state.get("recovery_discrepancy_count", 0) or 0)
         state["recovery_operator_revision"] = uuid4().hex
@@ -390,6 +399,7 @@ def _mark_recovery_batch_rolled_back(batch_id: str, rollback_result: dict[str, o
         )
         state["last_reconcile"] = checked_at
         state["last_reconcile_status"] = "rolled_back"
+        state.pop("last_reconcile_scope", None)
         state["last_reconcile_error"] = summary
         state["reconciliation_issues"] = max(1, rolled_back_count)
         state["recovery_operator_revision"] = uuid4().hex
@@ -897,11 +907,13 @@ def post_execution_mode(body: ExecutionModeBody) -> dict[str, object]:
             "ok": False,
         }
 
-    from forven.control_plane.venue_settings import check_mode_override
+    from forven.config import FORVEN_HOME
+    from forven.control_plane.venue_settings import check_mode_override, wallet_route_lock
 
     check_mode_override(body.mode, beta=is_beta_build())
-    old_mode = get_execution_mode()
-    set_execution_mode(body.mode)
+    with wallet_route_lock(FORVEN_HOME):
+        old_mode = get_execution_mode()
+        set_execution_mode(body.mode)
     log_activity("warning", "api", f"Execution mode changed: {old_mode} -> {body.mode}")
     return {"ok": True, "mode": body.mode, "previous": old_mode}
 
@@ -1079,6 +1091,11 @@ def post_kill_switch_toggle(body: dict) -> dict[str, object]:
 def post_emergency_halt(body: ConfirmBody) -> dict[str, object]:
     if body.confirm is not True:
         return {"error": "Confirmation required", "ok": False}
+
+    from forven.portfolio import ownership, pool_emergency
+
+    if ownership.incumbent_hold():
+        return pool_emergency.request(set_system_paused, get_system_pause_state)
 
     from forven.emergency_ledger import summarize_exits
 

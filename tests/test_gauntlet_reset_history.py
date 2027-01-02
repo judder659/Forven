@@ -33,6 +33,30 @@ def _reset(workflow: dict) -> dict:
         ).fetchone()[0])
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_reviewed_restart_preserves_unacknowledged_confirmation_close(forven_db: object, legacy: bool) -> None:
+    workflow = _dated_screen()
+    detail = store.get_workflow_detail(workflow["id"])
+    step = next(row for row in detail["steps"] if row["step_key"] == "confirmation_backtest")
+    config = {"as_of": workflow["created_at"], "coverage_snapshot": "candidate", "engine_version": 14}
+    if not legacy:
+        config["pinned_request"] = {"step_id": step["id"]}
+    last = _plan().validation_not_before + timedelta(days=1)
+    with get_db() as conn:
+        conn.execute(
+            """INSERT INTO backtest_results(result_id,strategy_id,result_type,timeframe,end_date,config_json,metrics_json)
+               VALUES ('orphan',?,'backtest','1h',?,?, '{"status":"succeeded"}')""",
+            (workflow["strategy_id"], last.isoformat(), json.dumps(config)),
+        )
+    engine.block_step(step["id"], "blocked_operator", message="Inputs changed",
+                      retryable=False, payload={"reason_code": "pinned_inputs_changed"})
+    engine.retry_step(step["id"], actor="operator")
+    restarted = store.get_workflow_detail(workflow["id"])
+    reset = next(row for row in restarted["events"] if row["event_type"] == "workflow_reset")
+    assert json.loads(reset["payload_json"])["prior_observed_close"] == (last + timedelta(hours=1)).isoformat()
+    assert tasks._prior_window_issue(restarted["workflow"], _plan())["reason_code"] == "prior_research_overlap"
+
+
 @pytest.mark.parametrize("snapshot", [{}, {"engine_version": 13}])
 def test_pending_workflow_first_measured_after_upgrade_preserves_its_dates(
     forven_db: object, snapshot: dict,

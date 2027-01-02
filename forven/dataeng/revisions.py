@@ -14,45 +14,191 @@ the SMALLEST ``observed_at`` strictly greater than ``T`` (the next value to supe
 it after ``T``); if no revision was superseded after ``T``, the current main value was
 already in force, so it is returned. This handles repeated restatements correctly.
 
-The main lake is never touched — default (``as_of=None``) reads are byte-for-byte
-unchanged. Revisions live under ``<data_root>/revisions/{fs_symbol}/{tf}.parquet``,
-inside the same FORVEN_HOME data root as the lake so they share the backup target.
+The initial historical import and legacy files form the baseline. Later additions
+carry their first observation in the candle file itself. This makes membership
+atomic with the values, including on a tail append and after compaction. Public
+reads expose only the usual candle columns. Revisions live under
+``<data_root>/revisions/{fs_symbol}/{tf}.parquet`` in the same backup target.
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import stat
 import threading
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from filelock import FileLock
 
-from forven.data import AsOfReconstructionError, _assert_safe_dataset_component, _now_iso, _replace_with_retry, symbol_to_fs
+from forven.data import (
+    AsOfReconstructionError, _assert_safe_dataset_component, _now_iso, _replace_with_retry,
+    _staged_parquet, symbol_to_fs,
+)
 
 log = logging.getLogger(__name__)
 
 _OHLCV = ["timestamp", "open", "high", "low", "close", "volume"]
 _REVISION_COLUMNS = [*_OHLCV, "observed_at", "seq"]
 _PRICE_COLUMNS = ["open", "high", "low", "close", "volume"]
+FIRST_SEEN = "_forven_first_seen_ns"
+_HISTORY_FLOOR = b"forven_history_floor_ns"
 
-# Per-series write locks for the revision log. Deliberately a SEPARATE namespace
-# from data._get_dataset_lock: capture_restatements runs inside save_parquet,
-# whose callers may already hold the dataset lock — reusing it here would
-# deadlock (threading.Lock is not reentrant). This lock only serializes the
-# revision-log read-modify-write, which previously ran unlocked and could lose
-# rows / duplicate seq under concurrent restatement captures.
+# Independent of the non-reentrant ingestion lock. A canonical save holds
+# this lock through the prior read, log append, primary rename and tail cleanup.
 _revision_locks_guard = threading.Lock()
-_revision_locks: dict[str, threading.Lock] = {}
+_revision_locks: dict[Path, FileLock] = {}
+_READ_ONLY_PINS = ContextVar("forven_read_only_pins", default=False)
 
 
-def _get_revision_lock(symbol: str, timeframe: str) -> threading.Lock:
-    key = f"{symbol_to_fs(symbol)}::{str(timeframe).strip()}"
+@contextmanager
+def read_only_pins() -> Iterator[None]:
+    """Keep observational reads off the publisher lock without changing other workers."""
+    token = _READ_ONLY_PINS.set(True)
+    try:
+        yield
+    finally:
+        _READ_ONLY_PINS.reset(token)
+
+
+class _DamagedRevisionLog(AsOfReconstructionError):
+    """Permanent format errors block pinned reads until the log is restored."""
+
+
+def decode_membership(frame: pd.DataFrame, metadata: dict[bytes, bytes]) -> pd.DataFrame:
+    """Validate the private candle column before a pinned read or a rewrite."""
+    if _HISTORY_FLOOR not in metadata and FIRST_SEEN not in frame:
+        return frame.assign(**{FIRST_SEEN: 0})  # legacy historical baseline
+    try:
+        floor = int(metadata[_HISTORY_FLOOR])
+        seen = frame[FIRST_SEEN]
+        if not 0 <= floor <= pd.Timestamp.max.value or seen.dtype != np.dtype("int64") or (seen < 0).any():
+            raise ValueError("invalid history timestamps")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AsOfReconstructionError("Candle observation history is damaged. Restore it before replay.") from exc
+    frame.attrs["history_floor_ns"] = floor
+    return frame
+
+
+def record_membership(
+    frame: pd.DataFrame,
+    prior: pd.DataFrame | None,
+    observed_at: str,
+    *,
+    append: bool,
+    record_revisions: bool,
+) -> tuple[pd.DataFrame, dict[bytes, bytes]]:
+    """Carry observation times by bar key. A new tail is an append, never a baseline."""
+    observed = pd.Timestamp(observed_at).value
+    floor = 0
+    if prior is None:
+        seen = np.full(len(frame), observed if append else 0, dtype="int64")
+    else:
+        floor = int(prior.attrs.get("history_floor_ns", 0))
+        stored = prior.set_index("timestamp")[FIRST_SEEN]
+        incoming = pd.DatetimeIndex(frame["timestamp"])
+        seen = stored.reindex(incoming, fill_value=observed).to_numpy()
+        # Destructive rebuilds can remove values with no reversible revision.
+        # Venue-only series also do not keep a correction log. An earlier pin
+        # must stop for review instead of accepting an incomplete reconstruction.
+        if (not stored.index.isin(incoming).all()
+                or (not record_revisions and not append and not _restated_prior_rows(prior, frame).empty)):
+            floor = max(floor, observed)
+    return frame.assign(**{FIRST_SEEN: seen}), {_HISTORY_FLOOR: str(floor).encode("ascii")}
+
+
+def visible_at(frame: pd.DataFrame, pin: pd.Timestamp) -> pd.DataFrame:
+    """Filter observation time independently of the candle opening timestamp."""
+    floor = int(frame.attrs.get("history_floor_ns", 0))
+    if floor and floor > pin.value:
+        raise AsOfReconstructionError(
+            "Candle history changed and cannot be recovered at this pin. Review the data and start a new run."
+        )
+    if FIRST_SEEN in frame:
+        seen = frame[FIRST_SEEN]
+        frame = frame.loc[seen.eq(0) | seen.le(pin.value)].drop(columns=[FIRST_SEEN])
+        frame.attrs.pop("history_floor_ns", None)
+    return frame.loc[frame["timestamp"] <= pin].reset_index(drop=True)
+
+
+def _lock_path(key: Path) -> Path:
+    return key.with_name(f".{key.name}.lock")
+
+
+def _file_version(path: Path) -> tuple[int, ...] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise AsOfReconstructionError("The pinned history is not a regular file.")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@contextmanager
+def _read_only_history(symbol: str, timeframe: str) -> Iterator[None]:
+    """Coordinate a private replay with publishers without creating or updating source files."""
+    from forven.data import parquet_path, tail_path
+
+    revisions = revision_path(symbol, timeframe)
+    lock = _lock_path(revisions)
+    paths = (lock, parquet_path(symbol, timeframe), tail_path(symbol, timeframe), revisions)
+    before = tuple(map(_file_version, paths))
+    # FileLock takes an exclusive flock on Unix or locks byte zero on Windows.
+    # Take a compatible read lock on an existing marker, released on close.
+    # Windows removes idle markers and legacy series may never have had one.
+    # In either case check the complete set of files across the read.
+    with ExitStack() as stack:
+        if before[0] is not None:
+            handle = stack.enter_context(lock.open("rb"))
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBRLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        yield
+        if before != tuple(map(_file_version, paths)):
+            raise AsOfReconstructionError("Candle history changed during the private replay. Retry with stable data.")
+
+
+def read_pinned_candles(
+    symbol: str, timeframe: str, as_of: object, *, start: object | None, end: object | None,
+) -> pd.DataFrame | None:
+    """Read cold, tail and corrections from one publication, with window pushdown."""
+    from forven.data import parquet_path, read_lake_frame, tail_path
+
+    try:
+        # A missing alias carries no state. Avoid creating a revision
+        # directory and lock file for every candidate symbol in a search.
+        if not parquet_path(symbol, timeframe).exists() and not tail_path(symbol, timeframe).exists():
+            return None
+        read_only = _READ_ONLY_PINS.get() or os.environ.get("FORVEN_REPLAY_READ_ONLY") == "1"
+        guard = _read_only_history if read_only else revision_write_lock
+        with guard(symbol, timeframe):
+            frame = read_lake_frame(symbol, timeframe, start=start, end=end, with_membership=True)
+            return None if frame is None else reconstruct_as_of(frame, symbol, timeframe, as_of)
+    except AsOfReconstructionError:
+        raise
+    except Exception as exc:
+        raise AsOfReconstructionError(f"Cannot reconstruct {symbol} {timeframe} as of {as_of!r}: {exc}") from exc
+
+
+def revision_write_lock(symbol: str, timeframe: str) -> FileLock:
+    """Share one reentrant per-series lock across saves, appends and pruning."""
+    key = revision_path(symbol, timeframe)
     with _revision_locks_guard:
         lock = _revision_locks.get(key)
         if lock is None:
-            lock = threading.Lock()
+            key.parent.mkdir(parents=True, exist_ok=True)
+            lock = FileLock(_lock_path(key), timeout=30, mode=0o600)
             _revision_locks[key] = lock
         return lock
 
@@ -82,37 +228,26 @@ def _read_parquet_frame(path: Path) -> pd.DataFrame | None:
     # SECURITY (audit 2026-06-22, L7): never fall back to pd.read_pickle. A
     # planted/corrupted file in the revision lake would otherwise deserialize
     # arbitrary pickled code (RCE). pyarrow is a hard dependency, so a read
-    # failure means a genuinely bad/foreign file — return None, do not pickle.
+    # malformed file cannot be used as evidence or silently replaced.
     try:
         import pyarrow.parquet as pq
 
         return pq.read_table(path).to_pandas()
-    except Exception:
+    except OSError as exc:
+        # Transient access errors are not proof of permanent damage. The
+        # existing valid log could be readable again on the next pinned read.
+        raise AsOfReconstructionError(f"Cannot access revision log {path}. Retry after restoring access.") from exc
+    except ValueError:
         return None
 
 
 def _write_parquet_frame(path: Path, frame: pd.DataFrame) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = Path(str(path) + ".tmp")
-    # SECURITY (audit 2026-06-22, L7): write parquet only, never pickle, so the
-    # reader never has a reason to deserialize a pickle. pyarrow is a hard dep.
-    import pyarrow.parquet as pq
-
     from forven.columnar import frame_to_arrow
+    from forven.storage_archive.store import sync_directory
 
-    table = frame_to_arrow(frame)
-    pq.write_table(table, tmp, compression="zstd")
-    # Force the tmp bytes durable before the rename — a power loss between
-    # write and replace must not leave a truncated log and a dangling target.
-    try:
-        fd = os.open(str(tmp), os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    except OSError:
-        pass
-    _replace_with_retry(tmp, path)
+    with _staged_parquet(path, frame_to_arrow(frame)) as staged:
+        _replace_with_retry(staged, path)
+        sync_directory(path.parent)
 
 
 def read_revisions(symbol: str, timeframe: str) -> pd.DataFrame | None:
@@ -135,7 +270,7 @@ def _checked_revisions(symbol: str, timeframe: str, *, decode_times: bool) -> pd
     if frame is None:
         path = revision_path(symbol, timeframe)
         if path.exists():
-            raise AsOfReconstructionError(f"revision log unreadable: {path}. Restore it from backup.")
+            raise _DamagedRevisionLog(f"revision log unreadable: {path}. Restore it from backup.")
         return None
 
     # ISO stamps written on a whole second omit the fractional part. Inferring
@@ -148,7 +283,7 @@ def _checked_revisions(symbol: str, timeframe: str, *, decode_times: bool) -> pd
         or (seq < 1).any() or (seq % 1 != 0).any() or seq.duplicated().any()
         or not np.isfinite(frame[_PRICE_COLUMNS].to_numpy(dtype="float64", na_value=np.nan)).all()
     ):
-        raise AsOfReconstructionError(
+        raise _DamagedRevisionLog(
             f"Invalid revision log for {symbol} {timeframe}. Restore it from backup."
         )
     # Keep the original ISO text on disk when appending new rows.
@@ -182,8 +317,8 @@ def _restated_prior_rows(prior: pd.DataFrame | None, new: pd.DataFrame | None) -
     for col in _PRICE_COLUMNS:
         a = pd.to_numeric(merged[f"{col}_p"], errors="coerce").to_numpy(dtype="float64")
         b = pd.to_numeric(merged[f"{col}_n"], errors="coerce").to_numpy(dtype="float64")
-        # A genuine restatement moves a value far beyond float round-trip noise.
-        changed |= ~np.isclose(a, b, rtol=1e-9, atol=1e-9, equal_nan=True)
+        # Even a small published change matters at an order boundary.
+        changed |= a != b
     if not changed.any():
         return empty
 
@@ -198,19 +333,60 @@ def append_revision(symbol: str, timeframe: str, prior_rows: pd.DataFrame, obser
     if prior_rows is None or prior_rows.empty:
         return 0
     path = revision_path(symbol, timeframe)
-    with _get_revision_lock(symbol, timeframe):
+    with revision_write_lock(symbol, timeframe):
         existing = _checked_revisions(symbol, timeframe, decode_times=False)
-        start_seq = int(existing["seq"].max()) if existing is not None else 0
+        _append_rows(path, existing, prior_rows, observed_at)
+    return len(prior_rows)
 
-        rows = prior_rows.copy()
-        rows["timestamp"] = pd.to_datetime(rows["timestamp"], utc=True, errors="coerce")
-        rows["observed_at"] = observed_at
-        rows["seq"] = list(range(start_seq + 1, start_seq + 1 + len(rows)))
-        rows = rows[_REVISION_COLUMNS]
 
-        combined = pd.concat([existing, rows], ignore_index=True) if existing is not None else rows
-        _write_parquet_frame(path, combined)
-    return len(rows)
+def _append_rows(path: Path, existing: pd.DataFrame | None, prior_rows: pd.DataFrame, observed_at: str) -> None:
+    start_seq = int(existing["seq"].max()) if existing is not None else 0
+    rows = prior_rows.copy()
+    rows["timestamp"] = pd.to_datetime(rows["timestamp"], utc=True, errors="coerce")
+    rows["observed_at"] = observed_at
+    rows["seq"] = list(range(start_seq + 1, start_seq + 1 + len(rows)))
+    rows = rows[_REVISION_COLUMNS]
+    combined = pd.concat([existing, rows], ignore_index=True) if existing is not None else rows
+    _write_parquet_frame(path, combined)
+
+
+@contextmanager
+def preserve_restatements(
+    symbol: str, timeframe: str, new_frame: pd.DataFrame, *, prior: pd.DataFrame | None, staged: Path,
+    observed_at: str | None = None,
+) -> Iterator[None]:
+    """Publish prior values before the staged candle file can replace them.
+
+    The caller holds revision_write_lock. On a failed rename, undo only an
+    append whose primary file is still staged. An uncertain publication must
+    keep the prior values so a pinned reader can always reconstruct history.
+    """
+    from forven.storage_archive.store import sync_directory
+
+    restated = _restated_prior_rows(prior, new_frame)
+    if restated.empty:
+        yield
+        return
+    path = revision_path(symbol, timeframe)
+    try:
+        existing = _checked_revisions(symbol, timeframe, decode_times=False)
+    except _DamagedRevisionLog:
+        # Keep the damaged file intact. All pinned reads already refuse it.
+        log.warning("Keeping damaged revision log for %s %s. Pinned reads require recovery.", symbol, timeframe)
+        yield
+        return
+
+    _append_rows(path, existing, restated, observed_at or _now_iso())
+    try:
+        yield
+    except OSError:
+        if staged.exists():
+            if existing is None:
+                path.unlink()
+                sync_directory(path.parent)
+            else:
+                _write_parquet_frame(path, existing)
+        raise
 
 
 def capture_restatements(
@@ -219,12 +395,10 @@ def capture_restatements(
 ) -> int:
     """Append the prior values of any bars restated by ``new_frame``.
 
-    Called from ``data.save_parquet`` BEFORE the new frame replaces the lake file,
-    so the on-disk series is still the prior state. The prior state is the full
+    Call before the new frame replaces the lake file. The prior state is the full
     cold+tail read — a bar being restated may currently live in the TAIL sidecar
     (recent appends), and diffing against the cold file alone would silently lose
-    that revision. Best-effort and additive: it only ever writes to the separate
-    revisions log, never to the lake.
+    that revision. A write failure must prevent publication of changed candles.
     """
     if prior is None:
         from forven.data import read_lake_frame
@@ -295,7 +469,7 @@ def prune_revisions(
         rows, pruned = int(len(frame)), int(mask.sum())
         kept_bytes = bytes_before - (bytes_before * pruned // rows if rows else 0)
         return {"rows": rows, "pruned": pruned, "bytes_before": bytes_before, "bytes_after": kept_bytes, "removed": rows > 0 and pruned == rows}
-    with _get_revision_lock(symbol, timeframe):
+    with revision_write_lock(symbol, timeframe):
         frame = _read_parquet_frame(path)
         if frame is None or not {"timestamp", "observed_at"}.issubset(frame.columns):
             raise ValueError(f"revision log {path} is unreadable; not pruning it")
@@ -426,9 +600,9 @@ def reconstruct_as_of(main_frame: pd.DataFrame, symbol: str, timeframe: str, as_
     earliest such prior value is substituted for the current main value.
 
     Scope/conventions:
-    - Only bars present in ``main_frame`` are reconstructed; a revision whose bar is
-      absent from the current lake (e.g. a deleted bar) is silently skipped — bars
-      are restated, not deleted, in the candle path this slice targets.
+    - The storage reader supplies first-observation times. Restatements cannot
+      resurrect an ineligible row. An irreversible replacement sets a lower
+      bound on the pins that can still be replayed.
     - ``as_of`` timezone: naive timestamps are interpreted as UTC; aware timestamps
       are converted to UTC.
     - Boundary: ``observed_at == as_of`` is treated as already-superseded (strict
@@ -452,16 +626,14 @@ def _reconstruct_as_of(main_frame: pd.DataFrame, symbol: str, timeframe: str, as
         raise AsOfReconstructionError(f"as_of is not a timestamp: {as_of!r}")
     as_of_ts = as_of_ts.tz_localize("UTC") if as_of_ts.tzinfo is None else as_of_ts.tz_convert("UTC")
 
-    if main_frame is None or main_frame.empty:
+    if main_frame is None:
         return main_frame
 
-    # Appended bars have no revision row. Remove candles timestamped after the
-    # requested instant before overlaying restatements, otherwise an old as-of run
-    # silently sees bars appended later. (Candle-close eligibility remains the
-    # execution engine's responsibility because lake timestamps are source-specific.)
+    # Candle-close eligibility belongs to the scoring engine. The raw lake
+    # preserves its inclusive opening-time boundary.
     result = main_frame.copy()
     result["timestamp"] = pd.to_datetime(result["timestamp"], utc=True, errors="coerce")
-    result = result[result["timestamp"] <= as_of_ts].copy()
+    result = visible_at(result, as_of_ts)
     if result.empty:
         return result
 

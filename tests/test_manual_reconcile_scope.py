@@ -52,6 +52,37 @@ def test_operator_reconcile_verifies_the_selected_mainnet_and_only_then_resolves
     assert calls[0]["recovery_batch_id"].startswith("manual-")
     assert result["synced"] is True and result["recovery"]["active"] is False
     assert db.kv_get("daemon_state")["unrelated"] == "preserve"
+    from forven.daemon import account_scope
+    assert db.kv_get("daemon_state")["last_reconcile_scope"] == account_scope(False)
+    assert db.kv_get("daemon_state")["last_reconcile_scope"]
+
+
+@pytest.mark.parametrize("field", ["recovery_open_order_count", "recovery_position_count", "new_trade"])
+@pytest.mark.parametrize("switch_network", [False, True])
+def test_verified_exposure_cannot_be_cleared_by_reconciling_another_account(
+    calls: list[dict], field: str, switch_network: bool,
+) -> None:
+    from forven.daemon import account_scope
+
+    original = account_scope(False)
+    assert original
+    before = {
+        "recovery_status": "ok", "recovery_active": False, "recovery_network": "mainnet",
+        "last_reconcile_scope": original,
+    }
+    if field == "new_trade":
+        from tests.test_paper_control import _insert_live_trade
+
+        _insert_live_trade("T_AFTER_RECONCILE")
+    else:
+        before[field] = 1
+    db.kv_set("daemon_state", before)
+    _wallet(testnet=switch_network, digit="2")
+    with pytest.raises(HTTPException) as caught:
+        ops._run_manual_exchange_reconcile()
+    assert caught.value.status_code == 409
+    assert calls == []
+    assert db.kv_get("daemon_state") == before
 
 
 @pytest.mark.parametrize("which", ["network", "boot", "wallet", "no-wallet", "state"])

@@ -23,10 +23,12 @@ those tests updated in the same change.
 """
 
 import logging
+import math
 import sqlite3
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
 
 from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
@@ -394,6 +396,54 @@ def _default_settings_payload() -> dict:
     return payload
 
 
+_POSITION_COUNT_KEYS = ("max_concurrent_positions", "paper_max_concurrent_positions")
+
+
+def _position_count(key: str, value: object) -> int | None:
+    """Parse whole counts exactly. Rounding a fraction to zero removes the cap."""
+    if type(value) not in (int, float, str):
+        return None
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    low, high = _SETTINGS_SECTION_NUMERIC_BOUNDS["risk"][key]
+    if not number.is_finite() or not int(low) <= number <= int(high) or number != number.to_integral_value():
+        return None
+    return int(number)
+
+
+def _normalize_saved_position_counts(settings: dict) -> None:
+    # Workers read raw KV. Missing paper already means no cap, as does a
+    # stored null. Keep explicit choices, including zero and tighter limits.
+    settings.setdefault("max_concurrent_positions", _DEFAULT_SETTINGS_PAYLOAD["max_concurrent_positions"])
+    for key in _POSITION_COUNT_KEYS:
+        if isinstance(value := settings.get(key), str):
+            count = _position_count(key, value)
+            if count is not None:
+                settings[key] = count
+
+
+def _resolve_legacy_risk_limits(raw: dict) -> dict:
+    """Resolve the same precedence and units as risk._get_risk_limits before seeding defaults."""
+    saved = dict(raw)
+    _normalize_saved_position_counts(saved)
+    if raw.get("max_risk_per_trade_pct") is None and "max_position_size_pct" in raw:
+        position = _coerce_float(raw["max_position_size_pct"], 0.0)
+        if math.isfinite(position) and position > 0:
+            saved["max_risk_per_trade_pct"] = position
+    if "max_daily_loss_pct" not in raw and "max_daily_loss" in raw:
+        capital = _coerce_float(raw.get("initial_capital"), 0.0)
+        daily = _coerce_float(raw["max_daily_loss"], 0.0)
+        if capital > 0 and daily > 0:
+            # Rounding this value for storage can loosen a small dollar cap or
+            # round it to zero, which would disable the override altogether.
+            percent = daily / capital * 100.0
+            if math.isfinite(percent) and percent > 0:
+                saved["max_daily_loss_pct"] = percent
+    return saved
+
+
 def _default_data_engine_settings_payload() -> dict:
     from forven.dataeng.settings import default_data_engine_settings_payload
 
@@ -456,6 +506,14 @@ def _merge_research_settings_payload(value) -> dict:
     for key, current_value in value.items():
         if key not in merged:
             merged[key] = current_value
+    if "research_holdout" in value:
+        # This is a flat policy. Preserve explicit invalid values on reads,
+        # startup and unrelated edits until the operator repairs the policy.
+        # Replacing a null roll or allowance could open a different window.
+        block = value["research_holdout"]
+        merged["research_holdout"] = (
+            {**defaults["research_holdout"], **block} if isinstance(block, dict) else block
+        )
     from forven.research_contract import drop_retired_research_keys
 
     return drop_retired_research_keys(merged, value)
@@ -786,6 +844,13 @@ def _validate_settings_section_payload(section: str, payload: dict) -> None:
                 status_code=422,
                 detail=f"{section}.{key} must be a number, got a boolean",
             )
+        if key in _POSITION_COUNT_KEYS:
+            if _position_count(key, raw) is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"{section}.{key} must be a whole number between {low:g} and {high:g}.",
+                )
+            continue
         try:
             parsed = float(raw)
         except (TypeError, ValueError):

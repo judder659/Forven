@@ -292,29 +292,35 @@ def test_cold_resolution_accepts_only_the_selected_venue_account(
 def test_synchronous_reader_times_out_and_a_late_build_cannot_replace_a_retry(
     cache: list, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    started, release, drained = threading.Event(), threading.Event(), threading.Event()
+    started, release = threading.Event(), threading.Event()
+    workers: list[threading.Thread] = []
 
     def slow() -> dict:
+        workers.append(threading.current_thread())
         started.set()
-        release.wait(3)
-        drained.set()
+        release.wait(10)
         return {"value": "late"}
 
-    monkeypatch.setattr(sc, "_BUILD_TIMEOUT_S", 0.25, raising=False)
-    monkeypatch.setattr(sc, "_build_now", slow)
+    # Keep setup I/O out of the short deadline. Only the deliberately blocked
+    # attempt should run under it, and the replacement gets the real timeout.
+    monkeypatch.setattr(sc, "_read_scope", lambda: tuple(cache))
     with ThreadPoolExecutor(max_workers=1) as callers:
-        caller = callers.submit(sc.get_scorecard)
         try:
-            assert started.wait(2)
-            with pytest.raises(sc.ProprScorecardUnavailable):
-                caller.result(timeout=1.5)
+            with monkeypatch.context() as first:
+                first.setattr(sc, "_BUILD_TIMEOUT_S", 0.25)
+                first.setattr(sc, "_build_now", slow)
+                caller = callers.submit(sc.get_scorecard)
+                assert started.wait(2)
+                with pytest.raises(sc.ProprScorecardUnavailable, match="took too long"):
+                    caller.result(timeout=1.5)
             with pytest.raises(sc.ProprScorecardUnavailable):
                 sc.get_scorecard(background=True)
             monkeypatch.setattr(sc, "_build_now", lambda: {"value": "replacement"})
             assert sc.get_scorecard(force=True) == {"value": "replacement"}
         finally:
             release.set()
-    assert drained.wait(2)
+    workers[0].join(timeout=2)
+    assert not workers[0].is_alive()
     assert sc.get_scorecard() == {"value": "replacement"}
 
 

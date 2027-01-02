@@ -19,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from forven.agents.tool_definitions import _ensure_tools_imported
 from forven.agents.tool_registry import (
-    VALID_CONTEXTS,
+    CONFIGURABLE_CONTEXTS as VALID_CONTEXTS,
     _REGISTRY,
     compute_effective_toolset,
     list_tool_categories,

@@ -23,6 +23,8 @@ export interface ProprStatus {
 	closes_allowed?: boolean;
 	account_value?: number | null;
 	account_error?: string;
+	entry_block?: string;
+	exit_block?: string;
 }
 
 export interface ProprMirrorCandidate {
@@ -34,6 +36,15 @@ export interface ProprMirrorCandidate {
 
 export interface ProprMirrorTradeState {
 	status: string;
+	account_id?: string;
+	attempt_id?: string | null;
+	close_pending?: { order_id?: string; quantity: number; submitted_at: string };
+	stop_unarmed?: boolean;
+	protection_warning?: string;
+	bracket_review?: string[];
+	bracket_cancel_unverified?: string[];
+	partial_close_filled?: number;
+	closed_quantity?: number;
 	submitted_at?: string;
 	entry_order_id?: string;
 	bracket_cancel_pending?: Record<string, unknown>;
@@ -57,10 +68,13 @@ export interface ProprMirrorTradeState {
 }
 
 export interface ProprMirrorHalt {
+	account_id?: string;
+	attempt_id?: string | null;
+	preview?: boolean;
 	day?: string;
-	day_start_equity?: number;
+	day_start_equity?: number | null;
 	equity?: number;
-	daily_loss?: number;
+	daily_loss?: number | null;
 	daily_loss_limit_usd?: number;
 	daily_halt_at_usd?: number;
 	drawdown_used?: number;
@@ -87,8 +101,37 @@ export interface ProprMirrorHalt {
 
 export type ProprRosterMode = 'manual' | 'track_record';
 
+export interface ProprRun {
+	outcome: 'ok' | 'skipped' | 'halted' | 'error';
+	at: string;
+	exits_only: boolean;
+	message: string;
+	counts: Partial<Record<'opened' | 'closed' | 'errors' | 'skipped' | 'deferred' | 'bracket_filled' |
+		'venue_missing' | 'bracket_cancel_pending' | 'bracket_cancel_recovered' | 'rearmed', number>>;
+	reasons: string[];
+}
+
+export interface ProprSchedule {
+	enabled: boolean;
+	autonomy_paused?: boolean;
+	last_progress_at?: string | null;
+	last_run_at: string | null;
+	next_run_at: string | null;
+	last_status: string | null;
+	running_since: string | null;
+}
+
 export interface ProprMirror {
 	enabled: boolean;
+	revision?: string;
+	has_outstanding?: boolean;
+	account_review_required?: boolean;
+	ledger_error?: string | null;
+	risk_pct?: number;
+	account_id?: string | null;
+	attempt_id?: string | null;
+	schedule?: ProprSchedule | null;
+	last_run?: ProprRun | null;
 	/** PROPR-TRACK-1: manual picks, or the mirror keeps the roster by forward record. */
 	mode?: ProprRosterMode;
 	strategies: Record<string, string>;
@@ -116,6 +159,8 @@ export interface ProprMirror {
 
 export interface ProprOverview {
 	status: ProprStatus;
+	limits?: ProprMirrorHalt | null;
+	capital_slice?: ProprMirror['capital_slice'];
 	positions: Record<string, unknown>[] | null;
 	orders: Record<string, unknown>[] | null;
 	trades: Record<string, unknown>[] | null;
@@ -127,7 +172,6 @@ export interface ProprOverview {
 export interface ProprConnectionCheck {
 	name: string;
 	ok: boolean;
-	detail: unknown;
 }
 
 export async function getProprEnabled(): Promise<boolean> {
@@ -149,15 +193,16 @@ export async function getProprOverview(signal?: AbortSignal): Promise<ProprOverv
 	return fetchApi('/api/propr/overview', { signal, timeoutMs: 15_000 });
 }
 
-export async function setProprApiKey(apiKey: string): Promise<{ ok: boolean; status: ProprStatus }> {
+export async function setProprApiKey(apiKey: string, revision?: string): Promise<{ ok: boolean; status: ProprStatus }> {
 	return fetchApi('/api/propr/api-key', {
 		method: 'PUT',
-		body: JSON.stringify({ api_key: apiKey })
+		body: JSON.stringify({ api_key: apiKey, credential_revision: revision })
 	});
 }
 
-export async function clearProprApiKey(): Promise<{ ok: boolean }> {
-	return fetchApi('/api/propr/api-key', { method: 'DELETE' });
+export async function clearProprApiKey(revision?: string): Promise<{ ok: boolean }> {
+	const query = revision === undefined ? '' : '?credential_revision=' + encodeURIComponent(revision);
+	return fetchApi('/api/propr/api-key' + query, { method: 'DELETE' });
 }
 
 export async function getProprMirror(signal?: AbortSignal): Promise<ProprMirror> {
@@ -165,6 +210,8 @@ export async function getProprMirror(signal?: AbortSignal): Promise<ProprMirror>
 }
 
 export async function updateProprMirror(update: {
+	revision?: string;
+	review?: ProprReview;
 	enabled?: boolean;
 	strategies?: string[];
 	mode?: ProprRosterMode;
@@ -176,18 +223,24 @@ export async function updateProprMirror(update: {
 }> {
 	return fetchApi('/api/propr/mirror', {
 		method: 'PUT',
-		body: JSON.stringify(update)
+		body: JSON.stringify(update),
+		timeoutMs: LONG_TIMEOUT_MS
 	});
 }
 
-export async function tickProprMirror(): Promise<{ ok: boolean; result: Record<string, unknown> }> {
-	return fetchApi('/api/propr/mirror/tick', { method: 'POST' });
+export async function tickProprMirror(request: {
+	revision?: string; review: ProprReview; exits_only: boolean;
+}): Promise<{ ok: boolean; result: Record<string, unknown>; report?: ProprRun }> {
+	return fetchApi('/api/propr/mirror/tick', {
+		method: 'POST', body: JSON.stringify(request), timeoutMs: LONG_TIMEOUT_MS
+	});
 }
 
 export interface ProprReview {
 	account_id: string;
 	credential_revision: string;
 	attempt_id: string | null;
+	snapshot?: string;
 }
 
 export async function closeProprPosition(
@@ -198,7 +251,8 @@ export async function closeProprPosition(
 ): Promise<{ ok: boolean; result: Record<string, unknown> }> {
 	return fetchApi('/api/propr/positions/close', {
 		method: 'POST',
-		body: JSON.stringify({ asset, position_side: positionSide, quantity, confirm: true, review })
+		body: JSON.stringify({ asset, position_side: positionSide, quantity, confirm: true, review }),
+		timeoutMs: LONG_TIMEOUT_MS
 	});
 }
 
@@ -207,13 +261,12 @@ export async function cancelProprOrder(
 	review: ProprReview
 ): Promise<{ ok: boolean; result: Record<string, unknown> }> {
 	return fetchApi(`/api/propr/orders/${encodeURIComponent(orderId)}/cancel`, {
-		method: 'POST', body: JSON.stringify(review)
+		method: 'POST', body: JSON.stringify(review), timeoutMs: LONG_TIMEOUT_MS
 	});
 }
 
 export async function runProprConnectionTest(): Promise<{
 	ok: boolean;
-	base_url: string;
 	checks: ProprConnectionCheck[];
 }> {
 	return fetchApi('/api/propr/connection-test', { method: 'POST' });
@@ -237,6 +290,7 @@ export interface ProprScorecardStrategy {
 	mirror: {
 		trades: number;
 		closed: number;
+		pending?: number;
 		wins: number;
 		pnl_usd: number;
 		fees_usd: number;
@@ -258,6 +312,7 @@ export interface ProprScorecardStrategy {
 
 export interface ProprScorecardTrade {
 	trade_id: string;
+	order_id?: string;
 	strategy_id: string;
 	asset: string;
 	direction: string;
@@ -265,12 +320,13 @@ export interface ProprScorecardTrade {
 	opened_at: string | null;
 	closed_at: string | null;
 	venue_open: boolean;
+	result_pending?: boolean;
 	quantity: number;
 	entry_fill: number | null;
 	exit_fill: number | null;
 	source_entry: number | null;
 	entry_slippage_bps: number | null;
-	pnl_usd: number;
+	pnl_usd: number | null;
 	fees_usd: number;
 	risk_usd: number | null;
 	r: number | null;
@@ -279,6 +335,8 @@ export interface ProprScorecardTrade {
 }
 
 export interface ProprScorecard {
+	account_id?: string;
+	attempt_id?: string | null;
 	refreshing?: boolean;
 	generated_at: string;
 	ledger_refreshed_at: string | null;
@@ -289,7 +347,7 @@ export interface ProprScorecard {
 		starting_balance: number | null;
 		equity: number | null;
 		change_usd: number | null;
-		trading_net_usd: number;
+		trading_net_usd: number | null;
 		other_usd: number | null;
 		unattributed: { realized_usd: number; fees_usd: number; positions: number };
 	};
@@ -320,8 +378,9 @@ export async function getProprScorecard(refresh = false): Promise<ProprScorecard
 
 /** Read the latest completed card or start a single background build. */
 export function getProprPerformance(
-	includeTrackRecord: boolean, signal?: AbortSignal
+	includeTrackRecord: boolean, signal?: AbortSignal, refresh = false
 ): Promise<ProprScorecard | { pending: true }> {
 	const params = new URLSearchParams({ background: 'true', include_track_record: String(includeTrackRecord) });
+	if (refresh) params.set('refresh', 'true');
 	return fetchApi(`/api/propr/scorecard?${params}`, { signal, timeoutMs: 10_000 });
 }

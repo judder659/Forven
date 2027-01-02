@@ -6,11 +6,13 @@
 
 import type { LiveFleet, LiveFleetStrategy, PaperSummary } from '$lib/api/dashboard';
 import type { CoinForward, MultiCoinInfo } from '$lib/api/multiCoin';
+import { coverageNote, measuredNet } from '$lib/utils/netMeasurement';
 import type { Tone } from './status';
 
 export interface ForwardRecord {
 	book: 'paper' | 'live';
 	pnlUsd: number | null;
+	coverage?: string;
 	closed: number;
 	open: number;
 	/** Percent points (0–100), or null before the first close. */
@@ -39,15 +41,24 @@ function paperState(status: string, open: number): { label: string; tone: Tone }
 	return { label: status ? status.replace(/_/g, ' ') : 'Idle', tone: 'idle' };
 }
 
+function measuredCloses(trades: LiveFleetStrategy['trades']): number {
+	return trades?.measured_count ?? (measuredNet(trades) === null ? 0 : trades?.closed ?? 0);
+}
+
+/** Forge includes measured breakevens. The desk's win_rate counts only wins and losses. */
+function liveWinRate(wins: number, measured: number): number | null {
+	return measured > 0 && wins >= 0 && wins <= measured ? (wins / measured) * 100 : null;
+}
+
 function liveRecord(strategy: LiveFleetStrategy): ForwardRecord {
 	const state = LIVE_STATE[strategy.state] ?? { label: strategy.state, tone: 'idle' as Tone };
-	const winRate = strategy.trades?.win_rate;
 	return {
 		book: 'live',
-		pnlUsd: Number.isFinite(strategy.trades?.net_pnl_usd) ? strategy.trades.net_pnl_usd : null,
+		pnlUsd: measuredNet(strategy.trades),
+		coverage: coverageNote(strategy.trades),
 		closed: strategy.trades?.closed ?? 0,
 		open: strategy.open_trade_ids?.length ?? 0,
-		winRate: typeof winRate === 'number' && Number.isFinite(winRate) ? winRate * 100 : null,
+		winRate: liveWinRate(strategy.trades?.wins, measuredCloses(strategy.trades)),
 		stateLabel: state.label,
 		tone: state.tone,
 		lastTradeAt: strategy.trades?.last_trade_at ?? null,
@@ -66,6 +77,7 @@ export function forwardIndex(paper: PaperSummary | null, fleet: LiveFleet | null
 		const state = paperState(session.status, session.open_count);
 		out.set(session.strategy_id, {
 			book: 'paper',
+			coverage: coverageNote(session),
 			pnlUsd: Number.isFinite(session.realized_pnl_usd) ? session.realized_pnl_usd : null,
 			closed: session.closed_count,
 			open: session.open_count,
@@ -88,6 +100,7 @@ export function forwardIndex(paper: PaperSummary | null, fleet: LiveFleet | null
 export interface BookTotals {
 	strategies: number;
 	pnlUsd: number | null;
+	coverage?: string;
 	closed: number;
 	open: number;
 	winRate: number | null;
@@ -98,6 +111,7 @@ export function paperTotals(paper: PaperSummary | null): BookTotals | null {
 	const t = paper.totals;
 	return {
 		strategies: t.session_count,
+		coverage: coverageNote(t),
 		pnlUsd: Number.isFinite(t.realized_pnl_usd) ? t.realized_pnl_usd : null,
 		closed: t.closed_count,
 		open: t.open_count,
@@ -113,22 +127,26 @@ export function liveTotals(fleet: LiveFleet | null): LiveTotals | null {
 	if (!fleet) return null;
 	const states: Record<string, number> = {};
 	let pnl = 0;
+	let measured = 0;
 	let closed = 0;
 	let open = 0;
 	let wins = 0;
 	for (const s of fleet.strategies ?? []) {
 		states[s.state] = (states[s.state] ?? 0) + 1;
-		pnl += Number.isFinite(s.trades?.net_pnl_usd) ? s.trades.net_pnl_usd : 0;
+		const net = measuredNet(s.trades);
+		if (net !== null) pnl += net;
+		measured += measuredCloses(s.trades);
 		closed += s.trades?.closed ?? 0;
 		wins += s.trades?.wins ?? 0;
 		open += s.open_trade_ids?.length ?? 0;
 	}
 	return {
 		strategies: fleet.strategies?.length ?? 0,
-		pnlUsd: (fleet.strategies?.length ?? 0) > 0 ? pnl : null,
+		pnlUsd: closed > 0 && measured === closed ? pnl : null,
+		coverage: coverageNote({ measured_count: measured, incomplete_count: closed - measured }),
 		closed,
 		open,
-		winRate: closed > 0 ? (wins / closed) * 100 : null,
+		winRate: liveWinRate(wins, measured),
 		states,
 	};
 }

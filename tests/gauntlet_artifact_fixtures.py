@@ -36,6 +36,8 @@ import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from forven.engine_provenance import BACKTEST_ENGINE_VERSION
 
 __all__ = [
@@ -46,6 +48,8 @@ __all__ = [
     "bind_validation_steps",
     "bind_adapter_confirmation",
     "seed_venue_comparison",
+    "stub_paper_observations",
+    "confirmation_config",
 ]
 
 
@@ -258,3 +262,56 @@ def insert_gauntlet_artifacts(
             ),
         )
     conn.commit()
+
+
+def stub_paper_observations(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Supply a traded long-only confirmation for isolated, workflow-less gate tests.
+
+    Preserve every measured field, including zero. Tests with an actual workflow
+    always go through the original selectors, including missing or corrupt steps.
+    """
+    from forven import policy
+    from forven.gauntlet import paper_evidence, portfolio_fit
+
+    read = policy._read_paper_confirmation
+    compare = portfolio_fit.evaluate_portfolio_fit
+
+    def confirmation(sid: str) -> tuple[dict | None, dict | None, str | None]:
+        row, metrics, error = read(sid)
+        if error != "missing_confirmation":
+            return row, metrics, error
+        metrics = policy._load_metrics_blob(policy._load_strategy_row_for_gate(sid))
+        if not metrics:
+            return row, metrics, error
+        metrics.setdefault("avg_trade_pct", .002)
+        for name in ("is", "oos", "in_sample", "out_of_sample"):
+            leg = metrics.get(name)
+            if isinstance(leg, dict):
+                leg.setdefault("avg_trade_pct", .002)
+                if name in ("oos", "out_of_sample") and not {"total_trades", "trades", "num_trades"} & leg.keys():
+                    leg["total_trades"] = metrics.get("total_trades")
+        result = {"result_id": f"unit-confirmation-{sid}", "workflow_id": f"unit-{sid}"}
+        return result, metrics, None
+
+    def portfolio(sid: str, metrics: dict, config: dict, *, expected_result_id: str) -> dict:
+        if expected_result_id != f"unit-confirmation-{sid}":
+            return compare(sid, metrics, config, expected_result_id=expected_result_id)
+        return {
+            "result_id": expected_result_id,
+            "result_revision": paper_evidence.revision({"result_id": expected_result_id, "workflow_id": f"unit-{sid}"}),
+            "peer_count": 0, "matched_peer_count": 0, "status": "not_applicable", "reason": "empty_peer_set",
+            "side_expectancy": portfolio_fit.evaluate_side_expectancy({"trade_mode": "long_only"}),
+        }
+
+    monkeypatch.setattr(policy, "_read_paper_confirmation", confirmation)
+    monkeypatch.setattr(portfolio_fit, "evaluate_portfolio_fit", portfolio)
+
+
+def confirmation_config(contract: dict, symbol: str, **settings: object) -> dict:
+    """Persist the same engine, data and execution identities as a primary backtest."""
+    from forven.data_provenance import stamp_data_fingerprint
+
+    return stamp_data_fingerprint(
+        {"status": "succeeded", "engine_version": BACKTEST_ENGINE_VERSION, "execution_contract": contract, **settings},
+        symbol, contract["timeframe"],
+    )

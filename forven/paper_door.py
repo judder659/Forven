@@ -1,14 +1,9 @@
 """The paper door: which gauntlet checks block entry to paper, and which are recorded.
 
-Paper trading is research: it risks no capital, so the door into it should stop
-only strategies that are broken, leaky or clearly losing. The 2026-10 gate plan
-found the door doing the opposite: 4 of 6,981 strategies reached paper in 15
-days, mostly stopped by tests (deflated Sharpe, walk-forward fold rate, jitter,
-the held-back test) that the 2026-09 forward audit showed do not predict forward
-results. Those tests now run at the gauntlet exactly as before, but in the
-default ``research`` door they are RECORDED (shown on the strategy, ranked in
-the paper queue) and ENFORCED at the paper->live gate instead, where every guard
-against luck and selection bias belongs.
+The research preset enforces walk-forward, parameter jitter, Monte Carlo,
+cost stress, gross cost coverage, peer correlation and side expectancy.
+Regime split, the composite robustness score and deflated Sharpe are
+observations by default. Saved settings can select the mode per check.
 
 Research paper requires at least one walk-forward pass. A failed original
 grade must be backed by enough usable periods with positive out-of-sample
@@ -17,8 +12,8 @@ confirmation backtest with at least ``min_trades`` trades, a non-negative return
 OOS profit factor >= ``min_oos_profit_factor`` and OOS Sharpe above
 ``min_oos_sharpe``; drawdown, implausible-metrics and Monte-Carlo tail-drawdown
 floors; and "does not lose under 2x costs" (a positive cost-stressed Sharpe).
-Every robustness test must still have RUN with a legitimate result, because the
-live gate judges those results later.
+Every required test must still have run with a legitimate result, including
+tests whose measured failures the operator has chosen to observe.
 
 ``mode: "strict"`` is the "Strict paper" preset: it restores the door exactly as
 it was before the plan (every check enforced at entry, held-back test at the
@@ -31,11 +26,13 @@ status/explain readers can all depend on it.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Mapping
 
 MODE_RESEARCH = "research"
 MODE_STRICT = "strict"
 MODES = (MODE_RESEARCH, MODE_STRICT)
+POLICY_VERSION = 2
 
 OBSERVE = "observe"
 ENFORCE = "enforce"
@@ -44,7 +41,13 @@ ENFORCE = "enforce"
 # must still have run; only a measured FAIL is recorded instead of blocking.
 RECORDABLE_TESTS = ("walk_forward", "param_jitter", "regime_split", "monte_carlo", "cost_stress")
 # Numeric scores that are recordable at the paper door.
-RECORDABLE_SCORES = ("robustness_score", "deflated_sharpe")
+RECORDABLE_SCORES = (
+    "robustness_score",
+    "deflated_sharpe",
+    "cost_coverage",
+    "portfolio_correlation",
+    "side_expectancy",
+)
 RECORDABLE_CHECKS = RECORDABLE_TESTS + RECORDABLE_SCORES
 
 HOLDOUT_STAGES = ("live", "paper")
@@ -53,13 +56,24 @@ MISSING_READING_POLICIES = ("allow", "block")
 DEFAULTS: dict[str, Any] = {
     "mode": MODE_RESEARCH,
     # observe = recorded at the paper door, enforced at paper->live; enforce = blocks paper.
-    "walk_forward": OBSERVE,
-    "param_jitter": OBSERVE,
+    # Enforce the 4 live-required robustness checks at the paper door so strategies
+    # that cannot graduate to live are filtered out in the gauntlet instead of piling
+    # up dead in paper.
+    "walk_forward": ENFORCE,
+    "param_jitter": ENFORCE,
     "regime_split": OBSERVE,
-    "monte_carlo": OBSERVE,  # the verdict; the tail-drawdown safety floor always applies
-    "cost_stress": OBSERVE,  # the verdict; "no loss under 2x costs" always applies
+    "monte_carlo": ENFORCE,  # verdict + tail-drawdown safety floor
+    "cost_stress": ENFORCE,  # verdict + "no loss under 2x costs"
     "robustness_score": OBSERVE,
     "deflated_sharpe": OBSERVE,
+    "cost_coverage": ENFORCE,
+    # Minimum gross-edge multiple of round-trip trading costs (2.0x ≈ +0.13% net avg trade).
+    "min_cost_coverage": 2.0,
+    # Empirical peer return-correlation & persistent losing-side leg gates.
+    "portfolio_correlation": ENFORCE,
+    "max_peer_correlation": 0.60,
+    "min_replacement_sharpe_lift": 1.25,
+    "side_expectancy": ENFORCE,
     # Where the one-shot held-back test runs: when a strategy applies for live
     # (default) or at the paper door (the pre-plan behaviour).
     "holdout_stage": "live",
@@ -72,6 +86,10 @@ DEFAULTS: dict[str, Any] = {
     "min_oos_profit_factor": 1.0,
     "min_oos_sharpe": 0.0,  # OOS Sharpe must be ABOVE this
 }
+
+# The built-in evidence list follows the enforced grades. An operator can
+# require a different set, including observed grades, or all five with [].
+DEFAULT_REQUIRED_TESTS = tuple(test for test in RECORDABLE_TESTS if DEFAULTS[test] == ENFORCE)
 
 # What the strict door resolves to, whatever the per-check values say.
 _STRICT_RESOLVED: dict[str, Any] = {
@@ -87,11 +105,13 @@ def _choice(value: object, allowed: tuple[str, ...], default: str) -> str:
 
 
 def _number(value: object, default: float) -> float:
+    if isinstance(value, bool):
+        return float(default)
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return float(default)
-    return number if number == number else float(default)  # NaN -> default
+    return number if math.isfinite(number) else float(default)
 
 
 def normalize(block: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -108,6 +128,9 @@ def normalize(block: Mapping[str, Any] | None) -> dict[str, Any]:
     out["min_trades"] = max(1, int(_number(block.get("min_trades"), DEFAULTS["min_trades"])))
     out["min_oos_profit_factor"] = max(0.0, _number(block.get("min_oos_profit_factor"), DEFAULTS["min_oos_profit_factor"]))
     out["min_oos_sharpe"] = _number(block.get("min_oos_sharpe"), DEFAULTS["min_oos_sharpe"])
+    out["min_cost_coverage"] = max(0.0, _number(block.get("min_cost_coverage"), DEFAULTS["min_cost_coverage"]))
+    out["max_peer_correlation"] = min(1.0, max(0.05, _number(block.get("max_peer_correlation"), DEFAULTS["max_peer_correlation"])))
+    out["min_replacement_sharpe_lift"] = max(1.0, _number(block.get("min_replacement_sharpe_lift"), DEFAULTS["min_replacement_sharpe_lift"]))
     return out
 
 
@@ -188,4 +211,7 @@ def describe(config: Mapping[str, Any] | None) -> dict[str, Any]:
         "min_trades": door["min_trades"],
         "min_oos_profit_factor": door["min_oos_profit_factor"],
         "min_oos_sharpe": door["min_oos_sharpe"],
+        "min_cost_coverage": door["min_cost_coverage"],
+        "max_peer_correlation": door["max_peer_correlation"],
+        "min_replacement_sharpe_lift": door["min_replacement_sharpe_lift"],
     }

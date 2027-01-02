@@ -1,4 +1,4 @@
-"""Read-only reconciliation of a Propr entry against one venue order."""
+"""Read-only reconciliation of Propr fills against a single venue order."""
 
 import math
 from dataclasses import dataclass
@@ -59,10 +59,48 @@ def confirmed_entry(entry: dict, order: dict[str, Any]) -> EntryFill | None:
         or order.get("error")
     ):
         return None
+    return _terminal_fill(order, _measured(entry, ("requested_size",)))
+
+
+def confirmed_close_order(entry: dict, order: dict) -> EntryFill | None:
+    """A late receipt must identify the exact reduce-only order, including its owner."""
+    pending = entry.get("close_pending") or {}
+    side = {"long": "sell", "short": "buy"}.get(str(entry.get("direction") or "").lower())
+    asset = str(entry.get("asset") or "").strip().upper()
+    assets = {str(order[k]).strip().upper() for k in ("asset", "base") if k in order}
+    reduced = [order[k] for k in ("reduceOnly", "reduce_only") if k in order]
+    if (
+        not side or not asset or assets != {asset} or order.get("error")
+        or not _matches(order, ("orderId", "order_id", "id"), str(pending.get("order_id") or ""))
+        or not _matches(order, ("accountId", "account_id"), str(entry.get("account_id") or ""))
+        or str(order.get("side") or "").lower() != side
+        or not reduced or any(value is not True for value in reduced)
+    ):
+        return None
+    return _terminal_fill(order, _measured(pending, ("quantity",)))
+
+
+def confirmed_close_receipt(result: object, quantity: float, account: str | None) -> EntryFill | None:
+    """Never substitute an order's requested size, its limit or a market mid for a fill."""
+    if not isinstance(result, dict) or result.get("error") or result.get("sim"):
+        return None
+    if not _matches(result, ("account_id", "accountId"), account or "", required=False):
+        return None
+    if "order_id" in result and "exit_order_id" in result and result["order_id"] != result["exit_order_id"]:
+        return None
+    filled = _measured(result, ("filled_size",))
+    price = _measured(result, ("exit_price",))
+    requested = _measured(result, ("requested_size",)) if "requested_size" in result else quantity
+    if (not filled or not price or not requested
+            or requested > quantity * (1 + 1e-9) or filled > requested * (1 + 1e-9)):
+        return None
+    return EntryFill(filled, price)
+
+
+def _terminal_fill(order: dict, requested: float | None) -> EntryFill | None:
     status = str(order.get("status") or "").strip().lower()
     quantity = _measured(order, ("cumulativeQuantity", "cumulative_quantity", "filledQuantity", "executedQuantity"))
     price = _measured(order, ("averageFillPrice", "average_fill_price", "avgFillPrice", "fillPrice"))
-    requested = _measured(entry, ("requested_size",))
     if not requested or quantity is None or quantity > requested * (1 + 1e-9):
         return None
     if not quantity:

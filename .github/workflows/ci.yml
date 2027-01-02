@@ -428,6 +428,7 @@ jobs:
             tests/test_archive_transfer.py tests/test_release_worker_startup.py tests/test_release_data_contention.py
           python -I scripts/release_recovery.py
           python -I scripts/release_recovery.py --base v0.7.0
+          python -I scripts/release_recovery.py --base v1.2.0
 
   frontend:
     runs-on: ubuntu-24.04  # Playwright 1.58 has no chromium build for ubuntu-latest (26.04) yet

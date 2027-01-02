@@ -22,6 +22,11 @@ vi.mock('$lib/api', () => ({
 	checkHealth: checkHealthMock,
 }));
 
+vi.mock('svelte/transition', () => ({
+	fade: () => ({ duration: 0 }),
+	fly: () => ({ duration: 0 }),
+}));
+
 import {
 	updateStatus,
 	refreshUpdateStatus,
@@ -40,6 +45,7 @@ import type { UpdateStatus } from '../lib/api/updates';
 import UpdatePanel from '../lib/components/settings/UpdatePanel.svelte';
 import UpdatePill from '../lib/components/updates/UpdatePill.svelte';
 import WhatsNewPanel from '../lib/components/updates/WhatsNewPanel.svelte';
+import AfterUpdateCard from '../lib/components/updates/AfterUpdateCard.svelte';
 
 const RELEASE = {
 	version: '0.2.0',
@@ -61,6 +67,7 @@ const APPLIED = {
 	status: 'updated', restart_pending: true, from_version: OLD.version, to_version: NEW.version,
 	from_sha: OLD.boot_sha, to_sha: NEW.boot_sha,
 };
+const RESTART_DEADLINE_MS = 36 * 60_000;
 
 function stableStatus(overrides: Partial<UpdateStatus> = {}): UpdateStatus {
 	return {
@@ -221,6 +228,68 @@ describe('runUpdate', () => {
 		clearJustUpdated();
 	});
 
+	it('keeps verifying during a slow existing-profile migration', async () => {
+		vi.useFakeTimers();
+		getUpdateStatusMock.mockResolvedValue(stableStatus());
+		applyUpdateMock.mockResolvedValue(APPLIED);
+		getUpdateRuntimeMock.mockResolvedValueOnce(OLD).mockRejectedValue(new Error('migration in progress'));
+		const reload = vi.fn();
+		const run = runUpdate(reload);
+		await vi.advanceTimersByTimeAsync(10 * 60_000);
+		expect(get(updateProgress)).toMatchObject({ step: 2, failed: false, done: false });
+		expect(readJustUpdated()).toBeNull();
+		getUpdateRuntimeMock.mockResolvedValue(NEW);
+		await vi.advanceTimersByTimeAsync(4000);
+		await run;
+		expect(reload).toHaveBeenCalledOnce();
+		expect(readJustUpdated()?.to_version).toBe(NEW.version);
+	});
+
+	it('continues an acknowledged restart when the dashboard reloads during migration', async () => {
+		vi.useFakeTimers();
+		getUpdateStatusMock.mockResolvedValue(stableStatus());
+		applyUpdateMock.mockResolvedValue(APPLIED);
+		getUpdateRuntimeMock.mockResolvedValueOnce(OLD).mockRejectedValue(new Error('migration in progress'));
+		void runUpdate(vi.fn());
+		await vi.advanceTimersByTimeAsync(10 * 60_000);
+		vi.clearAllTimers();
+		vi.resetModules();
+
+		const restored = await import('../lib/stores/updateStatus');
+		const resume = restored.runScheduledUpdateCheck();
+		await vi.advanceTimersByTimeAsync(10 * 60_000);
+		expect(get(restored.updateProgress)).toMatchObject({ step: 2, failed: false, done: false });
+		expect(restored.readJustUpdated()).toBeNull();
+		getUpdateRuntimeMock.mockResolvedValue(NEW);
+		await vi.advanceTimersByTimeAsync(2000);
+		await resume;
+		expect(restored.readJustUpdated()?.to_version).toBe(NEW.version);
+		expect(applyUpdateMock).toHaveBeenCalledOnce();
+		vi.clearAllTimers();
+	});
+
+	it.each([
+		{ offset: -10 * 60_000, verify: true },
+		{ offset: -RESTART_DEADLINE_MS, verify: false },
+		{ offset: 60_000, verify: false },
+	])('recovers a v1.2.0 restart receipt from $offset milliseconds ago only within its time window', async ({ offset, verify }) => {
+		vi.useFakeTimers();
+		localStorage.setItem('forven.update.pending_restart', JSON.stringify({
+			original: { ...OLD, version: '1.2.0' },
+			target: NEW.boot_sha,
+			record: { from_version: '1.2.0', to_version: NEW.version, channel: 'stable', at: Date.now() + offset, highlights: [] },
+		}));
+		getUpdateRuntimeMock.mockResolvedValue(NEW);
+
+		await runScheduledUpdateCheck();
+
+		expect(getUpdateRuntimeMock).toHaveBeenCalledTimes(verify ? 1 : 0);
+		expect(readJustUpdated()?.to_version).toBe(verify ? NEW.version : undefined);
+		expect(get(updateProgress)).toMatchObject({ failed: !verify });
+		expect(applyUpdateMock).not.toHaveBeenCalled();
+		vi.clearAllTimers();
+	});
+
 	it.each([
 		['original worker', OLD],
 		['another old worker', { ...OLD, boot_id: 'another' }],
@@ -237,7 +306,7 @@ describe('runUpdate', () => {
 		getUpdateRuntimeMock.mockResolvedValueOnce(OLD).mockRejectedValueOnce(new Error('offline')).mockResolvedValue(response);
 		const reload = vi.fn();
 		const run = runUpdate(reload);
-		await vi.advanceTimersByTimeAsync(120_000);
+		await vi.advanceTimersByTimeAsync(RESTART_DEADLINE_MS);
 		expect(get(updateProgress)).toMatchObject({ step: 2, done: false, failed: true });
 		expect(get(updateProgress)?.error).toMatch(/verify/i);
 		expect(readJustUpdated()).toBeNull();
@@ -252,7 +321,7 @@ describe('runUpdate', () => {
 		getUpdateRuntimeMock.mockResolvedValue(OLD);
 		const reload = vi.fn();
 		const run = runUpdate(reload);
-		await vi.advanceTimersByTimeAsync(120_000);
+		await vi.advanceTimersByTimeAsync(RESTART_DEADLINE_MS);
 		await run;
 		expect(readJustUpdated()).toBeNull();
 		updateProgress.set(null);
@@ -360,13 +429,31 @@ describe('runUpdate', () => {
 		getUpdateRuntimeMock.mockResolvedValueOnce(OLD).mockReturnValue(stalled);
 		const reload = vi.fn();
 		const run = runUpdate(reload);
-		await vi.advanceTimersByTimeAsync(120_000);
+		await vi.advanceTimersByTimeAsync(RESTART_DEADLINE_MS);
 		await run;
 		respond(NEW);
 		await vi.runAllTimersAsync();
 		expect(get(updateProgress)).toMatchObject({ step: 2, failed: true, done: false });
 		expect(readJustUpdated()).toBeNull();
 		expect(reload).not.toHaveBeenCalled();
+	});
+
+	it('still stops at the scheduled verification deadline after the clock moves backwards', async () => {
+		vi.useFakeTimers();
+		const start = Date.now();
+		getUpdateStatusMock.mockResolvedValue(stableStatus());
+		applyUpdateMock.mockResolvedValue(APPLIED);
+		getUpdateRuntimeMock.mockResolvedValueOnce(OLD).mockReturnValue(new Promise(() => {}));
+		const reload = vi.fn();
+		const run = runUpdate(reload);
+		await vi.advanceTimersByTimeAsync(1000);
+		vi.setSystemTime(start - 10 * 60_000);
+		await vi.advanceTimersByTimeAsync(RESTART_DEADLINE_MS - 1000);
+
+		expect(get(updateProgress)).toMatchObject({ step: 2, failed: true });
+		await run;
+		expect(reload).not.toHaveBeenCalled();
+		expect(applyUpdateMock).toHaveBeenCalledOnce();
 	});
 
 	it('shows a rejected installation instead of claiming a restart was requested', async () => {
@@ -440,6 +527,45 @@ describe('UpdatePill', () => {
 		);
 		render(UpdatePill);
 		expect(target.textContent).toContain('3 new changes');
+	});
+});
+
+describe('AfterUpdateCard', () => {
+	it.each([
+		{ verdict: 'current revision', runtime: NEW, visible: true },
+		{ verdict: 'rolled-back revision', runtime: OLD, visible: false },
+		{ verdict: 'another installation', runtime: { ...NEW, install_id: 'different' }, visible: false },
+		{ verdict: 'incorrect stable version', runtime: { ...NEW, version: OLD.version }, visible: false },
+		{ verdict: 'lost operator access', runtime: new ApiError(403, 'Operator access required'), visible: false },
+	])('shows a verified update receipt only for the current installation and revision ($verdict)', async ({ runtime, visible }) => {
+		vi.useFakeTimers();
+		getUpdateStatusMock.mockResolvedValue(stableStatus());
+		applyUpdateMock.mockResolvedValue(APPLIED);
+		getUpdateRuntimeMock.mockResolvedValueOnce(OLD).mockResolvedValue(NEW);
+		await runUpdate(vi.fn());
+		expect(readJustUpdated()).toMatchObject({ install_id: NEW.install_id, boot_sha: NEW.boot_sha });
+		vi.clearAllTimers();
+		if (runtime instanceof Error) getUpdateRuntimeMock.mockRejectedValue(runtime);
+		else getUpdateRuntimeMock.mockResolvedValue(runtime);
+		render(AfterUpdateCard);
+		await flush();
+
+		const card = target.querySelector('[data-testid="after-update-card"]');
+		expect(Boolean(card)).toBe(visible);
+		if (visible) expect(card?.textContent).toContain(NEW.version);
+		expect(getUpdateRuntimeMock).toHaveBeenCalledTimes(3);
+	});
+
+	it('suppresses a legacy success receipt with no installation identity', async () => {
+		localStorage.setItem('forven.update.verified_update', JSON.stringify({
+			channel: 'stable', to_version: NEW.version, at: Date.now(), highlights: [],
+		}));
+
+		render(AfterUpdateCard);
+		await flush();
+
+		expect(target.querySelector('[data-testid="after-update-card"]')).toBeNull();
+		expect(getUpdateRuntimeMock).not.toHaveBeenCalled();
 	});
 });
 

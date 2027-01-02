@@ -29,7 +29,9 @@ import sqlite3
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from concurrent.futures import Future, ThreadPoolExecutor
 from uuid import uuid4
 
@@ -979,6 +981,51 @@ def _jitter_pass_rate(sharpes_arr, original_sharpe: float, allowed_degradation: 
     return 0.0
 
 
+_PAPER_RECHECK = ContextVar("paper_recheck_dimensions", default=False)
+
+
+@contextmanager
+def replay_search_dimensions() -> Iterator[None]:
+    """Limit recorded-grid handling to the offline paper recheck process."""
+    token = _PAPER_RECHECK.set(True)
+    try:
+        yield
+    finally:
+        _PAPER_RECHECK.reset(token)
+
+
+def _jitter_keys(params: dict, contract: dict) -> list[str]:
+    """Perturb the numeric search dimensions recorded by the baseline.
+
+    Some imported strategies also persist fixed implementation constants
+    (e.g. an ATR window with a fixed minimum sample count). Never infer a
+    narrower search from an edited, empty or partial description. An invalid
+    declaration cannot turn an otherwise measurable test into N/A.
+    """
+    numeric = [k for k, v in params.items() if type(v) in (int, float)]
+    if not _PAPER_RECHECK.get():
+        return numeric
+    original = contract.get("params")
+    space = params.get("_parameter_space")
+    if (not isinstance(original, dict) or not isinstance(space, dict) or not space
+            or original.get("_parameter_space") != space
+            or any(key not in original or original[key] != params[key] for key in numeric)):
+        return numeric
+    keys = []
+    for key, spec in space.items():
+        if key not in params or not isinstance(spec, dict):
+            return numeric
+        values = spec.get("values")
+        if not isinstance(values, list) or not values or params[key] not in values:
+            return numeric
+        if key in numeric:
+            if not all(type(v) in (int, float) and math.isfinite(v) for v in values):
+                return numeric
+            if len(set(values)) >= 2:
+                keys.append(key)
+    return sorted(keys) if keys and any(params[k] != 0 for k in keys) else numeric
+
+
 def _jitter_param_value(value: object, factor: float) -> object:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return value
@@ -1390,14 +1437,13 @@ def _run_monte_carlo_bootstrap(
     import multiprocessing
 
     from forven.strategies.backtest import _kill_executor_processes
-    from forven.cpu_priority import lower_process_priority as _lower_worker_priority
-    from forven.strategies.concurrency import backtest_subprocess_slot
+    from forven.strategies.concurrency import backtest_subprocess_slot, init_research_worker
 
     try:
         with backtest_subprocess_slot("monte_carlo"), concurrent.futures.ProcessPoolExecutor(
             max_workers=1,
             mp_context=multiprocessing.get_context("spawn"),
-            initializer=_lower_worker_priority, initargs=("gauntlet",),
+            initializer=init_research_worker,
         ) as executor:
             future = executor.submit(_monte_carlo_bootstrap_worker, returns, **kwargs)
             try:
@@ -1515,11 +1561,7 @@ def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float |
     if abs(original_return) <= 1.0:
         original_return *= 100.0
 
-    numeric_keys = [
-        key
-        for key, value in base_params.items()
-        if isinstance(value, (int, float)) and not isinstance(value, bool)
-    ]
+    numeric_keys = _jitter_keys(base_params, baseline_context.get("contract") or {})
     if not numeric_keys:
         # No tunable numeric params (composites, fixed-logic strategies): every
         # "perturbation" is byte-identical to the baseline, so the sweep measures
@@ -1759,6 +1801,7 @@ def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float |
     if n_measured < PARAM_JITTER_MIN_RERUNS:
         verdict = "INSUFFICIENT"
     return {
+        "perturbed_parameters": numeric_keys,
         "method": "rerun_parameter_jitter",
         "strategy_type": strategy_type,
         "original_sharpe": round(original_sharpe, 3),
@@ -2039,14 +2082,13 @@ def _run_regime_classification(candles: "pd.DataFrame", trades: list[dict]) -> d
     import multiprocessing
 
     from forven.strategies.backtest import _kill_executor_processes
-    from forven.cpu_priority import lower_process_priority as _lower_worker_priority
-    from forven.strategies.concurrency import backtest_subprocess_slot
+    from forven.strategies.concurrency import backtest_subprocess_slot, init_research_worker
 
     try:
         with backtest_subprocess_slot("regime_split"), concurrent.futures.ProcessPoolExecutor(
             max_workers=1,
             mp_context=multiprocessing.get_context("spawn"),
-            initializer=_lower_worker_priority, initargs=("gauntlet",),
+            initializer=init_research_worker,
         ) as executor:
             future = executor.submit(_regime_classify_trades_worker, candles, trades)
             try:
@@ -2334,6 +2376,12 @@ def _validation_row_passed(
     if rt not in VALIDATION_RESULT_TYPES:
         return False, f"unsupported validation result type: {result_type}"
 
+    if rt in {"monte_carlo", "cost_stress", "param_jitter", "regime_split"} and not (
+        str(metrics.get("verdict") or "").strip().upper() in {"PASS", "FAIL"}
+        or (rt == "param_jitter" and metrics.get("not_applicable") is True)
+    ):
+        return False, "missing validation grade"
+
     for blob_name, blob in (("metrics", metrics), ("config", config)):
         if blob.get("error"):
             return False, f"{blob_name} error: {blob.get('error')}"
@@ -2565,11 +2613,10 @@ def compute_composite_robustness_score(strategy_id: str) -> dict | None:
     # scores 100 (a partial run looks perfect and clears the floor). Using the
     # required set (or all 5 when "enforce all" / required_tests is empty) makes
     # unmeasured/failed required tests correctly pull the score down.
-    from forven.gauntlet.models import ROBUSTNESS_STEP_KEYS, normalize_step_key
-    from forven.gauntlet.settings import normalize_required_tests
+    from forven.gauntlet.models import normalize_step_key
+    from forven.gauntlet.settings import required_steps
 
-    required = normalize_required_tests(gauntlet_cfg.get("required_tests"))
-    canonical = set(required) if required else set(ROBUSTNESS_STEP_KEYS)
+    canonical = set(required_steps(gauntlet_cfg))
     canonical_tests = [t for t in tests if normalize_step_key(str(t["type"])) in canonical]
     passed = sum(1 for t in canonical_tests if t["passed"])
     canonical_total = len(canonical)
@@ -2719,14 +2766,9 @@ def _latest_plain_backtest_metrics(conn, strategy_id: str) -> dict:
 
 
 def _canonicalize_required_validation_type(name: object) -> str:
-    normalized = str(name or "").strip().lower()
-    aliases = {
-        "parameter_stability": "param_jitter",
-        "parameter_jitter": "param_jitter",
-        "regime_performance": "regime_split",
-        "regime_split": "regime_split",
-    }
-    return aliases.get(normalized, normalized)
+    from forven.policy import _canonicalize_gauntlet_verdict_test
+
+    return _canonicalize_gauntlet_verdict_test(name)
 
 
 def _collect_succeeded_validation_types(strategy_id: str) -> set[str]:
@@ -2829,7 +2871,7 @@ def _reconcile_stage_after_validation(strategy_id: str) -> None:
     from forven.brain import transition_stage
     from forven.db import get_db
     from forven.candidate_review import fallback_promotion_token
-    from forven.policy import load_pipeline_config
+    from forven.policy import _required_battery, load_pipeline_config
     from forven.util import normalize_stage
 
     def candidate(stage: str) -> dict | None:
@@ -2859,11 +2901,7 @@ def _reconcile_stage_after_validation(strategy_id: str) -> None:
 
     pipeline_config = load_pipeline_config()
     gauntlet_cfg = pipeline_config.get("gauntlet", {})
-    required_tests = {
-        _canonicalize_required_validation_type(name)
-        for name in (gauntlet_cfg.get("required_tests", []) or [])
-        if str(name or "").strip()
-    }
+    required_tests = _required_battery(gauntlet_cfg)
     available_tests = _collect_succeeded_validation_types(strategy_id)
     if required_tests and not required_tests.issubset(available_tests):
         return
@@ -3435,14 +3473,9 @@ def run_regime_split_submit(body: RegimeSplitBody | None = None, **kwargs) -> di
 
 
 def holdout_settings() -> dict:
-    from forven.research_contract import get_effective_research_settings
-    from forven.research_holdout import normalize_settings
+    from forven.research_contract import research_holdout_settings
 
-    try:
-        block = get_effective_research_settings().get("research_holdout")
-    except Exception:
-        block = None
-    return normalize_settings(block)
+    return research_holdout_settings()
 
 
 def _holdout_family(row) -> str:
@@ -3495,23 +3528,28 @@ def _holdout_spent(config: dict) -> bool:
     return bool(config.get("holdout_spent")) or str(config.get("status") or "").lower() in {"running", "succeeded"}
 
 
-def holdout_family_shots(family: str, cutoff) -> int:
+def holdout_family_shots(family: str, cutoff, *, strategy_id: str | None = None) -> int:
     """Held-back tests spent (running or finished) by ``family`` under ``cutoff``."""
     from forven.db import get_db
     from forven.research_holdout import HOLDOUT_RESULT_TYPE, utc
 
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT config_json FROM backtest_results WHERE result_type = ?",
+            "SELECT strategy_id, config_json FROM backtest_results WHERE result_type = ?",
             (HOLDOUT_RESULT_TYPE,),
         ).fetchall()
+        from forven.experiment_lineage import identities
+
+        groups = identities(conn) if strategy_id else {}
+        group = groups.get(strategy_id)
     spent = 0
     for row in rows:
         config = _parse_json_blob(row["config_json"], {})
         if not isinstance(config, dict) or not _holdout_spent(config):
             continue
         request = config.get("request") if isinstance(config.get("request"), dict) else {}
-        if request.get("family") == family and utc(request.get("cutoff")) == cutoff:
+        related = group and (request.get("lineage") == group or groups.get(row["strategy_id"]) == group)
+        if (request.get("family") == family or related) and utc(request.get("cutoff")) == cutoff:
             spent += 1
     return spent
 
@@ -3574,15 +3612,18 @@ def holdout_state(
     """Where a strategy stands with its held-back test, without changing anything.
 
     ``state`` is one of: off, exempt, pass, fail, running, missing,
-    budget_exhausted, errored, review, read_only. Set ``check_budget=False`` when the caller only
+    budget_exhausted, errored, review, configuration_hold, read_only. Set ``check_budget=False`` when the caller only
     needs the strategy's own verdict (e.g. retirement sweeps) and does not care
     whether an unspent shot is blocked by the family budget.
     """
     from forven.config import supervised_paper
-    from forven.research_holdout import MAX_ATTEMPTS, current_cutoff, is_contaminated
+    from forven.research_holdout import MAX_ATTEMPTS, HoldoutConfigurationError, is_contaminated, protected_cutoff
 
     cfg = settings if settings is not None else holdout_settings()
-    cutoff = current_cutoff(cfg)
+    try:
+        cutoff = protected_cutoff(cfg)
+    except HoldoutConfigurationError as exc:
+        return {"state": "configuration_hold", "reason": str(exc)}
     if cutoff is None or cfg.get("paper_mode") == "off":
         return {"state": "off"}
     try:
@@ -3631,7 +3672,7 @@ def holdout_state(
         return {"state": "errored", "attempts": len(attempts)}
     family = _holdout_family(row)
     limit = int(cfg.get("max_family_shots") or 0)
-    if check_budget and limit and holdout_family_shots(family, cutoff) >= limit:
+    if check_budget and limit and holdout_family_shots(family, cutoff, strategy_id=strategy_id) >= limit:
         return {"state": "budget_exhausted", "family": family, "limit": limit}
     # A clean trial has no record of draws made by the source installation.
     # Keep real verdicts above visible and never interpret an empty ledger as permission.
@@ -3649,7 +3690,9 @@ def ensure_holdout(strategy_id: str, *, source: str = "system") -> dict:
     # Both the runtime and API process can reach this function. Serialize the
     # family-budget check through the durable reservation, never the evaluation.
     try:
-        with FileLock(str(FORVEN_DB) + ".holdout.lock", timeout=0.25):
+        # Leave room for the other writer's SQLite commit on a busy host.
+        # A stalled owner still returns a bounded, retryable 503.
+        with FileLock(str(FORVEN_DB) + ".holdout.lock", timeout=1.0):
             state = holdout_state(strategy_id)
             if state["state"] != "missing":
                 return state
@@ -3679,7 +3722,7 @@ def holdout_gate_reason(
             state = ensure_holdout(strategy_id)
         except Exception as exc:  # noqa: BLE001 — still missing, so the gate still holds
             log.warning("Held-back test submission failed for %s: %s", strategy_id, exc)
-    if cfg.get("paper_mode") != "enforce":
+    if state["state"] != "configuration_hold" and cfg.get("paper_mode") != "enforce":
         return None
     return gate_message(state, stage=stage)
 
@@ -3696,8 +3739,8 @@ def holdout_summary(strategy_id: str) -> dict:
     from forven.util import sanitize_json_floats
 
     cfg = holdout_settings()
-    cutoff = current_cutoff(cfg)
-    state = holdout_state(strategy_id, cfg) if cutoff is not None else {"state": "off"}
+    state = holdout_state(strategy_id, cfg)
+    cutoff = None if state["state"] == "configuration_hold" else current_cutoff(cfg)
     latest = None
     if state.get("result_id") and state["state"] in {"pass", "fail"}:
         # Only a completed, visible draw may be disclosed. A concurrent
@@ -3743,6 +3786,18 @@ def _holdout_reservation(row: dict, cutoff: pd.Timestamp) -> tuple:
     return (params_hash, row["symbol"], row["timeframe"], row["type"], row["runtime_type"], cutoff)
 
 
+def _submission_cutoff(settings: dict) -> pd.Timestamp:
+    from forven.research_holdout import HoldoutConfigurationError, protected_cutoff
+
+    try:
+        cutoff = protected_cutoff(settings)
+    except HoldoutConfigurationError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if cutoff is None or settings.get("paper_mode") == "off":
+        raise HTTPException(400, "Research holdout is not enabled")
+    return cutoff
+
+
 def _run_holdout_analysis(strategy_id: str, *, reservation: tuple | None = None) -> dict:
     """The one-shot test: a walk-forward whose OOS fold is the held-back period."""
     from forven.baseline_hurdle import evaluate_baseline_hurdle
@@ -3751,7 +3806,6 @@ def _run_holdout_analysis(strategy_id: str, *, reservation: tuple | None = None)
         CONTEXT_DAYS,
         MAX_EVAL_BARS,
         MIN_CONTEXT_BARS,
-        current_cutoff,
         unsealed,
         verdict,
     )
@@ -3760,9 +3814,7 @@ def _run_holdout_analysis(strategy_id: str, *, reservation: tuple | None = None)
 
     _require_holdout_access()
     cfg = holdout_settings()
-    cutoff = current_cutoff(cfg)
-    if cutoff is None:
-        raise HTTPException(400, "Research holdout is not enabled")
+    cutoff = _submission_cutoff(cfg)
     row = _load_strategy_row(strategy_id)
     if reservation is not None and reservation != _holdout_reservation(row, cutoff):
         raise HTTPException(409, "The held-back reservation changed. Verify the market, parameters and cutoff.")
@@ -3822,7 +3874,7 @@ def _run_holdout_analysis(strategy_id: str, *, reservation: tuple | None = None)
         "out_of_sample": fold.get("out_of_sample") or {},
         "baseline_hurdle": hurdle,
         "family": family,
-        "family_shot": holdout_family_shots(family, cutoff),
+        "family_shot": holdout_family_shots(family, cutoff, strategy_id=strategy_id),
         "symbol": symbol,
         "timeframe": timeframe,
         "start_date": result.get("start_date"),
@@ -3837,14 +3889,17 @@ def run_holdout_submit(strategy_id: str, *, source: str = "system") -> dict:
     per cutoff; _submit_result stamps params_hash, which makes the shot one per
     params. Callers should go through ensure_holdout, which refuses a second shot.
     """
-    from forven.research_holdout import HOLDOUT_RESULT_TYPE, current_cutoff
+    from forven.research_holdout import HOLDOUT_RESULT_TYPE
 
     _require_holdout_access()
+    cutoff = _submission_cutoff(holdout_settings())
     row = _load_strategy_row(strategy_id)
-    cutoff = current_cutoff(holdout_settings())
-    if cutoff is None:
-        raise HTTPException(400, "Research holdout is not enabled")
     reservation = _holdout_reservation(row, cutoff)
+    from forven.db import get_db
+    from forven.experiment_lineage import identities
+
+    with get_db() as conn:
+        lineage = identities(conn).get(strategy_id)
     return _submit_result(
         result_type=HOLDOUT_RESULT_TYPE,
         context={
@@ -3855,7 +3910,8 @@ def run_holdout_submit(strategy_id: str, *, source: str = "system") -> dict:
             "end_date": None,
             "baseline_result_id": None,
         },
-        request_payload={"strategy_id": strategy_id, "cutoff": cutoff.isoformat(), "family": _holdout_family(row)},
+        request_payload={"strategy_id": strategy_id, "cutoff": cutoff.isoformat(), "family": _holdout_family(row),
+                         **({"lineage": lineage} if lineage else {})},
         runner=lambda: _run_holdout_analysis(strategy_id, reservation=reservation),
         source=source,
     )

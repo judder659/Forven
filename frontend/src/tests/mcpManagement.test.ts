@@ -18,6 +18,7 @@ vi.mock('$app/stores', () => ({
 import Details from '../routes/integrations/mcp/[name]/+page.svelte';
 import List from '../routes/integrations/mcp/+page.svelte';
 import { credentials, privateUrl, savedFields } from '$lib/utils/mcpServerDraft';
+import { ApiError } from '$lib/api/core';
 
 const local = {
 	name: 'private', transport: 'stdio', command: 'example', args: [null, null],
@@ -76,6 +77,22 @@ describe('MCP server management', () => {
 		expect(api.updateMCPServer).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		{ view: Details, button: 'Test connection', probe: api.testMCPServer, read: api.getMCPServer },
+		{ view: Details, button: 'Check tools', probe: api.listMCPServerTools, read: api.getMCPServer },
+		{ view: List, button: 'Test', probe: api.testMCPServer, read: api.listMCPServers },
+	])('rechecks the settings when a reviewed server has changed for $button', async ({ view, button, probe, read }) => {
+		vi.mocked(window.confirm).mockReturnValue(true);
+		probe.mockRejectedValue(new ApiError(409, 'private conflict details'));
+		app = mount(view, { target });
+		await settle();
+		await click(button);
+		expect(probe).toHaveBeenCalledExactlyOnceWith('private', 'v1');
+		expect(read).toHaveBeenCalledTimes(2);
+		expect(target.textContent).toMatch(/changed.*review/i);
+		expect(target.textContent).not.toContain('private conflict details');
+	});
+
 	it('preserves masked values and argument boundaries during a partial edit', async () => {
 		app = mount(Details, { target });
 		await settle();
@@ -92,6 +109,18 @@ describe('MCP server management', () => {
 		});
 		expect(target.querySelector('input[type=password]')).toBeNull();
 		expect(api.listMCPServerTools).not.toHaveBeenCalled();
+	});
+
+	it('round trips untouched saved filters during an unrelated configuration edit', async () => {
+		api.getMCPServer.mockResolvedValue({ ...local, tools_include: ['docs,legacy'], tools_exclude: ['reports,legacy'] });
+		app = mount(Details, { target });
+		await settle();
+		await click('Edit');
+		await fill('[aria-label="environment variable 1 value"]', 'new value');
+		await click('Save changes');
+		expect(api.updateMCPServer).toHaveBeenCalledExactlyOnceWith('private', expect.objectContaining({
+			tools_include: ['docs,legacy'], tools_exclude: ['reports,legacy'],
+		}));
 	});
 
 	it('permits explicit removal and argument replacement without splitting paths', async () => {

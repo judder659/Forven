@@ -23,6 +23,7 @@ import tempfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+from forven.agent_context import ClaimLost, IncompleteTask, experiment_review_active
 from forven.providers import claude_code
 
 log = logging.getLogger("forven.agents.claude_code_runner")
@@ -198,6 +199,8 @@ async def run_agent_task(
     Callbacks let the runner keep its transcript, checkpoint and progress
     watchdog current without this module importing the runner.
     """
+    if experiment_review_active():
+        raise IncompleteTask("Experiment reviews cannot launch a general worker.")
     cli = claude_code.require_ready()
     tool_names = {tool["name"] for tool in tools}
     requests: asyncio.Queue = asyncio.Queue()
@@ -238,6 +241,9 @@ async def run_agent_task(
                     try:
                         output = str(await execute(name, arguments))
                         future.set_result((output[:_TOOL_RESULT_CHARS], False))
+                    except (ClaimLost, IncompleteTask):
+                        # Do not clear the tool intent or invite a retry.
+                        raise
                     except Exception as exc:  # noqa: BLE001 - the model sees the failure, like other providers
                         output = f"Error: {exc}"
                         future.set_result((output, True))

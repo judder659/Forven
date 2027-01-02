@@ -71,6 +71,7 @@ def _insert_closed_trade(
     entry_price: float = 100.0,
     exit_price: float = 103.0,
     size: float = 2.0,
+    priced: bool = False,
 ) -> None:
     now = datetime.now(timezone.utc).isoformat()
     with get_db() as conn:
@@ -78,8 +79,8 @@ def _insert_closed_trade(
             """
             INSERT INTO trades
             (id, strategy, strategy_id, asset, symbol, direction, entry_price, exit_price,
-                fill_exit_price, size, leverage, status, execution_type, signal_data, opened_at, closed_at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                fill_exit_price, size, leverage, status, execution_type, signal_data, opened_at, closed_at, created_at, pnl_usd, fees_pct)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 f"{strategy_id}-trade-closed-{suffix}",
@@ -95,10 +96,12 @@ def _insert_closed_trade(
                 1.5,
                 "CLOSED",
                 "paper_challenger",
-                json.dumps({"close_reason": "signal_exit"}),
+                json.dumps({"close_reason": "signal_exit", "funding_usd": 0 if priced else None}),
                 now,
                 now,
                 now,
+                (exit_price - entry_price) * size if priced else None,
+                0 if priced else None,
             ),
         )
 
@@ -145,13 +148,18 @@ def test_closed_paper_trade_projection_uses_exit_fallbacks(forven_db):
     # PAPER-1: dollar PnL excludes the leverage multiplier (matches the realized
     # close path): (103-100) * size 2.0 = 6.0, not 6.0 * leverage 1.5 = 9.0.
     assert trade["pnl"] == 6.0
+    assert trade["net_pnl_usd"] is None and trade["measurement_status"] == "unavailable"
+    session = paper_domain.get_paper_session("compat:strategy:paper-contract-3")
+    assert session["total_pnl_basis"] == "legacy_estimate"
+    assert session["performance"]["winning_trades"] == 0
+    assert session["performance"]["net_pnl"] is None
     assert trade["close_reason"] == "signal_exit"
 
 
 def test_paper_session_reports_closed_trade_performance_metrics(forven_db):
     _insert_strategy("paper-contract-performance")
-    _insert_closed_trade("paper-contract-performance", suffix="win", entry_price=100.0, exit_price=110.0, size=1.0)
-    _insert_closed_trade("paper-contract-performance", suffix="loss", entry_price=100.0, exit_price=94.0, size=1.0)
+    _insert_closed_trade("paper-contract-performance", suffix="win", entry_price=100.0, exit_price=110.0, size=1.0, priced=True)
+    _insert_closed_trade("paper-contract-performance", suffix="loss", entry_price=100.0, exit_price=94.0, size=1.0, priced=True)
 
     session = paper_domain.get_paper_session("compat:strategy:paper-contract-performance")
 

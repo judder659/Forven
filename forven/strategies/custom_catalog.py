@@ -1,9 +1,13 @@
-"""Custom strategy inventory helpers."""
+"""File-based strategy inventory helpers, independent of runtime discovery."""
 
 from __future__ import annotations
 
 import os
 import re
+
+# Only the sandbox worker registers imported strategies. Their module-based
+# namespace prevents a self-declared type from shadowing a trusted strategy.
+IMPORTED_TYPE_PREFIX = "imported__"
 
 _ARCHIVED_NAME_PATTERNS = (
     re.compile(r"^s\d{5}_", re.IGNORECASE),
@@ -31,6 +35,7 @@ def custom_strategy_status(module_name: str) -> str:
 
 
 __all__ = [
+    "IMPORTED_TYPE_PREFIX",
     "custom_strategy_status",
     "include_archived_custom_strategies",
 ]

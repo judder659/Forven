@@ -55,12 +55,16 @@ import {
   clearDirty,
   groupDirtyByBackendSection,
   listEmptyNumericDirtyFields,
+  savingSettings,
+  rebaseOriginals,
+  acceptSavedSection,
 } from '$lib/settings/dirty';
 
 describe('dirty store', () => {
   beforeEach(() => {
     clearDirty();
     originalValues.set({});
+    savingSettings.set(false);
   });
 
   it('tracks a field as dirty when value differs from original', () => {
@@ -74,6 +78,31 @@ describe('dirty store', () => {
     markField('risk.max_daily_loss', 150);
     markField('risk.max_daily_loss', 200);
     expect(get(dirtyFields).has('risk.max_daily_loss')).toBe(false);
+    expect(get(pendingValues)).not.toHaveProperty(['risk.max_daily_loss']);
+  });
+
+  it('preserves an edit back to the old value if another settings read lands during a save', () => {
+    const field = 'risk.max_daily_loss';
+    originalValues.set({ [field]: 200 });
+    markField(field, 150);
+    savingSettings.set(true);
+    markField(field, 200);
+    rebaseOriginals({ [field]: 200 });
+    acceptSavedSection('risk', { [field]: 150 });
+    savingSettings.set(false);
+    rebaseOriginals({ [field]: 150 });
+    expect(get(originalValues)[field]).toBe(150);
+    expect(get(pendingValues)[field]).toBe(200);
+    expect(get(dirtyFields).has(field)).toBe(true);
+  });
+
+  it('clears a pending edit when the fresh stored value already matches it', () => {
+    const field = 'risk.max_daily_loss';
+    originalValues.set({ [field]: 200 });
+    markField(field, 150);
+    rebaseOriginals({ [field]: 150 });
+    expect(get(dirtyFields).size).toBe(0);
+    expect(get(pendingValues)).toEqual({});
   });
 
   it('treats structurally-equal objects as not dirty', () => {

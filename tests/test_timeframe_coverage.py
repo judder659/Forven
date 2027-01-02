@@ -82,7 +82,13 @@ def test_coverage_only_never_changes_declared_winner_or_double_runs(
         stop = datetime.fromisoformat(kwargs["end_date"]) + timedelta(milliseconds=INTERVAL_TO_MS[kwargs["timeframe"]])
         assert stop == datetime(2026, 3, 1, 4, tzinfo=timezone.utc)
         calls.append(kwargs["timeframe"])
-        return {"metrics": {"total_trades": 40, "sharpe": 4.0, "total_return_pct": .45}, "trades": []}
+        return {
+            "metrics": {
+                "total_trades": 40, "sharpe": 4.0, "total_return_pct": .45,
+                "scored_input_sha256": "a" * 64,
+            },
+            "trades": [],
+        }
 
     monkeypatch.setattr(backtest, "backtest_strategy", simulate)
     monkeypatch.setattr(api_core, "_write_backtest_result_artifacts", lambda *a, **kw: None)

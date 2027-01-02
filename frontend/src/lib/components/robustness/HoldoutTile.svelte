@@ -18,10 +18,11 @@
 		fail: 'FAILED',
 		running: 'RUNNING',
 		review: 'OPERATOR REVIEW',
+		configuration_hold: 'CHECK SETTINGS',
 		read_only: 'SEALED',
 		missing: 'NOT RUN YET',
 		exempt: 'EXEMPT',
-		budget_exhausted: 'WAITING FOR NEXT QUARTER',
+		budget_exhausted: 'FAMILY LIMIT REACHED',
 		errored: 'ERRORED',
 		off: 'OFF',
 	};
@@ -65,7 +66,7 @@
 
 	function badge(state: string): string {
 		if (state === 'pass') return 'border-emerald-900 bg-emerald-500/10 text-emerald-400';
-		if (state === 'review') return 'border-amber-700/60 bg-amber-500/10 text-amber-400';
+		if (state === 'review' || state === 'configuration_hold') return 'border-amber-700/60 bg-amber-500/10 text-amber-400';
 		if (state === 'fail') return 'border-red-900 bg-red-500/10 text-red-400';
 		return 'border-sc-line2 text-sc-ink2';
 	}
@@ -89,7 +90,7 @@
 
 	$: if (active && strategyId) void load(strategyId);
 	$: stage = summary?.holdout_stage === 'live' ? 'live trading' : summary?.holdout_stage === 'paper' ? 'paper trading' : 'promotion';
-	$: result = summary?.state === 'review' ? undefined : summary?.latest?.result;
+	$: result = summary?.state === 'pass' || summary?.state === 'fail' ? summary.latest?.result : undefined;
 	$: oos = result?.out_of_sample;
 	$: hurdle = result?.baseline_hurdle;
 </script>
@@ -100,8 +101,12 @@
 			<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Held-back test</span>
 			<span class={`border px-1.5 py-0.5 text-[10px] font-bold ${badge(summary.state)}`}>{LABELS[summary.state] ?? summary.state}</span>
 			<span class="text-[10px] text-sc-ink3">
-				research data ends {day(summary.cutoff)} · one shot per config ·
-				{summary.paper_mode === 'enforce' ? `a pass is required before ${stage}` : `holdout mode ${summary.paper_mode}`}
+				{#if summary.state === 'configuration_hold'}
+					Research reads and held-back tests are paused.
+				{:else}
+					research data ends {day(summary.cutoff)} · one shot per config ·
+					{summary.paper_mode === 'enforce' ? `a pass is required before ${stage}` : `holdout mode ${summary.paper_mode}`}
+				{/if}
 			</span>
 		</div>
 
@@ -130,7 +135,7 @@
 			</div>
 			{#if result.family}
 				<div class="mt-2 text-[10px] text-sc-ink3">
-					'{result.family}' family shot {result.family_shot ?? '?'}{summary.max_family_shots ? ` of ${summary.max_family_shots}` : ''} this quarter
+					'{result.family}' family shot {result.family_shot ?? '?'}{summary.max_family_shots ? ` of ${summary.max_family_shots}` : ''} for this cutoff
 				</div>
 			{/if}
 			{#if result.verdict_reasons?.length}
@@ -138,6 +143,8 @@
 					{#each result.verdict_reasons as reason}<li>{reason}</li>{/each}
 				</ul>
 			{/if}
+		{:else if summary.state === 'configuration_hold'}
+			<p class="mt-2 text-xs text-amber-400">{summary.reason ?? 'Check the cutoff in Research settings.'}</p>
 		{:else if summary.state === 'read_only'}
 			<p class="mt-2 text-xs text-sc-ink2">
 				This supervised paper session keeps the test period sealed. Check prior usage in the original profile.
@@ -152,7 +159,7 @@
 			<p class="mt-1 text-[11px] text-sc-ink2">{summary.reason ?? 'Created before the holdout'}; judged on forward results instead.</p>
 		{:else if summary.state === 'budget_exhausted'}
 			<p class="mt-1 text-[11px] text-sc-ink2">
-				The '{summary.family}' family has used its {summary.limit} held-back tests this quarter; it waits for the next roll.
+				The '{summary.family}' family has used its {summary.limit} held-back tests for this cutoff.
 			</p>
 		{:else if summary.state === 'errored'}
 			<p class="mt-1 text-[11px] text-red-400">The evaluation errored {summary.attempts} times.</p>
@@ -162,7 +169,7 @@
 				<button
 					type="button"
 					class="rounded-md ml-1 border border-sc-line2 px-2 py-0.5 text-[12px] text-sc-ink2 hover:bg-sc-panel2 disabled:opacity-50"
-					title="Spends this candidate's one shot and one of its family's held-back tests this quarter"
+					title="Spends this candidate's one shot and one of its family's held-back tests for this cutoff"
 					disabled={submitting}
 					on:click={runTest}
 					data-testid="holdout-run"

@@ -27,7 +27,11 @@ from forven.roster import BRAIN_AGENT_IDS as BRAIN_AGENT_IDS  # noqa: PLC0414 - 
 # when this module is first loaded.
 # ---------------------------------------------------------------------------
 
-_BRAIN_PERM_NAMES = {"assign_agent_task", "promote_strategy", "create_strategy", "factory_reset"}
+_BRAIN_PERM_NAMES = {
+    "assign_agent_task", "promote_strategy", "create_strategy", "factory_reset",
+    "launch_research_mission", "list_research_missions", "conclude_research_mission",
+    "search_mission_memory", "challenge_research_mission",
+}
 _BACKTESTING_PERM_NAMES = {
     "forven_create_strategy", "forven_run_backtest",
     "forven_run_optimization", "forven_run_verdict", "forven_get_results",
@@ -52,12 +56,16 @@ def _build_lists() -> tuple[list[dict], list[dict], list[dict]]:
     """Build the three backward-compatible tool definition lists from the registry."""
     _ensure_tools_imported()
     from forven.agents.tool_registry import _REGISTRY
+    from forven.research_missions import guidance
 
     agent_tools: list[dict] = []
     brain_tools: list[dict] = []
     backtesting_tools: list[dict] = []
 
     for tool in _REGISTRY.values():
+        if tool.name == guidance.TOOL:
+            # Never cache an assignment-only grant in a process-wide list.
+            continue
         entry = {
             "name": tool.name,
             "description": tool.description,
@@ -154,10 +162,26 @@ CHAT_ASK_TOOL_NAMES: frozenset[str] = frozenset({
 # Ask set + safe action tools an operator may explicitly request in Command mode.
 CHAT_ACT_TOOL_NAMES: frozenset[str] = CHAT_ASK_TOOL_NAMES | frozenset({
     "assign_agent_task",
+    "launch_research_mission",
+    "list_research_missions",
+    "conclude_research_mission",
+    "search_mission_memory",
+    "challenge_research_mission",
     "promote_strategy",
     "create_strategy",
     "forven_run_backtest",
 })
+
+
+def brain_cycle_tools(requested_context: object) -> tuple[str, list[dict]]:
+    """Unlabeled autonomous work uses the scheduled context on both workers."""
+    from forven.agents.tool_registry import VALID_CONTEXTS, get_tools_for_agent
+
+    _ensure_tools_imported()
+    requested = str(requested_context or "").strip().lower()
+    context = requested if requested in VALID_CONTEXTS else "scheduled"
+    return context, get_tools_for_agent("brain", context=context)
+
 
 # ---------------------------------------------------------------------------
 # Unified in-app assistant toolset (the page-aware streaming chat).
@@ -192,6 +216,7 @@ CHAT_AUTO_READONLY_TOOL_NAMES: frozenset[str] = CHAT_ASK_TOOL_NAMES | frozenset(
     "list_hypotheses",
     "list_bots",
     "list_agent_tasks",
+    "search_mission_memory",
 })
 
 # Auto-executed WRITE tools — only offered when allow_actions is True. They
@@ -217,6 +242,18 @@ CHAT_CONFIRM_TOOL_NAMES: frozenset[str] = frozenset({
 
 # Full set the assistant model can see when actions are allowed.
 CHAT_ASSISTANT_TOOL_NAMES: frozenset[str] = CHAT_AUTO_TOOL_NAMES | CHAT_CONFIRM_TOOL_NAMES
+
+
+def brain_chat_tools(*, actions: bool, streaming: bool = False) -> list[dict]:
+    """Intersect the selected chat tier with the Brain's current interactive grants."""
+    from forven.agents.tool_registry import get_tools_for_agent
+
+    _ensure_tools_imported()
+    if streaming:
+        tier = CHAT_ASSISTANT_TOOL_NAMES if actions else CHAT_AUTO_READONLY_TOOL_NAMES
+    else:
+        tier = CHAT_ACT_TOOL_NAMES if actions else CHAT_ASK_TOOL_NAMES
+    return [tool for tool in get_tools_for_agent("brain", context="interactive") if tool["name"] in tier]
 
 
 def _validate_chat_toolsets() -> list[str]:

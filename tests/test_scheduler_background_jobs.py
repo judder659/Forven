@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
+import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -34,7 +36,10 @@ def _read_scheduler_job(job_id: str) -> dict:
     return dict(row)
 
 
-@pytest.mark.parametrize('kind', ['evolution_testing', 'scanner_run', 'scanner_signal_run', 'strategy_creation'])
+@pytest.mark.parametrize('kind', [
+    'db_backup', 'db_maintenance', 'data_manager_collect_oi', 'data_manager_collect_basis',
+    'evolution_testing', 'scanner_run', 'scanner_signal_run', 'strategy_creation', 'propr_mirror_tick',
+])
 def test_tick_does_not_block_due_queue_on_long_evolution_job(monkeypatch, forven_db, kind):
     now = datetime.now(timezone.utc)
     _insert_scheduler_job(
@@ -583,12 +588,48 @@ def test_bulk_backfill_surfaces_stream_errors(monkeypatch, forven_db):
     }))
     assert status == "error"
     assert "BTC-USDT" in error and "archive listing unavailable" in error
+    assert not scheduler.kv_get(scheduler.BV_BACKFILL_DONE_KV_KEY, "")
 
 
 _BV_JOB = {
     "id": "forven-data-bv-backfill", "name": "Bulk archive import",
     "command": "data-bv-backfill", "payload": json.dumps({"kind": "data_manager_backfill"}),
 }
+
+
+def test_bulk_backfill_retries_a_failed_upgrade_before_resting(
+    monkeypatch: pytest.MonkeyPatch, forven_db: Path,
+) -> None:
+    from forven.data_manager import data_manager
+    from forven.db import kv_get, kv_set
+
+    # Older builds wrote a completion timestamp even on a failed archive read.
+    kv_set("forven:data:bv_backfill_done_at", datetime.now(timezone.utc).isoformat())
+    calls: list[tuple[str, ...]] = []
+
+    def backfill(*, streams: tuple[str, ...], cancel_event: threading.Event) -> dict:
+        calls.append(streams)
+        if len(calls) == 1:
+            return {"ETH-USDT": {"funding_error": "source unavailable"}}
+        return {"ETH-USDT": {"funding": 9} if "funding" in streams else {"metrics:oi": 1}}
+
+    monkeypatch.setattr(data_manager, "backfill", backfill)
+    assert asyncio.run(scheduler.run_job(dict(_BV_JOB)))[0] == "error"
+    assert not kv_get(scheduler.BV_BACKFILL_DONE_KV_KEY, "")
+    assert asyncio.run(scheduler.run_job(dict(_BV_JOB))) == ("ok", None)
+    assert kv_get(scheduler.BV_BACKFILL_DONE_KV_KEY, "")
+    assert asyncio.run(scheduler.run_job(dict(_BV_JOB))) == ("ok", None)
+    assert calls == [("funding", "basis"), ("ohlcv", "oi")] * 2
+
+
+def test_empty_backfill_does_not_delay_the_first_dataset(
+    monkeypatch: pytest.MonkeyPatch, forven_db: Path,
+) -> None:
+    from forven.data_manager import data_manager
+
+    monkeypatch.setattr(data_manager, "backfill", lambda **_: {})
+    assert asyncio.run(scheduler.run_job(dict(_BV_JOB))) == ("ok", None)
+    assert not scheduler.kv_get(scheduler.BV_BACKFILL_DONE_KV_KEY, "")
 
 
 def test_bulk_backfill_resumes_after_its_time_budget(monkeypatch, forven_db):
@@ -711,3 +752,44 @@ def test_tick_skips_due_gauntlet_job_while_zombie_thread_alive(monkeypatch, forv
         _clear_zombie_state()
         scheduler._SCHEDULER_BACKGROUND_TASKS.clear()
         scheduler._SCHEDULER_BACKGROUND_JOB_IDS.clear()
+
+
+def test_scheduled_backup_then_maintenance_preserves_deferred_slot(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime.now(timezone.utc)
+    due = (now - timedelta(minutes=1)).isoformat()
+    _insert_scheduler_job("db-first", (now - timedelta(minutes=2)).isoformat(), {"kind": "db_backup"})
+    _insert_scheduler_job("db-second", due, {"kind": "db_maintenance"})
+    monkeypatch.setattr(scheduler, "_after_backup", None)
+    monkeypatch.setattr(scheduler, "is_user_active", lambda: False)
+    monkeypatch.setattr(scheduler, "is_autonomy_paused", lambda: False)
+    with get_db() as conn:
+        conn.execute(
+            """INSERT INTO activity_log(level, source, message, created_at)
+               VALUES ('info', 'test', 'old record', '2000-01-01T00:00:00+00:00')"""
+        )
+
+    async def scenario() -> None:
+        jobs = [j for j in scheduler.get_enabled_jobs() if j["id"] in {"db-first", "db-second"}]
+        await scheduler._dispatch_due_jobs(jobs, now)
+        assert _read_scheduler_job("db-first")["running_since"]
+        deferred = _read_scheduler_job("db-second")
+        assert deferred["running_since"] is None and deferred["next_run_at"] == due
+        await asyncio.gather(*scheduler._SCHEDULER_BACKGROUND_TASKS)
+        first = _read_scheduler_job("db-first")
+        assert first["last_status"] == "ok", first
+        await scheduler._dispatch_due_jobs(jobs, now)
+        assert _read_scheduler_job("db-second")["running_since"]
+        assert not scheduler._try_mark_job_running("db-first", now)
+        await asyncio.gather(*scheduler._SCHEDULER_BACKGROUND_TASKS)
+        second = _read_scheduler_job("db-second")
+        assert second["last_status"] == "ok" and second["next_run_at"] != due, second
+
+    asyncio.run(scenario())
+    snapshot, = (forven_db.parent / "backups" / "database").glob("forven-scheduled-*.db")
+    check = "SELECT COUNT(*) FROM activity_log WHERE message='old record'"
+    with sqlite3.connect(snapshot) as saved, get_db() as conn:
+        assert saved.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        assert saved.execute(check).fetchone()[0] == 1
+        assert conn.execute(check).fetchone()[0] == 0

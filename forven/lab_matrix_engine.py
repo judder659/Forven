@@ -19,6 +19,7 @@ from forven.data import load_parquet
 from forven.lab_db import (
     LabJobState,
     append_strategy_regime_observations,
+    apply_champion_promotion as apply_champion_promotion,
     claim_next_lab_job,
     get_blacklisted_strategy_ids,
     get_lab_experiment,
@@ -52,6 +53,7 @@ from forven.lab_strategy_pool import (
 )
 from forven.strategies.backtest import backtest_strategy, expand_strategy_trade_modes, validate_backtest_risk_controls
 from forven.strategies.base import BaseStrategy
+from forven.strategies.concurrency import watch_pool_parent
 from forven.strategies.registry import discover, get_all
 
 MATRIX_JOB_TYPE = "backtests_matrix"
@@ -1330,26 +1332,6 @@ def _create_champion_approval(
     return approval_id
 
 
-def apply_champion_promotion(approval_id: int, payload: dict[str, Any]) -> dict[str, Any]:
-    """Execute the container write after human approval. Called from approvals.py."""
-    program_id = payload.get("program_id")
-    model_version_id = str(payload["model_version_id"])
-    score_version = str(payload.get("score_version") or "v1")
-    container_payloads = list(payload["container_payloads"])
-
-    containers_persisted = replace_regime_containers(
-        program_id=program_id,
-        model_version_id=model_version_id,
-        score_version=score_version,
-        regimes=container_payloads,
-    )
-    return {
-        "containers_persisted": containers_persisted,
-        "model_version_id": model_version_id,
-        "champion_changes": payload.get("champion_changes") or [],
-    }
-
-
 def run_matrix_job(
     job_id: str,
     *,
@@ -1488,7 +1470,7 @@ def run_matrix_job(
         with _WatchdogTimer(
             timeout_seconds=watchdog_timeout, job_id=job_id, abort_event=abort_event
         ) as watchdog:
-            with ProcessPoolExecutor(max_workers=matrix_workers) as pool:
+            with ProcessPoolExecutor(max_workers=matrix_workers, initializer=watch_pool_parent) as pool:
                 watchdog.set_pool(pool)
                 futures: dict = {pool.submit(_run_candidate_in_worker, item): item for item in work_items}
                 try:
@@ -1570,6 +1552,7 @@ def run_matrix_job(
                         heartbeat_lab_job(
                             job_id,
                             worker_id=worker_id,
+                            expected_claim=job,
                             lease_seconds=lease_seconds,
                             progress_json={
                                 "phase": "matrix",
@@ -1662,6 +1645,7 @@ def run_matrix_job(
                     heartbeat_lab_job(
                         job_id,
                         worker_id=worker_id,
+                        expected_claim=job,
                         lease_seconds=lease_seconds,
                         progress_json={
                             "phase": "matrix",

@@ -13,12 +13,11 @@ Model specification (fixed, un-tuned — no walk-forward parameter chasing):
 - Selection: Top K Long (+50% notional) / Bottom K Short (-50% notional),
   K = 5 per side (dollar-neutral, 1.0x gross), with a 2-rank hysteresis buffer
   so existing legs are kept while still inside top/bottom K + 2.
-- Tail cap: 20% per-leg adverse-move stop cap applied on mark-to-market.
+- Modeled bar-path stops with gap-through fills and uncapped mark sensitivity.
 - Costs: primary equity models 6.5 bps/side (4.5 bps taker fee + 2.0 bps
   slippage); shadow maker equity models 2.0 bps/side for direct comparison.
-- Funding: accrues real Hyperliquid hourly funding from ``data/funding_hl``
-  first, falling back to Binance ``data/funding`` when absent, with explicit
-  provenance recorded per rebalance.
+- Funding: prefer settled Hyperliquid history. Label complete hourly snapshot
+  estimates separately and defer accounting when any required print is missing.
 """
 
 from __future__ import annotations
@@ -108,7 +107,10 @@ def load_closed_daily_panel(
                 log.warning("Cannot read momentum history for %s %s", sym_dir.name, timeframe, exc_info=True)
                 continue
             if part is not None and not part.empty:
-                frames.append(part[["timestamp", "close", "volume"]])
+                step = pd.Timedelta(timeframe)
+                closed_part = part[part.timestamp + step <= now]
+                if not closed_part.empty and closed_part.timestamp.max() + 2 * step > now:
+                    frames.append(closed_part[["timestamp", "close", "volume"]])
         if not frames:
             continue
         # Prefer the freshest timeframe file; if 4h is present and 1h extends
@@ -242,51 +244,69 @@ def compute_scores_and_targets(
 
 
 def _real_funding_rate_sum(
-    fs_symbol: str,
-    start_ts: datetime,
-    end_ts: datetime,
-    *,
-    base_data_root: Path | None = None,
-) -> tuple[float, str]:
-    """Sum realized funding rates over ``(start_ts, end_ts]``.
-
-    Prefers Hyperliquid hourly funding (``data/funding_hl/<COIN>/``), falling back
-    to Binance 8h funding (``data/funding/<FS_SYMBOL>/history.parquet``).
-    """
+    fs_symbol: str, start_ts: datetime, end_ts: datetime, *, base_data_root: Path | None = None,
+) -> tuple[float | None, str]:
+    """Require every hourly print. Distinguish settled history from a snapshot estimate."""
     root = Path(base_data_root) if base_data_root is not None else Path(data_root())
     coin = _base_coin(fs_symbol)
+    first = pd.Timestamp(start_ts).floor("h") + pd.Timedelta(hours=1)
+    expected = pd.date_range(first, pd.Timestamp(end_ts).floor("h"), freq="h")
+    if not len(expected):
+        return (0., "no_settlement") if end_ts >= start_ts else (None, "invalid_interval")
+    if base_data_root is None:
+        from forven.db import kv_read_scope
 
-    # 1. Hyperliquid hourly funding (execution venue)
-    hl_dir = root / "funding_hl" / coin
-    if hl_dir.is_dir():
-        files = sorted(hl_dir.rglob("*.parquet"))
-        if files:
-            try:
-                df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
-                ts_col = next((c for c in ("timestamp", "ts", "time") if c in df.columns), None)
-                rate_col = next((c for c in ("funding_rate", "fundingRate", "rate") if c in df.columns), None)
-                if ts_col and rate_col:
-                    df[ts_col] = pd.to_datetime(df[ts_col], utc=True, errors="coerce")
-                    sub = df[(df[ts_col] > start_ts) & (df[ts_col] <= end_ts)].drop_duplicates(ts_col)
-                    if not sub.empty:
-                        return float(pd.to_numeric(sub[rate_col], errors="coerce").fillna(0.0).sum()), "hyperliquid"
-            except Exception:
-                pass
-
-    # 2. Binance 8h funding fallback
-    bn_path = root / "funding" / fs_symbol / "history.parquet"
-    if bn_path.is_file():
+        with kv_read_scope() as conn:
+            rows = conn.execute(
+                """SELECT timestamp_ms,value FROM market_data_history WHERE asset=? AND metric_type='funding_rate'
+                   AND source='hyperliquid_history' AND timestamp_ms BETWEEN ? AND ? ORDER BY timestamp_ms""",
+                (coin, first.value // 1_000_000, expected[-1].value // 1_000_000),
+            ).fetchall()
+        if (len(rows) == len(expected) and all(r[0] == t.value // 1_000_000 and r[1] is not None
+                and math.isfinite(r[1]) for r, t in zip(rows, expected))):
+            return math.fsum(r[1] for r in rows), "hyperliquid_history"
+    files = sorted((root / "funding_hl" / coin).rglob("*.parquet"))
+    if files:
         try:
-            df = pd.read_parquet(bn_path)
-            if "timestamp" in df.columns and "funding_rate" in df.columns:
-                df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
-                sub = df[(df["timestamp"] > start_ts) & (df["timestamp"] <= end_ts)].drop_duplicates("timestamp")
-                if not sub.empty:
-                    return float(pd.to_numeric(sub["funding_rate"], errors="coerce").fillna(0.0).sum()), "binance"
-        except Exception:
-            pass
+            df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+            ts = pd.to_datetime(df["timestamp"], utc=True)
+            values = pd.to_numeric(df["funding_rate"], errors="coerce")
+            series = pd.Series(values.to_numpy(), index=ts)
+            sub = series[(series.index > start_ts) & (series.index <= end_ts)].sort_index()
+            if sub.index.equals(expected) and np.isfinite(sub.to_numpy()).all():
+                return math.fsum(sub), "hyperliquid"
+        except (OSError, ValueError, TypeError, KeyError):
+            return None, "invalid_hourly_series"
+    return None, "incomplete_hourly_series"
 
-    return 0.0, "none"
+
+def _stop_path(root: Path, symbol: str, start: datetime, end: datetime, weight: float,
+               entry: float, distance: float) -> tuple[float | None, datetime | None]:
+    """Use completed bars only. A gap through the level fills at the worse open."""
+    level = entry * (1 - distance if weight > 0 else 1 + distance)
+    for tf in ("1m", "5m", "1h", "4h"):
+        path = root / symbol / f"{tf}.parquet"
+        step = pd.Timedelta("1min" if tf == "1m" else "5min" if tf == "5m" else tf)
+        first = pd.Timestamp(start).floor(step)
+        frame = read_lake_files(path, path.with_suffix(".parquet.tail"), start=first, end=end)
+        if frame is None or frame.empty:
+            continue
+        idx = pd.date_range(first, pd.Timestamp(end).floor(step), freq=step, inclusive="left")
+        bars = frame[frame.timestamp + step <= end]
+        if not len(idx) or not pd.DatetimeIndex(bars.timestamp).equals(idx):
+            continue
+        for bar in bars.itertuples():
+            if not all(math.isfinite(x) and x > 0 for x in (bar.open, bar.high, bar.low, bar.close)):
+                raise ValueError("stop_path_missing")
+            if bar.timestamp < start and ((weight > 0 and bar.low <= level) or (weight < 0 and bar.high >= level)):
+                # The first candle straddles the rebalance. The touch could predate entry.
+                raise ValueError("stop_path_missing")
+            if weight > 0 and bar.low <= level:
+                return min(level, bar.open), (bar.timestamp + step).to_pydatetime()
+            if weight < 0 and bar.high >= level:
+                return max(level, bar.open), (bar.timestamp + step).to_pydatetime()
+        return None, None
+    raise ValueError("stop_path_missing")
 
 
 def _compute_forward_stats(history: list[dict[str, Any]], initial_capital: float) -> dict[str, Any]:
@@ -377,6 +397,8 @@ def rebalance_xs_momentum_paper(
             prev_rebalance_at = None
 
     # 1. Mark existing legs to current prices & accrue real funding
+    uncapped = 0.0
+    stopped: set[str] = set()
     price_pnl_frac = 0.0
     funding_pnl_frac = 0.0
     funding_sources: set[str] = set()
@@ -385,24 +407,33 @@ def rebalance_xs_momentum_paper(
         for sym, leg in prev_legs.items():
             w = float(leg.get("weight") or 0.0)
             entry_px = float(leg.get("mark_price") or 0.0)
-            curr_px = float(latest_marks.get(sym) or entry_px)
+            if sym not in latest_marks or not prev_rebalance_at or prev_rebalance_at >= now or entry_px <= 0:
+                return {"ok": False, "error": "unavailable_mark_or_period", "symbol": sym}
+            curr_px = float(latest_marks[sym])
             if entry_px > 0 and curr_px > 0:
                 raw_ret = curr_px / entry_px - 1.0
                 leg_price = w * raw_ret
-                # Enforce per-leg 20% squeeze cap
-                min_leg = -abs(config.per_leg_stop_pct) * abs(w)
-                capped = leg_price < min_leg
-                if capped:
-                    leg_price = min_leg
+                uncapped += leg_price
+                try:
+                    stop_fill, hit = _stop_path(Path(ohlcv_dir or DATA_DIR), sym, prev_rebalance_at, now, w,
+                                                entry_px, config.per_leg_stop_pct)
+                except ValueError:
+                    return {"ok": False, "error": "stop_path_missing", "symbol": sym}
+                capped = stop_fill is not None
+                if stop_fill is not None:
+                    stopped.add(sym)
+                    leg_price = w * (stop_fill / entry_px - 1.)
+                elif leg_price < -abs(config.per_leg_stop_pct * w):
+                    return {"ok": False, "error": "stop_path_missing", "symbol": sym}
             else:
-                raw_ret = 0.0
-                leg_price = 0.0
-                capped = False
+                return {"ok": False, "error": "invalid_mark", "symbol": sym}
 
             f_rate = 0.0
             f_src = "none"
             if prev_rebalance_at is not None and prev_rebalance_at < now:
-                f_rate, f_src = _real_funding_rate_sum(sym, prev_rebalance_at, now, base_data_root=base_data_root)
+                f_rate, f_src = _real_funding_rate_sum(sym, prev_rebalance_at, hit or now, base_data_root=base_data_root)
+                if f_rate is None:
+                    return {"ok": False, "error": f_src, "symbol": sym}
             funding_sources.add(f_src)
             # Positive funding: longs pay, shorts receive -> -w * rate
             leg_funding = -w * f_rate
@@ -419,7 +450,8 @@ def rebalance_xs_momentum_paper(
                     "price_pnl_pct": round(leg_price * 100.0, 4),
                     "funding_pnl_pct": round(leg_funding * 100.0, 4),
                     "funding_source": f_src,
-                    "stop_capped": capped,
+                    "stop_capped": capped, "stop_fill": stop_fill, "stop_bar_end": hit.isoformat() if hit else None,
+                    "uncapped_price_pct": round(w * raw_ret * 100, 6),
                 }
             )
 
@@ -439,6 +471,7 @@ def rebalance_xs_momentum_paper(
     # 3. Compute one-way turnover & realistic taker + shadow maker costs
     all_syms = set(prev_legs) | set(target_weights)
     turnover = sum(
+        (abs(float(target_weights.get(s, 0.))) + abs(float(prev_legs[s]["weight"]))) if s in stopped else
         abs(float(target_weights.get(s, 0.0)) - float((prev_legs.get(s) or {}).get("weight") or 0.0))
         for s in all_syms
     )
@@ -452,7 +485,9 @@ def rebalance_xs_momentum_paper(
 
     new_legs: dict[str, dict[str, Any]] = {}
     for sym, w in sorted(target_weights.items(), key=lambda kv: -kv[1]):
-        mark = float(latest_marks.get(sym) or close_panel[sym].dropna().iloc[-1])
+        if sym not in latest_marks:
+            return {"ok": False, "error": "missing_entry_mark", "symbol": sym}
+        mark = float(latest_marks[sym])
         new_legs[sym] = {
             "symbol": sym,
             "side": "long" if w > 0 else "short",
@@ -460,7 +495,7 @@ def rebalance_xs_momentum_paper(
             "notional_usd": round(abs(w) * new_equity, 2),
             "mark_price": round(mark, 6),
             "score": scores.get(sym),
-            "entered_at": (prev_legs[sym]["entered_at"] if sym in prev_legs and prev_legs[sym].get("side") == ("long" if w > 0 else "short") else now.isoformat()),
+            "entered_at": (prev_legs[sym]["entered_at"] if sym not in stopped and sym in prev_legs and prev_legs[sym].get("side") == ("long" if w > 0 else "short") else now.isoformat()),
         }
 
     entry = {
@@ -477,6 +512,8 @@ def rebalance_xs_momentum_paper(
         "eligible_count": len(eligible),
         "n_legs": len(new_legs),
         "funding_sources": sorted(funding_sources),
+        "funding_estimated": "hyperliquid" in funding_sources,
+        "uncapped_price_pnl_pct": round(uncapped * 100, 6),
         "marked_legs": leg_marks,
     }
     history.append(entry)

@@ -23,6 +23,7 @@ export interface BrainOverviewMemory {
 
 export interface BrainOverviewStats {
 	activity_count: number;
+	/** Undismissed unfinished work and failures from the last 24 hours. */
 	active_tasks: number;
 	recent_tasks: number;
 	failed_tasks: number;

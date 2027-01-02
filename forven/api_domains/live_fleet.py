@@ -2,12 +2,12 @@
 
 Built only from the local database (no exchange calls), so it stays cheap on the
 single-worker API. Live means ``execution_type = 'live'`` trade rows and
-strategies at the ``live_graduated`` stage; paper means ``execution_type =
-'paper'`` rows and strategies whose stage starts with ``paper`` (the same filter
+strategies at the ``live_graduated`` stage; paper includes ``paper`` and legacy
+``paper_challenger`` rows for strategies whose stage starts with ``paper`` (the same filter
 the paper sessions use). The global ``execution_mode`` setting is a label only;
 a strategy's stage decides whether it trades real money.
 
-Refused entries and exits come from ``scanner_signal_results``. The scanner
+Refused entries and exits come from ``scanner_execution_results``. The scanner
 writes an ``evaluation_only`` placeholder for every matched signal before
 execution, and ``no_actionable_position_or_order`` when a signal simply
 continues (or has nothing to close on) the current position. Neither is a
@@ -26,9 +26,11 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from forven.db import get_db
-from forven.execution_observations import NOT_BLOCKS
-from forven.trade_accounting import net_pnl_sql
+from forven.candle_intervals import INTERVAL_TO_MS
+from forven.db import get_db, kv_read_scope
+from forven.execution_observations import NOT_BLOCKS, SAME_BAR_WAIT, normalize_scan_diagnostic
+from forven.portfolio.scanner_reporting import results_table
+from forven.trade_accounting import install_report_clock, report_totals, reported_trades_sql
 
 log = logging.getLogger("forven.api")
 
@@ -120,6 +122,12 @@ def _check_mode(mode: str) -> str:
     return normalized
 
 
+def _trade_mode_sql(mode: str) -> str:
+    """One bound mode, including both paper engines in the simulated book."""
+    column = "LOWER(COALESCE(execution_type, ''))"
+    return f"{column} IN (?, 'paper_challenger')" if mode == "paper" else f"{column} = ?"
+
+
 def fleet_strategy_rows(conn: Any, mode: str) -> list[dict[str, Any]]:
     """Strategies at the stage that trades in ``mode``."""
     clause, value = _STAGE_FILTERS[_check_mode(mode)]
@@ -168,29 +176,31 @@ def count_live_armed() -> dict[str, int]:
     return {"strategies": int(strategies or 0), "bots": bots}
 
 
-def _trade_stats(conn: Any, strategy_ids: list[str], execution_type: str = "live") -> dict[str, dict[str, Any]]:
+def _trade_stats(
+    conn: Any, strategy_ids: list[str], execution_type: str = "live", *, now: datetime | None = None,
+) -> dict[str, dict[str, Any]]:
     if not strategy_ids:
         return {}
-    pnl = net_pnl_sql()
-    closed = "UPPER(COALESCE(status, '')) = 'CLOSED'"
+    install_report_clock(conn)
+    before = (now or datetime.now(timezone.utc)).isoformat()
     placeholders = ",".join("?" for _ in strategy_ids)
+    reports = reported_trades_sql(
+        "COALESCE(strategy_id, strategy) AS sid, id, opened_at, closed_at",
+        f"WHERE {_trade_mode_sql(execution_type)} AND COALESCE(strategy_id,strategy) IN ({placeholders}) "
+        "AND (UPPER(status)<>'CLOSED' OR report_utc(closed_at)<report_utc(?))",
+    )
     rows = conn.execute(
         f"""
-        SELECT COALESCE(strategy_id, strategy) AS sid,
-          SUM(CASE WHEN {closed} THEN 1 ELSE 0 END) AS closed,
-          SUM(CASE WHEN {closed} AND ({pnl}) > 0 THEN 1 ELSE 0 END) AS wins,
-          SUM(CASE WHEN {closed} AND ({pnl}) < 0 THEN 1 ELSE 0 END) AS losses,
-          SUM(CASE WHEN UPPER(COALESCE(status, '')) = 'FAILED' THEN 1 ELSE 0 END) AS failed,
-          SUM(CASE WHEN {closed} THEN COALESCE(({pnl}), 0) ELSE 0 END) AS net_pnl_usd,
+        SELECT sid,
+          COUNT(*) FILTER (WHERE state='CLOSED') AS closed, COUNT(net) AS measured,
+          COUNT(*) FILTER (WHERE net > 0) AS wins, COUNT(*) FILTER (WHERE net < 0) AS losses,
+          COUNT(*) FILTER (WHERE state='FAILED') AS failed, SUM(net) AS net_pnl_usd,
           MAX(COALESCE(closed_at, opened_at)) AS last_trade_at,
-          MAX(CASE WHEN UPPER(COALESCE(status, '')) != 'FAILED' THEN opened_at END) AS last_open_at,
-          GROUP_CONCAT(CASE WHEN UPPER(COALESCE(status, '')) = 'OPEN' THEN id END) AS open_ids
-        FROM trades
-        WHERE LOWER(COALESCE(execution_type, '')) = ?
-          AND COALESCE(strategy_id, strategy) IN ({placeholders})
-        GROUP BY sid
+          MAX(CASE WHEN state!='FAILED' THEN opened_at END) AS last_open_at,
+          GROUP_CONCAT(CASE WHEN state='OPEN' THEN id END) AS open_ids
+        FROM ({reports}) GROUP BY sid
         """,
-        (execution_type, *strategy_ids),
+        (execution_type, *strategy_ids, before),
     ).fetchall()
     return {str(row["sid"]): dict(row) for row in rows}
 
@@ -198,9 +208,9 @@ def _trade_stats(conn: Any, strategy_ids: list[str], execution_type: str = "live
 def trade_intervals(conn: Any, strategy_id: str, execution_type: str) -> list[tuple[datetime, datetime | None]]:
     """(opened, closed-or-None) for every trade that actually held a position."""
     rows = conn.execute(
-        """
+        f"""
         SELECT opened_at, closed_at, status FROM trades
-        WHERE COALESCE(strategy_id, strategy) = ? AND LOWER(COALESCE(execution_type, '')) = ?
+        WHERE COALESCE(strategy_id, strategy) = ? AND {_trade_mode_sql(execution_type)}
           AND UPPER(COALESCE(status, '')) != 'FAILED' AND opened_at IS NOT NULL
         """,
         (strategy_id, execution_type),
@@ -228,9 +238,9 @@ def _fleet_trade_intervals(
     if not out:
         return out
     rows = conn.execute(
-        """
+        f"""
         SELECT COALESCE(strategy_id, strategy) AS sid, opened_at, closed_at, status FROM trades
-        WHERE LOWER(COALESCE(execution_type, '')) = ?
+        WHERE {_trade_mode_sql(execution_type)}
           AND UPPER(COALESCE(status, '')) != 'FAILED' AND opened_at IS NOT NULL
         """,
         (execution_type,),
@@ -319,12 +329,14 @@ def _refusals(
     mainnet_armed: bool,
     netting_on: bool = False,
     system_paused: bool = False,
+    mode: str = "live",
 ) -> dict[str, list[Any]]:
     """Refused entry and exit signals since ``since``, newest first, by signal type.
 
     Both types come from one query: they share the same rows of the strategy's
     scan history, and the fleet scorecard asks for every strategy on every load.
     """
+    results = results_table(conn, live=mode == "live")
     placeholders = ",".join("?" for _ in NOT_BLOCKS)
     params: tuple[Any, ...] = (
         strategy_id, since.strftime(_SCANNER_TS_FORMAT), *NOT_BLOCKS, _OWN_POSITION_REFUSAL,
@@ -341,7 +353,10 @@ def _refusals(
         params = (*params, _SYSTEM_PAUSED_REFUSAL)
     rows = conn.execute(
         f"""
-        SELECT ts, block_reason, signal_type FROM scanner_signal_results
+        SELECT ts, block_reason, signal_type,
+               (id < 0 AND match_reason = 'sizing' AND
+                block_reason IN ('below_minimum', 'zero_after_rounding')) AS incumbent_size
+        FROM {results}
         WHERE strategy_id = ? AND ts >= ?
           AND signal_type IN ('entry', 'exit') AND matched = 1 AND executed = 0
           AND COALESCE(block_reason, '') NOT IN ({placeholders})
@@ -411,23 +426,164 @@ def _execution_binding_ok(conn: Any, strategy_id: str) -> bool:
         return False
 
 
-def _in_force_at(
+def _protection_history(
+    conn: Any, sid: str, rows: list[Any], now: datetime, verified_at: datetime | None,
+    settings: dict[str, Any],
+) -> list[Any]:
+    """Keep pre-send stop holds visible without retaining the six-hour brake
+    after independent protection verification and the actual cooldown expire.
+    Never infer a non-submission from the wording of a refusal alone.
+    """
+    from forven.exchange import risk
+
+    if not verified_at or verified_at > now:
+        return rows
+    try:
+        cooldown = timedelta(minutes=risk._get_failed_open_cooldown_minutes(settings))
+        window = timedelta(hours=risk._get_failed_open_window_hours(settings))
+        limit = risk._get_failed_open_max_attempts(settings)
+        failures = conn.execute(
+            """SELECT t.id, t.asset, coalesce(nullif(t.closed_at,''),t.created_at),
+                      t.failure_reason,i.trade_id,i.refused_ms,s.trade_id,a.trade_id,t.fill_entry_price
+               FROM trades t LEFT JOIN portfolio_strict_intents i ON i.trade_id=t.id
+               LEFT JOIN portfolio_strict_submissions s ON s.trade_id=t.id
+               LEFT JOIN portfolio_strict_acknowledgements a ON a.trade_id=t.id
+               WHERE (t.strategy_id=? OR t.strategy=?) AND t.status='FAILED'
+                 AND t.execution_type='live' ORDER BY 3 DESC LIMIT 50""", (sid, sid),
+        ).fetchall()
+        proven = []
+        recent = 0
+        for tid, asset, stamp, failure, intent, refused, sent, ack, fill in failures:
+            when = _parse_ts(stamp)
+            if not when or now - when <= cooldown:
+                return rows
+            if now - when <= window:
+                recent += 1
+            if when >= verified_at or sent or ack or fill is not None:
+                continue
+            if (not intent and failure == f"refusing to open {tid}: protection_unknown. Reconcile live positions first.") or (
+                refused and failure == "Entry refused before submission: protection_unknown"
+            ):
+                proven.append((asset, when, failure))
+        if limit and recent >= limit:
+            return rows
+        result = []
+        for row in rows:
+            reason = str(row["block_reason"])
+            at = _parse_ts(row["ts"])
+            if at and at < verified_at and any(
+                failure in reason and asset in reason and when - timedelta(minutes=5) <= at <= when + max(cooldown, window)
+                for asset, when, failure in proven
+            ):
+                row = {**dict(row), "recovered_protection": True}
+            result.append(row)
+        return result
+    except Exception:
+        return rows
+
+
+def _verified_protection(now: datetime) -> datetime | None:
+    from forven import live_netting
+    from forven.db import get_db_best_effort, kv_get
+    from forven.portfolio.book import MAX_ACCOUNT_AGE_MS
+    from forven.portfolio.guards import entry_hold
+
+    try:
+        sweep = kv_get(live_netting.SWEEP_KV_KEY, {})
+        at = _parse_ts(sweep.get("at"))
+        account = live_netting._stop_account(False)
+        if (account and sweep.get("account") == account and sweep.get("network") == "mainnet"
+                and at and timedelta(0) <= now - at <= timedelta(milliseconds=MAX_ACCOUNT_AGE_MS)
+                and not any(sweep.get(k) for k in ("read_failed", "mismatched", "confirmed", "disaster_fired"))
+                and entry_hold(get_db_best_effort, netting_account=account) is None):
+            return at
+    except Exception:
+        return None
+    return None
+
+
+def _verified_reconciliation(conn: Any, now: datetime) -> datetime | None:
+    """Only a fresh successful check of the configured wallet supersedes recovery holds."""
+    from forven.daemon import account_scope
+    from forven.portfolio.book import kv, reconciliation_hold, timestamp
+    from forven.portfolio.confirmation import detached
+    from forven.portfolio.guards import open_rows, row_hold
+
+    try:
+        state = kv(conn, "daemon_state")
+        account = state.get("exchange_account") or {}
+        if (
+            state.get("running") is not True or state.get("recovery_active")
+            or state.get("recovery_requires_operator") or state.get("recovery_discrepancy_count")
+            or account.get("network") != "mainnet" or account.get("degraded")
+            or account.get("account_scope") != account_scope(False)
+            or reconciliation_hold(state, account, int(now.timestamp() * 1000))
+            or detached(conn) or row_hold(open_rows(conn))
+        ):
+            return None
+        checked = timestamp(state.get("last_reconcile"))
+        return datetime.fromtimestamp(checked / 1000, timezone.utc) if checked else None
+    except Exception:
+        log.debug("Live fleet could not verify reconciliation", exc_info=True)
+        return None
+
+
+def _in_force_entry(
     rows: list[Any],
     now: datetime,
     brake_window: timedelta,
     *,
     execution_ok: bool = False,
-) -> str | None:
-    """Time of the newest refusal still in force (rows are newest first)."""
+    pool: bool = False,
+    pool_since: datetime | None = None,
+    reconciled_at: datetime | None = None,
+) -> Any | None:
+    """Newest refusal still in force (rows are newest first)."""
     for row in rows:
+        # Keep refusal history visible, including proven no-send events.
+        if pool and (row["incumbent_size"] or ("recovered_protection" in row.keys() and row["recovered_protection"])
+                     or ("local_no_send" in row.keys() and row["local_no_send"] and "protection_unknown" not in str(row["block_reason"]))):
+            continue
         reason = row["block_reason"]
+        if pool and pool_since is not None and str(reason or "").strip().endswith("— pool_owner_required"):
+            from forven.portfolio.ownership import incumbent_hold
+
+            at_row = _parse_ts(row["ts"])
+            if at_row is not None and at_row < pool_since and incumbent_hold() is None:
+                continue
+        if (
+            pool
+            and pool_since is not None
+            and str(reason or "").strip().lower() in {"below_minimum", "zero_after_rounding"}
+        ):
+            at_row = _parse_ts(row["ts"])
+            if at_row is not None and at_row < pool_since:
+                continue
         if execution_ok and is_execution_contract_refusal(reason):
             continue
-        if not is_retry_brake_refusal(reason):
-            return row["ts"]
+        reason_lc = str(reason or "").strip().lower()
         at = _parse_ts(row["ts"])
+        if reconciled_at and at and at < reconciled_at and (
+            " live — startup exchange recovery active — " in reason_lc
+            or reason_lc.endswith("— portfolio budget unavailable: reconciliation_pending. reconcile first.")
+        ):
+            continue
+        transient_pool_refusal = pool and (
+            "shared pool:" in reason_lc
+            or "adverse_funding:" in reason_lc
+            # Sizing is a per-attempt snapshot, rechecked on every signal.
+            # Keep the episode in history like the other pool refusals.
+            or reason_lc.endswith((
+                "— cannot verify pool sizing and open inventory",
+                "— pool sizing changed before submission",
+                "— pool sizing, exposure or account changed. re-evaluate before entry.",
+                "— 24h volume unavailable. check public market data and retry.",
+            ))
+        )
+        if not is_retry_brake_refusal(reason) and not transient_pool_refusal:
+            return row
         if at is not None and now - at <= brake_window:
-            return row["ts"]
+            return row
     return None
 
 
@@ -437,28 +593,41 @@ def _blocked_entries(
     brake_window: timedelta | None = None,
     *,
     execution_ok: bool = False,
+    pool: bool = False,
+    pool_since: datetime | None = None,
+    reconciled_at: datetime | None = None,
 ) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "count": len(rows),
         "last_at": None,
         "last_reason": None,
         "in_force_at": None,
+        "in_force_reason": None,
         "top_reason": None,
         "top_count": 0,
     }
     if not rows:
         return summary
+    if pool:
+        summary["confirmed_no_send"] = sum("local_no_send" in row.keys() and row["local_no_send"] for row in rows)
+        summary["historical_sizing"] = sum(bool(row["incumbent_size"]) for row in rows)
     summary["last_at"] = rows[0]["ts"]
-    summary["in_force_at"] = (
-        _in_force_at(
+    active = (
+        _in_force_entry(
             rows,
             now,
             brake_window or _DEFAULT_FAILED_OPEN_WINDOW,
             execution_ok=execution_ok,
+            pool=pool,
+            pool_since=pool_since,
+            reconciled_at=reconciled_at,
         )
         if now is not None
-        else rows[0]["ts"]
+        else rows[0]
     )
+    if active is not None:
+        summary["in_force_at"] = active["ts"]
+        summary["in_force_reason"] = active["block_reason"]
     summary["last_reason"] = rows[0]["block_reason"]
     groups: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -506,14 +675,36 @@ def _blocked_exits(
     return summary
 
 
-def _last_scan(conn: Any, strategy_id: str) -> dict[str, Any] | None:
-    row = conn.execute(
-        """
-        SELECT ts, signal_type, matched, executed, block_reason FROM scanner_signal_results
-        WHERE strategy_id = ? ORDER BY ts DESC LIMIT 1
-        """,
-        (strategy_id,),
-    ).fetchone()
+def _last_scan(conn: Any, strategy_id: str, mode: str = "live") -> dict[str, Any] | None:
+    results = results_table(conn, live=mode == "live")
+    select = f"""
+        SELECT ts, signal_type, matched, executed, block_reason FROM {results}
+        WHERE strategy_id = ?
+    """
+    row = None
+    if results == "scanner_execution_results":
+        # The UNION view cannot use either source's index for ORDER BY ts.
+        # Find the newest timestamp from the two indexes and let the view
+        # resolve that timestamp's ties and shadowed evaluations.
+        newest = conn.execute(
+            """
+            SELECT MAX(ts) FROM (
+                SELECT MAX(ts) AS ts FROM scanner_signal_results WHERE strategy_id = ?
+                UNION ALL
+                SELECT MAX(ts) FROM portfolio_scan_refusals WHERE strategy_id = ?
+            )
+            """,
+            (strategy_id, strategy_id),
+        ).fetchone()[0]
+        if newest is None:
+            return None
+        row = conn.execute(
+            f"{select} AND ts = ? ORDER BY id ASC LIMIT 1",
+            (strategy_id, newest),
+        ).fetchone()
+    if row is None:
+        # An older-timestamped refusal can hide the newest raw evaluation.
+        row = conn.execute(f"{select} ORDER BY ts DESC, id ASC LIMIT 1", (strategy_id,)).fetchone()
     if not row:
         return None
     return {
@@ -523,6 +714,34 @@ def _last_scan(conn: Any, strategy_id: str) -> dict[str, Any] | None:
         "executed": bool(row["executed"]),
         "reason": row["block_reason"],
     }
+
+
+def _paper_wait_checks(now: datetime, stale_after: timedelta) -> dict[str, datetime]:
+    """Find recent scanner confirmations that a flat paper leg is waiting for a bar."""
+    from forven.db import kv_get
+
+    try:
+        state = kv_get("scanner_state")
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(state, dict) or state.get("mode") != "signal_execution" or state.get("execution_allowed") is not True:
+        return {}
+    checked = _parse_ts(state.get("last_execution_scan"))
+    diagnostics = state.get("diagnostics")
+    if (not checked or checked != _parse_ts(state.get("last_scan"))
+            or not timedelta(0) <= now - checked <= stale_after or not isinstance(diagnostics, dict)):
+        return {}
+    waits = {}
+    for sid, raw in diagnostics.items():
+        if not isinstance(raw, dict):
+            continue
+        diagnostic = normalize_scan_diagnostic(raw)
+        if (diagnostic.get("strategy_id", sid) == sid
+                and diagnostic.get("execution_decision") == "skipped"
+                and diagnostic.get("skip_reason") == SAME_BAR_WAIT
+                and not diagnostic.get("blocked_reason") and not diagnostic.get("last_runtime_error")):
+            waits[sid] = checked
+    return waits
 
 
 def _strategy_state(
@@ -585,40 +804,38 @@ def _realized(
     execution_type: str = "live",
     strategy_ids: list[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    pnl = net_pnl_sql()
-    windows = {"7d": now - timedelta(days=7), "30d": now - timedelta(days=30), "all": None}
+    install_report_clock(conn)
     scope_sql, scope_params = _scope(strategy_ids)
+    reports = reported_trades_sql(
+        "report_utc(closed_at) AS settled_at",
+        f"WHERE {_trade_mode_sql(execution_type)} AND UPPER(status)='CLOSED' "
+        f"AND report_utc(closed_at)<report_utc(?){scope_sql}",
+    )
+    rows = conn.execute(
+        f"""
+        WITH windows(label, since) AS (VALUES ('7d', report_utc(?)), ('30d', report_utc(?)), ('all', NULL))
+        SELECT label, COUNT(*) AS closed, COUNT(net) AS measured,
+               COUNT(*) FILTER (WHERE net>0) AS wins, COUNT(*) FILTER (WHERE net<0) AS losses,
+               SUM(net) FILTER (WHERE net>0) AS gross_profit, SUM(net) FILTER (WHERE net<0) AS gross_loss,
+               SUM(net) AS net_pnl_usd
+          FROM ({reports}) CROSS JOIN windows
+         WHERE since IS NULL OR settled_at >= since GROUP BY label
+        """,
+        ((now - timedelta(days=7)).isoformat(), (now - timedelta(days=30)).isoformat(),
+         execution_type, now.isoformat(), *scope_params),
+    )
+    indexed = {row["label"]: dict(row) for row in rows}
     out: dict[str, dict[str, Any]] = {}
-    for label, since in windows.items():
-        where = (
-            "LOWER(COALESCE(execution_type, '')) = ? "
-            "AND UPPER(COALESCE(status, '')) = 'CLOSED' AND closed_at IS NOT NULL"
-            + scope_sql
-        )
-        params: tuple[Any, ...] = (execution_type, *scope_params)
-        if since is not None:
-            where += " AND datetime(closed_at) >= datetime(?)"
-            params = (*params, since.isoformat())
-        row = conn.execute(
-            f"""
-            SELECT COUNT(*) AS closed,
-              SUM(CASE WHEN ({pnl}) > 0 THEN 1 ELSE 0 END) AS wins,
-              SUM(CASE WHEN ({pnl}) < 0 THEN 1 ELSE 0 END) AS losses,
-              SUM(CASE WHEN ({pnl}) > 0 THEN ({pnl}) ELSE 0 END) AS gross_profit,
-              SUM(CASE WHEN ({pnl}) < 0 THEN ({pnl}) ELSE 0 END) AS gross_loss,
-              SUM(COALESCE(({pnl}), 0)) AS net_pnl_usd
-            FROM trades WHERE {where}
-            """,
-            params,
-        ).fetchone()
-        wins = int(row["wins"] or 0)
-        losses = int(row["losses"] or 0)
-        gross_loss = float(row["gross_loss"] or 0.0)
+    for label in ("7d", "30d", "all"):
+        row = indexed.get(label, {})
+        wins, losses = row.get("wins", 0), row.get("losses", 0)
+        closed = row.get("closed", 0)
+        gross_loss = float(row.get("gross_loss") or 0.0)
         out[label] = {
-            "closed": int(row["closed"] or 0),
+            "closed": closed,
             "wins": wins,
             "losses": losses,
-            "net_pnl_usd": round(float(row["net_pnl_usd"] or 0.0), 2),
+            **report_totals(closed, row.get("measured", 0), row.get("net_pnl_usd")),
             "win_rate": (wins / (wins + losses)) if wins + losses else None,
             "profit_factor": (
                 float(row["gross_profit"] or 0.0) / abs(gross_loss) if gross_loss < 0 else None
@@ -639,27 +856,28 @@ def _close_reason(signal_data: object) -> str | None:
 
 
 def _recent_fills(
-    conn: Any,
-    execution_type: str = "live",
-    strategy_ids: list[str] | None = None,
+    conn: Any, execution_type: str = "live", strategy_ids: list[str] | None = None, *, now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    pnl = net_pnl_sql()
+    install_report_clock(conn)
     scope_sql, scope_params = _scope(strategy_ids)
-    scope_sql = scope_sql.replace("COALESCE(strategy_id, strategy)", "COALESCE(t.strategy_id, t.strategy)")
+    reports = reported_trades_sql(
+        "id, COALESCE(strategy_id, strategy) AS sid, strategy_name, asset, direction, status, opened_at, "
+        "closed_at, created_at, failure_reason, signal_data",
+        f"WHERE {_trade_mode_sql(execution_type)} AND "
+        f"(UPPER(status)<>'CLOSED' OR report_utc(closed_at)<report_utc(?)){scope_sql}",
+        latest="report_utc(COALESCE(closed_at, opened_at, created_at)) DESC, id DESC",
+    )
     rows = conn.execute(
         f"""
-        SELECT t.id, COALESCE(t.strategy_id, t.strategy) AS strategy_id,
+        SELECT t.id, t.sid AS strategy_id,
           COALESCE(NULLIF(s.display_name, ''), s.name, t.strategy_name) AS strategy_name,
           t.asset, t.direction, t.status, t.opened_at, t.closed_at, t.failure_reason,
-          t.signal_data,
-          CASE WHEN UPPER(COALESCE(t.status, '')) = 'CLOSED' THEN ({pnl}) END AS net_pnl_usd
-        FROM trades t
-        LEFT JOIN strategies s ON s.id = COALESCE(t.strategy_id, t.strategy)
-        WHERE LOWER(COALESCE(t.execution_type, '')) = ?{scope_sql}
-        ORDER BY datetime(COALESCE(t.closed_at, t.opened_at, t.created_at)) DESC
-        LIMIT ?
+          t.signal_data, t.net AS net_pnl_usd, t.measurement_status
+        FROM ({reports}) t
+        LEFT JOIN strategies s ON s.id = t.sid
+        ORDER BY report_utc(COALESCE(t.closed_at, t.opened_at, t.created_at)) DESC, t.id DESC
         """,
-        (execution_type, *scope_params, RECENT_FILLS_LIMIT),
+        (execution_type, (now or datetime.now(timezone.utc)).isoformat(), *scope_params, RECENT_FILLS_LIMIT),
     ).fetchall()
     fills = []
     for row in rows:
@@ -673,7 +891,8 @@ def _recent_fills(
             "status": str(row["status"] or "").upper(),
             "opened_at": row["opened_at"],
             "closed_at": row["closed_at"],
-            "net_pnl_usd": round(float(net), 2) if net is not None else None,
+            "net_pnl_usd": net,
+            "measurement_status": row["measurement_status"],
             "close_reason": _close_reason(row["signal_data"]),
             "failure_reason": row["failure_reason"],
         })
@@ -684,20 +903,38 @@ def build_fleet(mode: str = "live", now: datetime | None = None) -> dict[str, An
     """Scorecard, realized P&L and recent fills for every strategy trading in ``mode``."""
     mode = _check_mode(mode)
     now = now or datetime.now(timezone.utc)
-    with get_db() as conn:
+    with get_db() as conn, kv_read_scope(connection=conn):
         stale_after = timedelta(
             seconds=max(
                 STALE_AFTER_SCAN_INTERVALS * _scan_interval_seconds(conn), MIN_STALE_AFTER_SECONDS
             )
         )
+        paper_waits = _paper_wait_checks(now, stale_after) if mode == "paper" else {}
         strategy_rows = fleet_strategy_rows(conn, mode)
         strategy_ids = [str(row["id"]) for row in strategy_rows]
-        stats = _trade_stats(conn, strategy_ids, mode)
+        stats = _trade_stats(conn, strategy_ids, mode, now=now)
         intervals_by_strategy = _fleet_trade_intervals(conn, strategy_ids, mode)
         mainnet_armed = _mainnet_armed()
         netting_on = _live_netting_on() if mode == "live" else False
         system_paused = _system_paused()
         brake_window = _failed_open_window()
+        reconciled_at = _verified_reconciliation(conn, now) if mode == "live" else None
+        from forven import shared_pool
+        from forven.portfolio.ownership import configured
+        from forven.portfolio.ledger import Conflict
+
+        try:
+            pool = mode == "live" and (configured() == "pool" or shared_pool.pool_active())
+        except Conflict:
+            pool = mode == "live" and shared_pool.pool_active()
+        pool_since = None
+        if pool:
+            from forven.db import kv_get
+
+            live_settings = kv_get("forven:settings", {}) or {}
+            pool_since = _parse_ts(live_settings.get("live_allocator_pool_since"))
+            checked_protection = False
+            verified_at = None
         strategies = []
         for row in strategy_rows:
             sid = str(row["id"])
@@ -712,24 +949,52 @@ def build_fleet(mode: str = "live", now: datetime | None = None) -> dict[str, An
                 mainnet_armed=mainnet_armed,
                 netting_on=netting_on,
                 system_paused=system_paused,
+                mode=mode,
             )
             has_contract_refusal = any(
                 is_execution_contract_refusal(r["block_reason"])
                 for r in (*refusals["entry"], *refusals["exit"])
             )
             execution_ok = _execution_binding_ok(conn, sid) if has_contract_refusal else False
+            if pool:
+                from forven.portfolio.execution_view import local_refusals
+                refusals["entry"] = local_refusals(conn, sid, refusals["entry"])
+                if any("protection_unknown" in str(r["block_reason"]) for r in refusals["entry"]):
+                    if not checked_protection:
+                        verified_at = _verified_protection(now)
+                        checked_protection = True
+                    refusals["entry"] = _protection_history(
+                        conn, sid, refusals["entry"], now, verified_at, live_settings,
+                    )
             blocked = _blocked_entries(
-                refusals["entry"], now, brake_window, execution_ok=execution_ok
+                refusals["entry"],
+                now,
+                brake_window,
+                execution_ok=execution_ok,
+                pool=pool,
+                pool_since=pool_since,
+                reconciled_at=reconciled_at,
             )
             blocked_exits = _blocked_exits(
                 refusals["exit"], intervals_by_strategy[sid], execution_ok=execution_ok
             )
-            last_scan = _last_scan(conn, sid)
+            last_scan = _last_scan(conn, sid, mode)
             trade_row = stats.get(sid, {})
             open_ids = [tid for tid in str(trade_row.get("open_ids") or "").split(",") if tid]
+            checked_at = _parse_ts(last_scan["at"]) if last_scan else None
+            wait = paper_waits.get(sid)
+            if wait and last_scan and checked_at and not open_ids:
+                # A same-bar skip confirms scanner liveness, not a new signal.
+                # Require the actual evaluation in the same candle and stage.
+                seconds = INTERVAL_TO_MS.get(str(row["timeframe"] or "").strip().lower(), 0) // 1000
+                if (seconds >= 3600 and checked_at < wait
+                        and (not stage_since or checked_at >= stage_since)
+                        and checked_at.timestamp() // seconds == wait.timestamp() // seconds):
+                    last_scan["same_bar_wait_checked_at"] = wait.isoformat()
+                    checked_at = wait
             state = _strategy_state(
                 open_ids=open_ids,
-                last_scan_at=_parse_ts(last_scan["at"]) if last_scan else None,
+                last_scan_at=checked_at,
                 last_blocked_at=_parse_ts(blocked["in_force_at"]),
                 last_open_at=_parse_ts(trade_row.get("last_open_at")),
                 now=now,
@@ -753,7 +1018,10 @@ def build_fleet(mode: str = "live", now: datetime | None = None) -> dict[str, An
                     "losses": losses,
                     "failed": int(trade_row.get("failed") or 0),
                     "win_rate": (wins / (wins + losses)) if wins + losses else None,
-                    "net_pnl_usd": round(float(trade_row.get("net_pnl_usd") or 0.0), 2),
+                    **report_totals(
+                        trade_row.get("closed", 0), trade_row.get("measured", 0),
+                        trade_row.get("net_pnl_usd"),
+                    ),
                     "last_trade_at": trade_row.get("last_trade_at"),
                 },
                 "last_scan": last_scan,
@@ -765,7 +1033,7 @@ def build_fleet(mode: str = "live", now: datetime | None = None) -> dict[str, An
         # the current paper book so the rollup matches the sessions on screen.
         scope_ids = strategy_ids if mode == "paper" else None
         realized = _realized(conn, now, mode, scope_ids)
-        fills = _recent_fills(conn, mode, scope_ids)
+        fills = _recent_fills(conn, mode, scope_ids, now=now)
         bots_armed = _live_bots_armed(conn) if mode == "live" else 0
         capacity = None
         if mode == "live":

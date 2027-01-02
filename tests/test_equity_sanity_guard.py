@@ -97,10 +97,12 @@ def test_sustained_large_jump_stays_rejected_and_alerts(forven_db):
     assert result.get("rejected") is not True
 
 
-def test_real_drawdown_still_fires_kill_switch(forven_db):
-    """The guard must not suppress a legitimate kill-switch on a real drawdown."""
+def test_real_drawdown_still_fires_kill_switch(forven_db: object, monkeypatch: _pytest.MonkeyPatch) -> None:
+    """At the exact mainnet boundary a verified drawdown must still trip the switch."""
+    monkeypatch.setattr("forven.exchange.hyperliquid.resolve_configured_testnet", lambda: False)
+    assert risk._get_risk_limits()["max_drawdown"] == 0.20
     risk.update_equity(1000.0, source="exchange")          # HWM 1000
-    risk.update_equity(800.0, source="exchange")  # 20% dd > 10% cap — breach 1/3
+    risk.update_equity(800.0, source="exchange")  # 20% drawdown — breach 1/3
     risk.update_equity(800.0, source="exchange")  # breach 2/3
     result = risk.update_equity(800.0, source="exchange")  # breach 3/3 — latches
 

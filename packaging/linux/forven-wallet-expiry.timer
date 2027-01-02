@@ -1,0 +1,10 @@
+[Unit]
+Description=Warn before the Forven API wallet expires
+
+[Timer]
+OnActiveSec=1min
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target

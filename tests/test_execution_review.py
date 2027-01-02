@@ -53,6 +53,9 @@ def _registered_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     "UPDATE backtest_results SET config_json=json_set(config_json,'$.engine_version',2)",
     "UPDATE backtest_results SET metrics_json=json_set(metrics_json,'$.engine_version',2)",
     "UPDATE backtest_results SET metrics_json=json_set(metrics_json,'$.execution_identity','other')",
+    "UPDATE backtest_results SET config_json=json_remove(config_json,'$.data_fingerprint',"
+    "'$.data_fingerprint_detail','$.data_fingerprint_version')",
+    "UPDATE backtest_results SET config_json=json_set(config_json,'$.data_fingerprint_version',2)",
     "UPDATE backtest_results SET config_json=json_set(config_json,'$.data_fingerprint','stale')",
     "UPDATE backtest_results SET metrics_json=json_set(metrics_json,'$.execution_contract',json('{}'))",
     "UPDATE backtest_results SET metrics_json=json_set(metrics_json,'$.total_trades',json('true'))",
@@ -79,6 +82,94 @@ def test_noncanonical_reports_are_neither_offered_nor_accepted(forven_db: object
     with pytest.raises(ValueError):
         accept_backtest(sid, result, reason="Review current report")
     assert not execution_check(sid)["executable"]
+
+
+def test_review_rechecks_the_fingerprint_after_listing(forven_db: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven import data_provenance
+    from forven.strategies.execution_check import accept_backtest, execution_check
+
+    row, result = _live_baseline_fixture()
+    sid = row["id"]
+    assert execution_check(sid)["candidates"]
+
+    def unreadable(symbol: str, timeframe: str) -> None:
+        raise OSError("temporary data outage")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(data_provenance, "data_fingerprint", unreadable)
+        with pytest.raises(ValueError, match="could not be verified"):
+            accept_backtest(sid, result, reason="Review current report")
+        assert not execution_check(sid)["candidates"]
+    assert execution_check(sid)["candidates"]
+    with get_db() as conn:
+        conn.execute("UPDATE backtest_results SET config_json=json_set(config_json,'$.data_fingerprint','changed')")
+    with pytest.raises(ValueError, match="fingerprint"):
+        accept_backtest(sid, result, reason="Review current report")
+    assert not execution_check(sid)["executable"]
+
+
+@pytest.mark.parametrize("edit", [
+    "quote", "identity_symbol", "identity_timeframe", "metric_symbol", "strategy_quote", "malformed_cadence",
+])
+def test_execution_review_rejects_conflicting_data_after_listing(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, edit: str,
+) -> None:
+    from forven import data_provenance
+    from forven.dataeng.quality_gate import dataset_fingerprint
+    from forven.strategies.execution_check import accept_backtest, execution_check
+
+    current = {"funding_rate": {"cadence_h": 1.0, "scale": "e-4"}}
+    monkeypatch.setattr(data_provenance, "data_fingerprint",
+                        lambda *_: (data_provenance._semantics_digest(current), current))
+    row, result = _live_baseline_fixture()
+    sid = row["id"]
+    assert execution_check(sid)["candidates"]
+    with get_db() as conn:
+        config = json.loads(conn.execute(
+            "SELECT config_json FROM backtest_results WHERE result_id=?", (result,),
+        ).fetchone()[0])
+        if edit == "quote":
+            config["symbol"] = "ETH/USDC"
+        elif edit == "identity_symbol":
+            config["data_identity"] = dataset_fingerprint("BTC/USDT", "1h")
+        elif edit == "identity_timeframe":
+            config["data_identity"] = dataset_fingerprint("ETH/USDT", "1d")
+        elif edit == "metric_symbol":
+            conn.execute("UPDATE backtest_results SET metrics_json=json_set(metrics_json,'$.symbol','ETH/USDC') "
+                         "WHERE result_id=?", (result,))
+        elif edit == "strategy_quote":
+            conn.execute("UPDATE strategies SET symbol='ETH/USDC' WHERE id=?", (sid,))
+            conn.execute("UPDATE backtest_results SET symbol='ETH' WHERE result_id=?", (result,))
+        else:
+            # Even a matching digest cannot turn a boolean into a one-hour cadence.
+            detail = config["data_fingerprint_detail"]
+            detail["funding_rate"]["cadence_h"] = True
+            config["data_fingerprint"] = data_provenance._semantics_digest(detail)
+        conn.execute("UPDATE backtest_results SET config_json=? WHERE result_id=?", (json.dumps(config), result))
+
+    check = execution_check(sid)
+    assert not check["candidates"] and not check["actions"]["accept_backtest"]
+    with pytest.raises(ValueError, match="market|timeframe|fingerprint"):
+        accept_backtest(sid, result, reason="Review the saved report")
+    assert not execution_check(sid)["executable"]
+
+
+@pytest.mark.parametrize("symbol", ["ETH", "ETH/USDT", "ETH/USDT:USDT"])
+def test_execution_review_keeps_matching_market_and_stored_pair_name(forven_db: object, symbol: str) -> None:
+    from forven.dataeng.quality_gate import dataset_fingerprint
+    from forven.strategies.execution_check import accept_backtest, execution_check
+
+    row, result = _live_baseline_fixture()
+    identity = dataset_fingerprint("ETH", "1h")
+    assert identity["symbol"] == "ETH-USDT"
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE backtest_results SET config_json=json_set(config_json,'$.symbol',?,'$.data_identity',json(?)) "
+            "WHERE result_id=?", (symbol, json.dumps(identity), result),
+        )
+    assert execution_check(row["id"])["candidates"]
+    accept_backtest(row["id"], result, reason="Review the saved report")
+    assert execution_check(row["id"])["executable"]
 
 
 def _engine_hold() -> tuple[str, str]:
@@ -195,13 +286,16 @@ def test_engine_review_distinguishes_a_new_period_from_overlapping_samples(forve
 
 
 @pytest.mark.parametrize("path", ["$.execution_contract.params._asset", "$.params._asset"])
-def test_asset_excluded_from_parameter_hash_must_still_match_the_live_market(forven_db: object, path: str) -> None:
+@pytest.mark.parametrize("other", ["BTC", "ETH/USDC"])
+def test_asset_excluded_from_parameter_hash_must_still_match_the_live_market(
+    forven_db: object, path: str, other: str,
+) -> None:
     from forven.strategies.execution_check import execution_check
 
     sid, original = _engine_hold()
     with get_db() as conn:
-        conn.execute("UPDATE backtest_results SET config_json=json_set(config_json,?,'BTC') "
-                     "WHERE result_id='fresh'", (path,))
+        conn.execute("UPDATE backtest_results SET config_json=json_set(config_json,?,?) "
+                     "WHERE result_id='fresh'", (path, other))
     _assert_report_blocked(sid, original, "asset")
     with get_db() as conn:
         conn.execute("UPDATE backtest_results SET config_json=json_set(config_json,?,'ETH/USDT') "

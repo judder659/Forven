@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -11,10 +12,13 @@ from forven.api_domains import paper as paper_domain
 from forven.api_domains import trading as trading_domain
 from forven.control_plane import status as control_plane_status
 from forven.config import get_execution_mode
-from forven.db import get_agents, get_db, kv_get
+from forven.db import PENDING_APPROVAL_SQL, UNEXPIRED_APPROVAL_SQL, get_agents, get_db, kv_get
+from forven.pipeline_activity import REFERENCE_STAGES
+from forven.roster import CANONICAL_AGENT_ROLES
 from forven.runtime_health import normalize_daemon_state
 from forven.scheduler import _DEFAULT_JOB_IDS
-from forven.util import normalize_stage
+from forven.scheduler_status import scheduler_status_failed
+from forven.util import requested_stage
 
 _REQUIRED_TABLES = {
     "agent_tasks",
@@ -25,15 +29,6 @@ _REQUIRED_TABLES = {
     "strategy_events",
     "tasks",
     "trades",
-}
-_CORE_AGENT_IDS = {
-    "brain",
-    "execution-trader",
-    "full-stack-engineer",
-    "quant-researcher",
-    "risk-manager",
-    "simulation-agent",
-    "strategy-developer",
 }
 _STATUS_ORDER = {"ok": 0, "warn": 1, "fail": 2}
 _DAEMON_STALE_MINUTES = 10
@@ -292,8 +287,7 @@ def _check_scheduler_health() -> dict[str, Any]:
         job_id = str(row.get("id") or "").strip()
         if not job_id:
             continue
-        last_status = str(row.get("last_status") or "").strip().lower()
-        if last_status not in {"failed", "error"}:
+        if not row.get("enabled") or not scheduler_status_failed(row.get("last_status")):
             continue
         last_run_at = _parse_timestamp(row.get("last_run_at"))
         if last_run_at is None or last_run_at >= failure_cutoff:
@@ -352,14 +346,21 @@ def _check_control_plane() -> dict[str, Any]:
         "scanner_state",
     }
     missing_keys = sorted(expected_heartbeat_keys.difference(heartbeat.keys()))
-    status = "ok" if not missing_keys else "fail"
-    summary = "Core backend control-plane endpoints responded" if not missing_keys else f"Heartbeat missing keys: {', '.join(missing_keys)}"
+    health_status = health.get("status")
+    if missing_keys:
+        status, summary = "fail", f"Heartbeat missing keys: {', '.join(missing_keys)}"
+    elif health_status == "ok":
+        status, summary = "ok", "Core backend control-plane endpoints responded"
+    elif health_status == "degraded":
+        status, summary = "warn", "Backend health is degraded"
+    else:
+        status, summary = "fail", "Backend health check did not confirm readiness"
     return _make_check(
         "control_plane",
         status,
         summary,
         {
-            "health_status": health.get("status"),
+            "health_status": health_status,
             "heartbeat_keys": sorted(heartbeat.keys()),
             "missing_heartbeat_keys": missing_keys,
             "table_counts": stats,
@@ -383,79 +384,75 @@ def _check_trade_views() -> dict[str, Any]:
     )
 
 
+def _queue_snapshot(
+    conn: sqlite3.Connection,
+    *,
+    agent_queue: bool,
+    stale_cutoff: datetime,
+    failure_cutoff: datetime,
+) -> tuple[dict[str, int], int, int, list[dict[str, Any]]]:
+    # Count through the status indexes. Reading timestamps for every completed
+    # task makes a health check scale with the size of historical task payloads.
+    if agent_queue:
+        table, started = "agent_tasks", "started_at"
+        preview_fields = "display_id, agent_id, title"
+    else:
+        table, started = "tasks", "claimed_at"
+        preview_fields = "error"
+    counts: dict[str, int] = {}
+    stale: list[tuple[datetime, dict[str, Any]]] = []
+    recent_failures = 0
+    for group in conn.execute(f"SELECT status, COUNT(*) AS n FROM {table} GROUP BY status"):
+        raw = group["status"]
+        status = str(raw or "").strip().lower() or "unknown"
+        counts[status] = counts.get(status, 0) + int(group["n"])
+        # Match the original spelling so a legacy mixed-case status can still
+        # use the index, and the counts and drill-down agree.
+        if status == "failed":
+            for row in conn.execute(
+                f"SELECT completed_at, {started}, created_at FROM {table} WHERE status = ?", (raw,)
+            ):
+                completed = _parse_timestamp(row["completed_at"] or row[started] or row["created_at"])
+                if completed and completed >= failure_cutoff:
+                    recent_failures += 1
+        elif status == "running":
+            for row in conn.execute(
+                f"SELECT id, type, status, {preview_fields}, {started}, created_at FROM {table} WHERE status = ?",
+                (raw,),
+            ):
+                when = _parse_timestamp(row[started] or row["created_at"])
+                if when and when < stale_cutoff:
+                    stale.append((when, dict(row)))
+    stale.sort(key=lambda item: item[0])
+    return counts, len(stale), recent_failures, [row for _, row in stale[:5]]
+
+
 def _check_queue_health(stale_task_minutes: int) -> dict[str, Any]:
     now = _now_utc()
     stale_cutoff = now - timedelta(minutes=max(int(stale_task_minutes), 1))
     failure_cutoff = now - timedelta(minutes=_QUEUE_FAILURE_LOOKBACK_MINUTES)
     with get_db() as conn:
-        agent_rows = [dict(row) for row in conn.execute(
-            "SELECT status, started_at, completed_at, created_at FROM agent_tasks"
-        ).fetchall()]
-        task_rows = [dict(row) for row in conn.execute(
-            "SELECT status, claimed_at, completed_at, created_at FROM tasks"
-        ).fetchall()]
+        conn.execute("BEGIN")
+        agent_status_counts, stale_agent_tasks, recent_failed_agent_tasks, stale_agent_preview_rows = _queue_snapshot(
+            conn, agent_queue=True, stale_cutoff=stale_cutoff, failure_cutoff=failure_cutoff
+        )
+        brain_status_counts, stale_brain_tasks, recent_failed_brain_tasks, stale_brain_preview_rows = _queue_snapshot(
+            conn, agent_queue=False, stale_cutoff=stale_cutoff, failure_cutoff=failure_cutoff
+        )
         approvals_row = conn.execute(
-            "SELECT COUNT(*) AS count FROM approvals WHERE status = 'pending_approval'"
+            f"SELECT COUNT(*) AS count FROM approvals WHERE {PENDING_APPROVAL_SQL} AND {UNEXPIRED_APPROVAL_SQL}"
         ).fetchone()
         approval_preview_rows = [
             dict(row) for row in conn.execute(
-                """
+                f"""
                 SELECT id, approval_type, target_type, target_id, owner, created_at
                 FROM approvals
-                WHERE status = 'pending_approval'
+                WHERE {PENDING_APPROVAL_SQL} AND {UNEXPIRED_APPROVAL_SQL}
                 ORDER BY created_at ASC
                 LIMIT 5
                 """
             ).fetchall()
         ]
-        stale_agent_preview_rows = [
-            dict(row) for row in conn.execute(
-                """
-                SELECT id, display_id, agent_id, type, title, status, created_at, started_at
-                FROM agent_tasks
-                WHERE LOWER(status) = 'running'
-                ORDER BY COALESCE(started_at, created_at) ASC
-                LIMIT 25
-                """
-            ).fetchall()
-        ]
-        stale_brain_preview_rows = [
-            dict(row) for row in conn.execute(
-                """
-                SELECT id, type, status, created_at, claimed_at, error
-                FROM tasks
-                WHERE LOWER(status) = 'running'
-                ORDER BY COALESCE(claimed_at, created_at) ASC
-                LIMIT 25
-                """
-            ).fetchall()
-        ]
-
-    agent_status_counts: dict[str, int] = {}
-    stale_agent_tasks = 0
-    recent_failed_agent_tasks = 0
-    for row in agent_rows:
-        status = str(row.get("status") or "unknown").strip().lower() or "unknown"
-        agent_status_counts[status] = agent_status_counts.get(status, 0) + 1
-        started_at = _parse_timestamp(row.get("started_at") or row.get("created_at"))
-        if status == "running" and started_at and started_at < stale_cutoff:
-            stale_agent_tasks += 1
-        completed_at = _parse_timestamp(row.get("completed_at") or row.get("started_at") or row.get("created_at"))
-        if status == "failed" and completed_at and completed_at >= failure_cutoff:
-            recent_failed_agent_tasks += 1
-
-    brain_status_counts: dict[str, int] = {}
-    stale_brain_tasks = 0
-    recent_failed_brain_tasks = 0
-    for row in task_rows:
-        status = str(row.get("status") or "unknown").strip().lower() or "unknown"
-        brain_status_counts[status] = brain_status_counts.get(status, 0) + 1
-        claimed_at = _parse_timestamp(row.get("claimed_at") or row.get("created_at"))
-        if status == "running" and claimed_at and claimed_at < stale_cutoff:
-            stale_brain_tasks += 1
-        completed_at = _parse_timestamp(row.get("completed_at") or row.get("claimed_at") or row.get("created_at"))
-        if status == "failed" and completed_at and completed_at >= failure_cutoff:
-            recent_failed_brain_tasks += 1
 
     failed_agent_tasks = int(agent_status_counts.get("failed", 0) or 0)
     failed_brain_tasks = int(brain_status_counts.get("failed", 0) or 0)
@@ -477,8 +474,6 @@ def _check_queue_health(stale_task_minutes: int) -> dict[str, Any]:
     stale_agent_preview = []
     for row in stale_agent_preview_rows:
         started_at = _parse_timestamp(row.get("started_at") or row.get("created_at"))
-        if not started_at or started_at >= stale_cutoff:
-            continue
         stale_agent_preview.append(
             {
                 "id": int(row["id"]),
@@ -491,14 +486,10 @@ def _check_queue_health(stale_task_minutes: int) -> dict[str, Any]:
                 "age_seconds": _age_seconds(started_at, now=now),
             }
         )
-        if len(stale_agent_preview) >= 5:
-            break
 
     stale_brain_preview = []
     for row in stale_brain_preview_rows:
         claimed_at = _parse_timestamp(row.get("claimed_at") or row.get("created_at"))
-        if not claimed_at or claimed_at >= stale_cutoff:
-            continue
         stale_brain_preview.append(
             {
                 "id": int(row["id"]),
@@ -509,8 +500,6 @@ def _check_queue_health(stale_task_minutes: int) -> dict[str, Any]:
                 "error": str(row.get("error") or "").strip() or None,
             }
         )
-        if len(stale_brain_preview) >= 5:
-            break
 
     pending_approvals = int(approvals_row["count"] if approvals_row else 0)
     status = "ok"
@@ -598,7 +587,10 @@ def _check_runtime_watchdog() -> dict[str, Any]:
     scanner_signal_age_seconds = (now - scanner_last_signal_scan).total_seconds() if scanner_last_signal_scan else None
     scanner_execution_age_seconds = (now - scanner_last_execution_scan).total_seconds() if scanner_last_execution_scan else None
 
-    lookback_expr = f"-{_RUNTIME_FAILURE_LOOKBACK_MINUTES} minutes"
+    cutoff = now - timedelta(minutes=_RUNTIME_FAILURE_LOOKBACK_MINUTES)
+    # Retain the level/created_at index range with room for UTC offsets.
+    # ISO "T" and SQLite's space separator cannot be compared as text.
+    earliest_date = (cutoff - timedelta(days=1)).date().isoformat()
     with get_db() as conn:
         failure_rows = [
             dict(row)
@@ -606,13 +598,14 @@ def _check_runtime_watchdog() -> dict[str, Any]:
                 """
                 SELECT level, source, message, created_at
                 FROM activity_log
-                WHERE created_at >= datetime('now', ?)
+                WHERE created_at >= ?
+                  AND julianday(created_at) BETWEEN julianday(?) AND julianday(?)
                   AND source IN ('daemon', 'scanner', 'risk', 'trading_smoke')
                   AND level IN ('warning', 'error')
                 ORDER BY id DESC
                 LIMIT 10
                 """,
-                (lookback_expr,),
+                (earliest_date, cutoff.isoformat(), now.isoformat()),
             ).fetchall()
         ]
 
@@ -709,8 +702,8 @@ def _check_agent_roster() -> dict[str, Any]:
         if bool(row.get("enabled", 1))
     }
     present_ids = {str(row.get("id") or "").strip() for row in rows}
-    missing = sorted(_CORE_AGENT_IDS.difference(present_ids))
-    disabled = sorted(_CORE_AGENT_IDS.intersection(present_ids).difference(enabled_ids))
+    missing = sorted(CANONICAL_AGENT_ROLES.difference(present_ids))
+    disabled = sorted(CANONICAL_AGENT_ROLES.intersection(present_ids).difference(enabled_ids))
     status = "ok"
     summary = "Core agent roster present"
     if missing or disabled:
@@ -729,18 +722,30 @@ def _check_agent_roster() -> dict[str, Any]:
 
 
 def _check_pipeline_state() -> dict[str, Any]:
-    strategies = api_core.get_strategies()
-    funnel = analytics_domain.get_pipeline_funnel()
+    # get_strategies normalizes unrecognized stages to quick_screen and
+    # hydrates every report. Check the raw stored values and preserve the
+    # unnormalized funnel counts from the same read.
+    with get_db() as conn:
+        groups = conn.execute(
+            "SELECT stage, status, COUNT(*) AS n FROM strategies GROUP BY stage, status"
+        ).fetchall()
     stage_counts: dict[str, int] = {}
-    unknown_stages: list[str] = []
-
-    for row in strategies:
-        normalized = normalize_stage(row.get("stage") or row.get("status"))
-        stage_counts[normalized] = stage_counts.get(normalized, 0) + 1
-        if normalized == "generated":
-            raw = str(row.get("stage") or row.get("status") or "").strip().lower()
-            if raw and raw not in {"generated", "quick_screen", "researching"}:
-                unknown_stages.append(raw)
+    funnel_counts: dict[str, int] = {}
+    unknown_stages: set[str] = set()
+    for row in groups:
+        raw = str(row["stage"] or "").strip() or str(row["status"] or "").strip()
+        # Manual backtests also persist reference containers in strategies.
+        # They never enter the pipeline or acquire a lifecycle stage.
+        if raw.lower() in REFERENCE_STAGES:
+            continue
+        count = int(row["n"])
+        stage = str(row["stage"])
+        funnel_counts[stage] = funnel_counts.get(stage, 0) + count
+        normalized = requested_stage(raw) if raw else "quick_screen"
+        if normalized is None:
+            unknown_stages.add(raw.lower())
+            normalized = "unknown"
+        stage_counts[normalized] = stage_counts.get(normalized, 0) + count
 
     status = "ok" if not unknown_stages else "warn"
     summary = "Pipeline state loaded" if not unknown_stages else "Unknown lifecycle stages found"
@@ -749,10 +754,10 @@ def _check_pipeline_state() -> dict[str, Any]:
         status,
         summary,
         {
-            "strategy_count": len(strategies),
+            "strategy_count": sum(stage_counts.values()),
             "stage_counts": stage_counts,
-            "unknown_stages": sorted(set(unknown_stages)),
-            "funnel_counts": funnel.get("counts", {}),
+            "unknown_stages": sorted(unknown_stages),
+            "funnel_counts": funnel_counts,
         },
     )
 
@@ -829,6 +834,24 @@ def _check_hyperliquid(require_exchange_connection: bool) -> dict[str, Any]:
             "fail",
             f"Unexpected execution exchange configured: {exchange}",
             {"exchange": exchange, "execution_mode": mode},
+        )
+
+    if (
+        mode == "paper" and not require_exchange_connection
+        and not wallet and not has_key and api_core.mainnet_arming_snapshot().get("armed") is False
+    ):
+        return _make_check(
+            "hyperliquid",
+            "ok",
+            "Paper mode does not require a private exchange account",
+            {
+                "exchange": exchange,
+                "execution_mode": mode,
+                "wallet_configured": False,
+                "has_key": False,
+                "testnet": testnet,
+                "connection_required": False,
+            },
         )
 
     if not wallet or not has_key:

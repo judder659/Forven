@@ -1,11 +1,9 @@
 <script lang="ts">
-	/**
-	 * One row per live strategy: is it holding, watching, blocked or not being
-	 * scanned, what it has made net of costs, and why its entries were refused.
-	 */
 	import type { ForvenRiskStatus } from '$lib/api';
 	import type { LiveFleetStrategy, LiveStrategyState } from '$lib/api/dashboard';
-	import { finite, formatAge, formatPct, formatUsd, pnlTone } from '$lib/utils/liveDashboard';
+	import { finite, formatPct, formatUsd } from '$lib/utils/liveDashboard';
+	import { ago, parseUtc, shortDateTime } from '$lib/utils/forge/time';
+	import { coverageNote, measuredNet } from '$lib/utils/netMeasurement';
 
 	type Sizing = NonNullable<NonNullable<ForvenRiskStatus['portfolio_budget_live']>['strategy_sizing']>[number];
 
@@ -14,175 +12,242 @@
 	export let liveBotsArmed = 0;
 	export let now = Date.now();
 
-	const STATE_ORDER: Record<LiveStrategyState, number> = { stale: 0, exit_blocked: 1, blocked: 2, in_position: 3, watching: 4 };
-	const STATE_CHIP: Record<LiveStrategyState, { label: string; tone: string; hint: string }> = {
-		exit_blocked: {
-			label: 'Exit refused',
-			tone: 'border-red-800 bg-red-500/10 text-red-300',
-			hint: 'Holding a live position whose exit signal was refused.',
-		},
-		in_position: {
-			label: 'In position',
-			tone: 'border-emerald-900 bg-emerald-500/10 text-emerald-400',
-			hint: 'Holding a live position.',
-		},
-		watching: {
-			label: 'Watching',
-			tone: 'border-sc-line2 text-sc-ink2',
-			hint: 'Flat and being scanned; waiting for an entry signal.',
-		},
-		blocked: {
-			label: 'Blocked',
-			tone: 'border-amber-800 bg-amber-500/10 text-amber-300',
-			hint: 'Its latest entry signal was refused by the live path.',
-		},
-		stale: {
-			label: 'Not scanned',
-			tone: 'border-red-800 bg-red-500/10 text-red-300',
-			hint: 'The scanner has not evaluated it recently.',
-		},
+	const states: Record<LiveStrategyState, { rank: number; label: string; hint: string }> = {
+		exit_blocked: { rank: 0, label: 'Exit refused', hint: 'Holding a position whose exit signal was refused.' },
+		stale: { rank: 1, label: 'Not scanned', hint: 'The scanner has not evaluated this strategy recently.' },
+		blocked: { rank: 2, label: 'Blocked', hint: 'The latest entry signal was refused.' },
+		in_position: { rank: 3, label: 'In position', hint: 'Holding a live position.' },
+		watching: { rank: 4, label: 'Watching', hint: 'Flat and being scanned for entry signals.' },
 	};
-
-	$: sizingById = new Map(sizing.map((entry) => [entry.strategy_id, entry]));
-	$: rows = [...strategies].sort(
-		(a, b) => STATE_ORDER[a.state] - STATE_ORDER[b.state] || a.strategy_id.localeCompare(b.strategy_id),
-	);
 
 	let query = '';
 	let state: LiveStrategyState | '' = '';
-	$: term = query.trim().toLowerCase();
-	$: filtered = rows.filter(row => (!state || row.state === state) &&
-		(!term || [row.strategy_id, row.display_name, row.name, market(row)]
-			.some(field => field?.toLowerCase().includes(term))));
+	let sort = 'state';
+	let list: HTMLDivElement;
 
-	function scanSummary(scan: LiveFleetStrategy['last_scan']): string {
-		if (!scan) return 'never scanned';
-		if (scan.signal_type === 'evaluate') return 'no signal';
-		if (scan.executed) return `${scan.signal_type} filled`;
-		const reason = scan.reason ?? '';
-		if (!reason || reason === 'evaluation_only') return `${scan.signal_type} signal`;
-		if (reason === 'no_actionable_position_or_order') return `${scan.signal_type} · nothing to do`;
-		return `${scan.signal_type} blocked`;
+	function market(row: LiveFleetStrategy): string {
+		return [row.symbol, row.timeframe].filter(Boolean).join(' · ') || '—';
 	}
 
-	function market(strategy: LiveFleetStrategy): string {
-		return [strategy.symbol, strategy.timeframe].filter(Boolean).join(' · ') || '—';
+	function scanSummary(scan: NonNullable<LiveFleetStrategy['last_scan']>): string {
+		if (scan.signal_type === 'evaluate') return 'No signal';
+		if (scan.executed) return scan.signal_type + ' filled';
+		if (!scan.reason || scan.reason === 'evaluation_only') return scan.signal_type + ' signal';
+		if (scan.reason === 'no_actionable_position_or_order') return scan.signal_type + ' · nothing to do';
+		return scan.signal_type + ' blocked';
+	}
+
+	function net(row: LiveFleetStrategy) {
+		return row.trades.closed ? measuredNet(row.trades) : null;
+	}
+
+	// Incomplete results must never sort as a zero profit.
+	function compare(a: LiveFleetStrategy, b: LiveFleetStrategy, key: string) {
+		if (key === 'highest' || key === 'lowest') {
+			const left = net(a);
+			const right = net(b);
+			if (left === null || right === null) return Number(left === null) - Number(right === null);
+			return key === 'highest' ? right - left : left - right;
+		}
+		if (key === 'activity') return (parseUtc(b.trades.last_trade_at) ?? 0) - (parseUtc(a.trades.last_trade_at) ?? 0);
+		if (key === 'market') return market(a).localeCompare(market(b));
+		return states[a.state].rank - states[b.state].rank;
+	}
+
+	$: sizingById = new Map(sizing.map(entry => [entry.strategy_id, entry]));
+	$: term = query.trim().toLowerCase();
+	$: matches = strategies.filter(row => !term || [row.strategy_id, row.display_name, row.name, market(row)]
+		.some(field => field?.toLowerCase().includes(term)));
+	$: filtered = matches.filter(row => !state || row.state === state)
+		.sort((a, b) => compare(a, b, sort) || a.strategy_id.localeCompare(b.strategy_id));
+	$: if (list) resetScroll(list, term, state, sort);
+
+	// Keep the operator's scroll position on background refreshes.
+	function resetScroll(element: HTMLDivElement, _term: string, _state: string, _sort: string) {
+		element.scrollTop = 0;
 	}
 </script>
 
-<div class="rounded-md border border-sc-line bg-sc-panel" data-testid="live-strategies">
-	<div class="flex flex-wrap items-center justify-between gap-2 border-b border-sc-line px-3 py-2">
-		<h2 class="text-[15px] font-semibold text-sc-ink">
-			Live strategies <span class="text-sc-ink3">({strategies.length})</span>
-		</h2>
-		{#if rows.length > 0}
-			<div class="flex flex-wrap items-center gap-2">
-				<input type="search" class="terminal-input sm:w-52" aria-label="Search live strategies" placeholder="Name, ID or market" bind:value={query} />
-				<select class="terminal-select w-auto" aria-label="Filter live strategies by state" bind:value={state}>
+<section class="strategies" data-testid="live-strategies">
+	<header>
+		<h2>Live strategies <span>({strategies.length})</span></h2>
+		{#if liveBotsArmed > 0}
+			<a href="/bot-factory">+ {liveBotsArmed} live {liveBotsArmed === 1 ? 'bot' : 'bots'} →</a>
+		{/if}
+		{#if strategies.length}
+			<div class="controls">
+				<input type="search" aria-label="Search live strategies" placeholder="Name, ID or market" bind:value={query} />
+				<select aria-label="Filter live strategies by state" bind:value={state}>
 					<option value="">All states</option>
-					{#each Object.entries(STATE_CHIP) as [value, chip]}
-						<option {value}>{chip.label}</option>
+					{#each Object.entries(states) as [value, chip]}
+						<option {value}>{chip.label} ({matches.filter(row => row.state === value).length})</option>
 					{/each}
 				</select>
-				{#if state || term}
-					<span class="text-xs text-sc-ink2" role="status">{filtered.length} of {rows.length}</span>
-					<button class="text-sc-accent hover:underline" on:click={() => { query = ''; state = ''; }}>Clear filters</button>
-				{/if}
+				<select aria-label="Sort live strategies" bind:value={sort}>
+					<option value="state">By state</option>
+					<option value="highest">Highest net P&amp;L</option>
+					<option value="lowest">Lowest net P&amp;L</option>
+					<option value="activity">Latest trade</option>
+					<option value="market">By market</option>
+				</select>
 			</div>
 		{/if}
-		{#if liveBotsArmed > 0}
-			<a href="/bot-factory" class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3 hover:text-sc-ink">
-				+ {liveBotsArmed} live {liveBotsArmed === 1 ? 'bot' : 'bots'} →
-			</a>
-		{/if}
-	</div>
-	{#if rows.length === 0}
-		<div class="px-3 py-4 text-xs text-sc-ink3">No strategies are at the live stage.</div>
+	</header>
+	{#if state || term}
+		<div class="filters" role="status">
+			{filtered.length} of {strategies.length}
+			<button type="button" on:click={() => { query = ''; state = ''; }}>Clear filters</button>
+		</div>
+	{/if}
+	{#if !strategies.length}
+		<p class="empty">No strategies are at the live stage.</p>
 	{:else if !filtered.length}
-		<p class="px-3 py-5 text-sm text-sc-ink2">No live strategies match these filters.</p>
+		<p class="empty">No live strategies match these filters.</p>
 	{:else}
-		<div class="max-h-[420px] overflow-auto">
-			<table class="w-full text-left text-xs tabular-nums">
-				<thead class="sticky top-0 bg-sc-panel2">
-					<tr class="border-b border-sc-line font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
-						<th class="px-3 py-1.5 font-medium">Strategy</th>
-						<th class="px-3 py-1.5 font-medium">State</th>
-						<th class="px-3 py-1.5 text-right font-medium" title="What the live sizing will put on per trade">Size</th>
-						<th class="px-3 py-1.5 text-right font-medium" title="Closed live trades · wins/losses · failed orders">Trades</th>
-						<th class="px-3 py-1.5 text-right font-medium" title="Realized, net of fees and funding">Net P&amp;L</th>
-						<th class="px-3 py-1.5 font-medium">Last trade</th>
-						<th class="px-3 py-1.5 font-medium">Last scan</th>
-						<th class="px-3 py-1.5 font-medium">Blocked entries</th>
+		<div class="scroll" bind:this={list}>
+			<table aria-label="Live strategies">
+				<thead>
+					<tr>
+						<th>Strategy</th>
+						<th>State</th>
+						<th class="number" title="Effective live sizing per trade">Size</th>
+						<th class="number">Closed trades</th>
+						<th class="number" title="Realized, net of recorded fees and funding">Net P&amp;L</th>
+						<th>Last trade</th>
+						<th>Last scan</th>
+						<th>Blocked entries</th>
 					</tr>
 				</thead>
-				<tbody>
-					{#each filtered as strategy (strategy.strategy_id)}
-						{@const chip = STATE_CHIP[strategy.state]}
-						{@const size = sizingById.get(strategy.strategy_id)}
-						{@const blocked = strategy.blocked_entries}
-						{@const trades = strategy.trades}
-						<tr class="border-t border-sc-line hover:bg-sc-panel2">
-							<td class="max-w-[260px] px-3 py-1.5">
-								<a href={`/lab/strategy/${encodeURIComponent(strategy.strategy_id)}`} class="font-bold text-sc-ink hover:text-sc-ink">
-									{strategy.strategy_id}
+				{#each filtered as row (row.strategy_id)}
+					{@const chip = states[row.state]}
+					{@const size = sizingById.get(row.strategy_id)}
+					{@const blocked = row.blocked_entries}
+					{@const reason = row.state === 'exit_blocked' ? row.blocked_exits?.last_positioned_reason || row.last_scan?.reason
+						: row.state === 'blocked' ? blocked.in_force_reason || blocked.last_reason : null}
+					{@const trades = row.trades}
+					{@const pnl = net(row)}
+					{@const coverage = coverageNote(trades)}
+					<tbody>
+						<tr>
+							<td class="identity">
+								<a class="name" href={'/lab/strategy/' + encodeURIComponent(row.strategy_id)}>
+									{row.display_name || row.name || row.strategy_id}
 								</a>
-								<span class="ml-1 text-sc-ink3">{market(strategy)}</span>
-								<div class="truncate text-[10px] text-sc-ink3" title={strategy.display_name || strategy.name}>
-									{strategy.display_name || strategy.name}
+								<div class="byline">
+									{market(row)} ·
+									<a href={'/live-trades?select=' + encodeURIComponent(row.strategy_id)} title="Open in live trades">{row.strategy_id} ↗</a>
 								</div>
 							</td>
-							<td class="px-3 py-1.5">
-								<span class="whitespace-nowrap border px-1.5 py-0.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] {chip.tone}" title={chip.hint}>
-									{chip.label}
-								</span>
-							</td>
-							<td class="px-3 py-1.5 text-right font-mono text-sc-ink2" title={size ? `${size.binding === 'manual' ? 'Manual cap' : 'Equal share of the account'}` : ''}>
+							<td class="state"><span data-state={row.state} title={chip.hint}>{chip.label}</span></td>
+							<td class="number" data-label="Size" title={size ? size.binding === 'manual' ? 'Manual cap' : 'Equal share of the account' : ''}>
 								{formatUsd(finite(size?.effective_usd))}
 							</td>
-							<td class="px-3 py-1.5 text-right font-mono whitespace-nowrap text-sc-ink2">
+							<td class="number" data-label="Closed trades">
 								{trades.closed}
-								<span class="text-sc-ink3">· {trades.wins}/{trades.losses}</span>
+								<small>{trades.wins}W · {trades.losses}L</small>
 								{#if trades.failed > 0}
-									<span class="text-red-400" title="Orders that failed at the exchange">· {trades.failed} failed</span>
+									<small class="loss" title="Orders that failed at the exchange">{trades.failed} failed</small>
 								{/if}
 							</td>
-							<td class="px-3 py-1.5 text-right font-mono font-bold {pnlTone(trades.closed ? trades.net_pnl_usd : null)}">
-								{trades.closed ? formatUsd(trades.net_pnl_usd, true) : '—'}
-								{#if trades.win_rate !== null}
-									<div class="text-[10px] font-normal text-sc-ink3">win {formatPct(trades.win_rate, 0)}</div>
-								{/if}
+							<td class="number" data-label="Net P&L">
+								<strong class:gain={(pnl ?? 0) > 0} class:loss={(pnl ?? 0) < 0}>{formatUsd(pnl, true)}</strong>
+								{#if coverage}<small>{coverage}</small>{/if}
+								{#if trades.win_rate != null}<small>{formatPct(trades.win_rate, 0)} wins</small>{/if}
 							</td>
-							<td class="px-3 py-1.5 whitespace-nowrap text-sc-ink2">
-								{trades.last_trade_at ? `${formatAge(trades.last_trade_at, now)} ago` : 'never'}
+							<td data-label="Last trade" title={shortDateTime(trades.last_trade_at)}>
+								{trades.last_trade_at ? ago(trades.last_trade_at, now) : 'Never'}
 							</td>
-							<td class="px-3 py-1.5 whitespace-nowrap text-sc-ink2">
-								{#if strategy.last_scan}
-									{formatAge(strategy.last_scan.at, now)} ago
-									<div class="text-[10px] text-sc-ink3">{scanSummary(strategy.last_scan)}</div>
+							<td data-label="Last scan">
+								{#if row.last_scan}
+									<time title={shortDateTime(row.last_scan.at)}>{ago(row.last_scan.at, now)}</time>
+									<small>{scanSummary(row.last_scan)}</small>
 								{:else}
-									never
+									Never
 								{/if}
 							</td>
-							<td class="px-3 py-1.5 text-sc-ink2">
-								{#if blocked.count === 0}
-									<span class="text-sc-ink3">none in {blocked.window_days}d</span>
+							<td data-label="Blocked entries" title={blocked.top_reason || ''}>
+								{#if blocked.count > 0}
+									{blocked.count}× in {blocked.window_days}d
+									<small>Last {ago(blocked.last_at, now)}</small>
 								{:else}
-									<span class={strategy.state === 'blocked' ? 'text-amber-300' : 'text-sc-ink2'} title={blocked.top_reason ?? ''}>
-										{blocked.count}× in {blocked.window_days}d · last {formatAge(blocked.last_at, now)} ago
-									</span>
+									<small>None in {blocked.window_days}d</small>
 								{/if}
 							</td>
 						</tr>
-						{#if strategy.state === 'blocked' && blocked.last_reason}
-							<tr>
-								<td colspan="8" class="px-3 pb-2 pt-0 text-[11px] text-amber-300/90">
-									↳ {blocked.last_reason}
+						{#if reason}
+							<tr class="explanation">
+								<td colspan="8">
+									<details>
+										<summary>{row.state === 'exit_blocked' ? 'Why the exit was refused' : 'Why the entry was blocked'}</summary>
+										<p>{reason}</p>
+									</details>
 								</td>
 							</tr>
 						{/if}
-					{/each}
-				</tbody>
+					</tbody>
+				{/each}
 			</table>
 		</div>
 	{/if}
-</div>
+</section>
+
+<style>
+	.strategies { container: strategies / inline-size; min-width: 0; border: 1px solid #253146; border-radius: 14px; overflow: hidden; background: #101824; color: #a4b5cc; font-size: 13px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+	header, .controls, .filters { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; }
+	header { padding: 15px 20px; }
+	h2 { color: #edf4ff; font-weight: 600; font-size: 16px; }
+	h2 span { color: #a4b5cc; font-size: 14px; font-weight: 500; }
+	a, button, summary { color: #8dbfff; cursor: pointer; }
+	a:hover, button:hover, summary:hover { color: #c9e3ff; text-decoration: underline; }
+	.controls { margin-left: auto; gap: 8px; }
+	input, select { color: #dce8fa; font-size: 13px; background: #0c1420; padding: 7px 10px; border: 1px solid #2b3b53; border-radius: 8px; min-height: 35px; min-width: 0; }
+	input { width: 210px; }
+	select { cursor: pointer; }
+	.filters { padding: 0 20px 12px; }
+	.empty { padding: 6px 20px 22px; }
+	.scroll { overflow: auto; max-height: 550px; }
+	table { width: 100%; text-align: left; }
+	thead { position: sticky; top: 0; background: #0d1521; z-index: 1; }
+	th { font-weight: 500; font-size: 12px; }
+	th, td { padding: 10px; }
+	th:first-child, td:first-child { padding-left: 20px; }
+	th:last-child, td:last-child { padding-right: 20px; }
+	tbody { border-top: 1px solid #223044; }
+	tbody:hover { background: #142033; }
+	td { color: #d3e1f2; }
+	.number { text-align: right; font-size: 14px; }
+	th.number { font-size: 12px; }
+	.identity { width: 27%; }
+	.name { color: #edf4ff; font-size: 14px; font-weight: 500; }
+	.name:hover { color: #8dbfff; }
+	.byline, small { display: block; color: #a4b5cc; font-size: 12px; margin-top: 2px; }
+	.state span { white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; color: #a4b5cc; font-weight: 500; }
+	.state span::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+	.state [data-state=blocked] { color: #f4c47e; }
+	.state [data-state=in_position], .gain { color: #59dabc; }
+	.state [data-state=exit_blocked], .state [data-state=stale], .loss { color: #ff99a6; }
+	.explanation td { padding-top: 0; font-size: 12px; }
+	.explanation p { max-width: 95ch; margin-top: 5px; white-space: pre-wrap; }
+	@container strategies (max-width: 930px) {
+		header { padding: 14px; }
+		.controls { width: 100%; }
+		input { flex: 2 1 180px; }
+		select { flex: 1 1 120px; }
+		.filters { padding-inline: 14px; }
+		table, tbody { display: block; }
+		thead { display: none; }
+		tr { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); align-items: start; padding: 14px; gap: 10px; }
+		td, td:first-child, td:last-child, .number { font-size: 13px; padding: 0; text-align: left; }
+		.identity { grid-column: span 2; width: auto; }
+		td.state { text-align: right; }
+		td[data-label]::before { display: block; content: attr(data-label); font-size: 12px; color: #a4b5cc; }
+		.explanation { display: block; padding-top: 0; }
+	}
+	@container strategies (max-width: 480px) {
+		.scroll { max-height: none; }
+		tr { grid-template-columns: repeat(2, minmax(0,1fr)); }
+		.identity { grid-column: 1 / -1; }
+		td.state { grid-column: 1 / -1; text-align: left; }
+		select { font-size: 12px; padding: 6px; }
+	}
+</style>

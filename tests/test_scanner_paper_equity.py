@@ -43,3 +43,17 @@ def test_paper_equity_preserves_legacy_ids_lanes_and_sum_order() -> None:
     assert scanner._get_paper_strategy_equity(" S ") == 10061.0
     assert scanner._get_paper_strategy_equity("mixed") == 10000.0 + reference
     assert scanner._get_paper_strategy_equity("missing") == 10000.0
+
+
+@pytest.mark.usefixtures("forven_db")
+def test_paper_capital_excludes_historical_stops_and_targets() -> None:
+    with db.get_db() as conn:
+        conn.executemany(
+            """INSERT INTO trades(id,strategy_id,strategy,execution_type,pnl_usd,status,asset,direction,
+                      opened_at,closed_at,entry_price,exit_price,signal_data)
+               VALUES (?,'S','S','paper',?,'CLOSED','SOL','short',
+                       '2026-12-05T09:00:01Z','2026-12-05T09:00:01Z',100,101,
+                       json_object('late_entry',1,'close_reason',?))""",
+            [("gain", 420., "stop_loss"), ("loss", -95., "take_profit"), ("valid", -1., "signal")],
+        )
+    assert scanner._get_paper_strategy_equity("S") == 9999.

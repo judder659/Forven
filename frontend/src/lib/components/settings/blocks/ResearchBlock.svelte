@@ -4,6 +4,7 @@
 	import ResearchSettingsPanel from '$lib/components/settings/ResearchSettingsPanel.svelte';
 	import { updateSettingsSection, type ResearchSettings } from '$lib/api';
 	import { refreshSettings } from '$lib/settings/read';
+	import { researchGuard, savingSettings } from '$lib/settings/dirty';
 	import { onDestroy } from 'svelte';
 
 	export let settings: Record<string, unknown>;
@@ -50,21 +51,41 @@
 	let researchSettingsDraft: any = mergeResearchDraft(settings?.research_settings);
 
 	let researchSaving = false;
+	let saved = structuredClone(researchSettingsDraft);
+	let lastSavedRead = settings?.research_settings;
+	let invalidCoverage = false;
+	$: dirty = invalidCoverage || JSON.stringify(researchSettingsDraft) !== JSON.stringify(saved);
+	$: refreshCleanDraft(settings?.research_settings, dirty, researchSaving);
+	$: $researchGuard = { dirty, saving: researchSaving };
 	let dismiss: ReturnType<typeof setTimeout> | undefined;
 	let disposed = false;
-	onDestroy(() => { disposed = true; clearTimeout(dismiss); });
+	onDestroy(() => { disposed = true; researchGuard.set({ dirty: false, saving: false }); clearTimeout(dismiss); });
 	let researchBanner: { tone: 'success' | 'error'; message: string } | null = null;
 
+	function refreshCleanDraft(next: unknown, hasEdits: boolean, writing: boolean): void {
+		if (next === lastSavedRead || hasEdits || writing) return;
+		lastSavedRead = next;
+		researchSettingsDraft = mergeResearchDraft(next);
+		saved = structuredClone(researchSettingsDraft);
+	}
+
 	async function handleResearchSave(event: CustomEvent<ResearchSettings>): Promise<void> {
+		if (researchSaving || $savingSettings || invalidCoverage) return;
 		clearTimeout(dismiss);
 		researchSaving = true;
 		researchBanner = null;
 		try {
-			await updateSettingsSection('research', { research_settings: event.detail });
+			// Send only this panel's edits. A separate Save all may already have
+			// changed grid defaults or budgets since this panel opened.
+			const changes = Object.fromEntries(Object.entries(event.detail).filter(
+				([key, value]) => JSON.stringify(value) !== JSON.stringify(saved[key])
+			));
+			if (!Object.keys(changes).length) return;
+			await updateSettingsSection('research', { research_settings: changes });
 			refreshSettings();
 			if (disposed) return;
-			researchSettingsDraft = mergeResearchDraft(event.detail);
-			researchBanner = { tone: 'success', message: 'Research settings saved.' };
+			saved = mergeResearchDraft(event.detail);
+			researchBanner = { tone: 'success', message: JSON.stringify(researchSettingsDraft) === JSON.stringify(saved) ? 'Research settings saved.' : 'Saved. Newer research edits are pending.' };
 			dismiss = setTimeout(() => (researchBanner = null), 2500);
 		} catch (err) {
 			researchBanner = {
@@ -89,8 +110,13 @@
 		{researchBanner.message}
 	</div>
 {/if}
+<p class="mb-2 text-xs text-sc-ink2">
+	Save Research Settings applies only to this panel. Save all handles the other settings.
+	{#if dirty}<strong class="text-yellow-400">Unsaved research changes</strong>{/if}
+</p>
 <ResearchSettingsPanel
+	bind:invalidCoverage
 	bind:draft={researchSettingsDraft}
-	saving={researchSaving}
+	saving={researchSaving || $savingSettings}
 	on:save={handleResearchSave}
 />

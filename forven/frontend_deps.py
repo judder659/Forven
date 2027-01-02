@@ -9,6 +9,7 @@ an in-app update. Prepare dependencies separately while Vite runs. Stop
 Vite only to activate the verified directory, since Windows locks open files.
 
     python -m forven.frontend_deps check     # exit 0 = in step, 3 = install needed
+    python -m forven.frontend_deps verify   # check the runtime and npm install without changing files
     python -m forven.frontend_deps prepare   # stage a clean npm ci
     python -m forven.frontend_deps activate  # switch modules with Vite stopped
     python -m forven.frontend_deps install   # npm install, then record the lockfile hash
@@ -19,12 +20,15 @@ Standard library only, so it runs before anything else is importable.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 NEEDS_INSTALL = 3
 _STAMP_NAME = ".forven-lock.sha256"
@@ -68,6 +72,70 @@ def needs_install(frontend: Path | None = None) -> bool:
 
 def _npm() -> str | None:
     return shutil.which("npm.cmd") if os.name == "nt" else shutil.which("npm") or shutil.which("npm.cmd")
+
+
+def _json_object(path: Path) -> dict[str, Any]:
+    value = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(value, dict):
+        raise ValueError(f"{path.name} must contain a JSON object")
+    return value
+
+
+def _version_key(version: str) -> tuple[int, ...]:
+    return tuple(map(int, version.split(".")))
+
+
+def _node_supported(version: str, requirement: str) -> bool:
+    installed = re.fullmatch(r"v?(\d+\.\d+\.\d+)", version.strip())
+    if not installed:
+        return False
+    actual = _version_key(installed[1])
+    # package.json uses major-scoped lower bounds plus an open-ended range.
+    for clause in requirement.split("||"):
+        constraint = re.fullmatch(r"\s*(\^|>=)(\d+\.\d+\.\d+)\s*", clause)
+        if constraint:
+            minimum = _version_key(constraint[2])
+            if actual >= minimum and (constraint[1] == ">=" or actual[0] == minimum[0]):
+                return True
+    return False
+
+
+def _installed_packages_match(frontend: Path) -> bool:
+    # npm writes a hidden lock from the actual install, even after a manual
+    # npm ci. Platform-specific optional packages may be absent.
+    expected = _json_object(frontend / "package-lock.json")["packages"]
+    actual = _json_object(frontend / "node_modules" / ".package-lock.json")["packages"]
+    for path, package in expected.items():
+        if path and not package.get("optional") and path not in actual:
+            return False
+    return all(
+        path in expected and all(package.get(field) == expected[path].get(field) for field in ("version", "integrity", "resolved"))
+        for path, package in actual.items() if path
+    )
+
+
+def verify(frontend: Path | None = None) -> int:
+    """Verify a source dashboard can start before touching the operator profile."""
+    frontend = frontend or _frontend_dir()
+    try:
+        requirement = _json_object(frontend / "package.json")["engines"]["node"]
+        node = shutil.which("node.exe" if os.name == "nt" else "node")
+        if not node:
+            raise ValueError(f"Install Node.js {requirement}")
+        version = subprocess.run(
+            [node, "--version"], check=True, capture_output=True, text=True, timeout=10,
+            creationflags=_CREATION_FLAGS,
+        ).stdout.strip()
+        if not _node_supported(version, requirement):
+            raise ValueError(f"Node.js {version} does not satisfy {requirement}")
+        modules = frontend / "node_modules"
+        required = ("vite/bin/vite.js", "@sveltejs/kit/svelte-kit.js")
+        if not all((modules / path).is_file() for path in required) or not _installed_packages_match(frontend):
+            raise ValueError("Installed dashboard packages do not match package-lock.json")
+    except (OSError, ValueError, LookupError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+        print(f"Dashboard verification failed: {exc}. Use a supported Node.js and run npm ci in frontend.", file=sys.stderr)
+        return 1
+    return 0
 
 
 def install(frontend: Path | None = None) -> int:
@@ -184,11 +252,13 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if command == "install":
         return install()
+    if command == "verify":
+        return verify()
     if command == "prepare":
         return prepare()
     if command == "activate":
         return activate()
-    print(f"usage: python -m forven.frontend_deps [check|install|prepare|activate] (got {command!r})", file=sys.stderr)
+    print(f"usage: python -m forven.frontend_deps [check|verify|install|prepare|activate] (got {command!r})", file=sys.stderr)
     return 2
 
 

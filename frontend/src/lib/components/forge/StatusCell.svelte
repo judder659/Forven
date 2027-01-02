@@ -16,7 +16,8 @@
 	$: meta = entryStatusMeta(entry, loading ? null : 'unknown');
 	$: line = statusLine(entry);
 	$: progress = paperProgress(entry);
-	$: liveNote = stage === 'live_graduated' && forward?.book === 'live' && entry?.status === 'live' ? forward.stateLabel : '';
+	$: liveNote = stage === 'live_graduated' && forward?.book === 'live' && entry?.status === 'live'
+		&& !entry.evidence?.live_entry_block ? forward.stateLabel : '';
 </script>
 
 {#if !entry && loading}

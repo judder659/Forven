@@ -101,20 +101,29 @@ def test_coverage_helpers_never_invent_a_pair(monkeypatch):
 
 
 def test_candidate_readiness_names_the_bad_symbol(monkeypatch):
-    from forven.strategies import idea_readiness
+    from forven.strategies import idea_readiness, selection_preflight
 
     def _fake_check(description, symbol, timeframe):
         return {"status": "checked", "can_generate": True, "symbol": symbol, "timeframe": timeframe,
                 "required": [], "present": [], "issues": [], "warnings": []}
 
     monkeypatch.setattr(idea_readiness, "check_idea_readiness", _fake_check)
+    checked = []
+
+    def selection(symbol: str, timeframe: str, created_at: str | None, warmup: int) -> dict:
+        checked.append((symbol, timeframe))
+        return {"status": "ready"}
+
+    monkeypatch.setattr(selection_preflight, "preflight", selection)
     report = idea_readiness.candidate_readiness({"title": "x"}, {"symbol": "1/USDT", "timeframe": "1h"})
     assert report["can_generate"] is False
     assert any("1/USDT" in issue and "coin ticker" in issue for issue in report["issues"])
+    assert not checked
 
     report = idea_readiness.candidate_readiness({"title": "x"}, {"symbol": "DATASET-SUI/USDT", "timeframe": "1h"})
     assert report["can_generate"] is True
     assert report["symbol"] == "SUI/USDT"
+    assert checked == [("SUI/USDT", "1h")]
 
 
 def test_create_hypothesis_rejects_non_symbol_targets(forven_db):
