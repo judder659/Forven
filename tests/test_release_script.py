@@ -316,6 +316,7 @@ def test_automatic_release_cannot_cross_major_boundary(monkeypatch, capsys) -> N
 def test_major_announcement_routes_old_installations_to_maintenance() -> None:
     body = release.release_markdown("1.0.0", {}, False)
     assert "v1.0.0/docs/UPGRADE.md" in body
+    assert "prepare_v12_update.py" not in body
     payload = release.discord_payload("1.0.0", {}, False, "https://example.invalid")
     assert "upgrade guide" in payload["embeds"][0]["footer"]["text"]
     assert "pill" not in body
@@ -396,12 +397,15 @@ def test_update_instructions_follow_the_candidate_environment_change(
         message = self_update.parse_release_notes(release.tag_message(label, notes, urgent))
         safety = next((s["items"] for s in message["sections"] if s["title"] == "Safety"), [])
         assert safety and "APSW" in safety[0] and "UPGRADE.md" in safety[0]
+        assert "v1.2.0 update helper" in safety[0]
         assert notes["Fixes"] == ["Fix startup"]
         page = release.release_markdown(version, notes, urgent)
         assert f"v{version}/docs/UPGRADE.md" in page and "pill" not in page
+        assert f"v{version}/scripts/prepare_v12_update.py" in page
         embed = release.discord_payload(version, notes, urgent, "https://example.invalid")["embeds"][0]
         assert "upgrade guide" in embed["footer"]["text"] and "pill" not in embed["footer"]["text"]
 
     manifests[previous] = new
     assert release.main(["--kind", "weekly"]) == 0
     assert "APSW" not in release.tag_message("1.3.0", publish.call_args.args[2], False)
+    assert "prepare_v12_update.py" not in release.release_markdown("1.3.0", publish.call_args.args[2], False)

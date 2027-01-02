@@ -57,8 +57,8 @@ FIX_WORDS = re.compile(
 )
 SECTIONS = ("New", "Fixes", "Safety")
 _APSW_UPGRADE = (
-    "Before updating, back up your profile and follow docs/UPGRADE.md. "
-    "Installations without APSW need a fresh Python environment for verified database snapshots."
+    "Before updating, stop Forven and back up your installation as described in docs/UPGRADE.md. "
+    "The v1.2.0 update helper on the release page can install and verify APSW in a dedicated environment."
 )
 
 CI_WORKFLOW = "ci.yml"
@@ -152,9 +152,16 @@ def release_markdown(
 ) -> str:
     lines: list[str] = []
     if _needs_maintenance(version, grouped):
-        lines.append("**Before upgrading**, follow the [maintenance and backup guide]"
-                     f"(https://github.com/judder659/Forven/blob/v{version}/docs/UPGRADE.md). "
-                     "Use a fresh environment and verify the restore before restarting.\n")
+        guide = f"https://github.com/judder659/Forven/blob/v{version}"
+        apsw_upgrade = _APSW_UPGRADE in grouped.get("Safety", [])
+        action = ("Verify the restore before restarting." if apsw_upgrade else
+                  "Use a fresh environment and verify the restore before restarting.")
+        lines.append(f"**Before upgrading**, follow the [maintenance and backup guide]({guide}/docs/UPGRADE.md). "
+                     f"{action}\n")
+        if apsw_upgrade:
+            lines.append("Eligible v1.2.0 installations can use the [one-time update helper]"
+                         f"({guide}/scripts/prepare_v12_update.py) to install and verify APSW. "
+                         "Use a fresh environment for other installations.\n")
     if urgent:
         lines += ["**Urgent update.** Install it as soon as you can.", ""]
     if announcement is not None:

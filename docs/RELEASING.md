@@ -66,8 +66,9 @@ To write a release's notes by hand instead, commit `docs/release-notes/vX.Y.Z.md
 `New:` / `Fixes:` / `Safety:` layout, see `v0.2.0.md`) before the release runs.
 
 When a weekly release or hotfix first requires APSW, the publisher adds a maintenance
-notice to the in-app notes and links the versioned [upgrade guide](UPGRADE.md) on
-the release page. Check the notice in the preview, including for handwritten notes.
+notice to the in-app notes and links the versioned [upgrade guide](UPGRADE.md)
+and [v1.2.0 helper](../scripts/prepare_v12_update.py) on the release page.
+Check both links in the preview, including for handwritten notes.
 
 ## Urgent hotfix
 
@@ -98,7 +99,7 @@ Weekly and hotfix announcements continue to use the standard summary.
 
 The in-app updater checks the target Python requirements before fast-forwarding.
 If the running environment cannot support the target, follow the
-[maintenance procedure](UPGRADE.md) with a fresh environment. The launcher
+[maintenance procedure](UPGRADE.md). The launcher
 does not replace Python packages underneath a running backend.
 
 After the fast-forward, the launcher rechecks Python dependencies. If dashboard
@@ -110,6 +111,10 @@ and, on Stable, its release tag. Verify account state, health and jobs separatel
 An older launcher still runs its original update logic until replaced. Include
 the [maintenance procedure](UPGRADE.md) in the release notes. Stock v1.2.0
 environments lack APSW, so their in-app update stops before the fast-forward.
+Rehearse the [one-time preparation](UPGRADE.md#prepare-a-v120-git-installation)
+on a stopped, disposable v1.2.0 checkout. Check that only the pinned APSW wheel
+was added, a second run leaves packages unchanged, and the original updater
+accepts the reviewed release. Keep the fresh installation path for other cases.
 
 Source downloads without git history (Download ZIP) get their version from
 `forven/_release_version.txt`, which git fills in when it builds the archive.

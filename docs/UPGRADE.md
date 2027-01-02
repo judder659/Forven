@@ -2,7 +2,7 @@
 
 Use a planned maintenance window for this migration. Read this page before starting a newer checkout, even if you intend to use a different port. It can open the same profile, apply migrations and resume workers. Earlier launchers keep their original update behavior until replaced.
 
-**Upgrading from v1.2.0** requires an updated Python environment. This release adds APSW for verified database snapshots. A standard v1.2.0 installation lacks that dependency, so the in-app updater stops before changing the checkout. Back up the existing installation and follow the steps below to prepare the approved revision in a fresh environment. Keep the previous checkout and environment together for rollback.
+**Upgrading from v1.2.0** adds APSW for verified database snapshots. The v1.2.0 updater checks for it before switching code, so it cannot run the new installer itself. After the backup and recovery checks below, eligible Git installations can use the [one-time helper](#prepare-a-v120-git-installation) to install and verify just this dependency. Keep the previous checkout and environment together for rollback.
 
 For shared capital, run the [existing-account compatibility check](EXECUTION_UPGRADE.md) before stopping a running owner or switching allocation modes.
 
@@ -51,6 +51,30 @@ For release engineering, the [recovery rehearsal](RELEASING.md#upgrade-and-rollb
 
 ## 4. Install and start the selected revision
 
+### Prepare a v1.2.0 Git installation
+
+Use this shortcut only for a clean v1.2.0 Git checkout with a working editable install in its own `.venv` or `venv`. Keep Forven and its watchdogs stopped. If you need to preserve the original environment in place, use the [fresh installation](#fresh-installation) instead.
+
+From the approved release's [update helper](../scripts/prepare_v12_update.py) page, choose **Download raw file**. Save the file outside the checkout. In the existing checkout, use the command for your platform, replacing the example path with the saved file's path. Use `venv` in place of `.venv` if that is the environment your launcher uses.
+
+**Windows PowerShell**
+
+```powershell
+.\.venv\Scripts\python.exe -I "$HOME\Downloads\prepare_v12_update.py"
+```
+
+**macOS and Linux**
+
+```bash
+./.venv/bin/python -I "$HOME/Downloads/prepare_v12_update.py"
+```
+
+The helper checks the installation, installs the pinned APSW wheel if missing and tests the SQLite snapshot reader in memory. It leaves the source and profile alone. If it fails, keep services stopped and use a fresh environment.
+
+After a successful check, skip the fresh installation commands. Follow the [startup checks](#startup-checks), start v1.2.0 with the usual launcher and choose **Settings → System → Updates → Check now**. Open **See what's new**, review the release and choose **Update now**. Complete step 5 before resuming automation.
+
+### Fresh installation
+
 For a source installation, use Python 3.11.5 or later, plus Node.js 20.19+ on 20.x, 22.12+ on 22.x or 24+. Start in the approved checkout with a fresh shell and **no existing `.venv` in that checkout**. Keep the previous environment with its matching source. Creating a virtual environment over an old one can leave incompatible packages such as `orjson` installed. Stop at the first failed command.
 
 **Windows PowerShell.** Both the Windows launcher and watchdog look for `.venv\Scripts\python.exe` in the checkout, even if another environment is active. Use the intended Python interpreter to create it.
@@ -75,6 +99,8 @@ python -m forven.frontend_deps verify
 ```
 
 Resolve every preflight failure before starting. If the dashboard install was interrupted, rerun the npm command with services stopped, then repeat dashboard verification. A partial `node_modules` directory can prevent automatic installation on Windows. Keep the databases intact. For a packaged installation, use the matching backend and dashboard from the same approved build.
+
+### Startup checks
 
 **Before starting an existing exchange profile**, verify the original wallet, network, books, positions and open orders against the venue. Older recovery records may lack a wallet identifier. If you cannot confirm the account and network, defer the upgrade. Switching to Paper does not disconnect wallets used by existing live strategies or bots.
 
